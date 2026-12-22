@@ -1,0 +1,55 @@
+# GPUmesh Control Plane Server Configuration (v1.2-frozen)
+#
+# Persistence boundary (ADR-006):
+#   PostgreSQL stores persistent metadata, worker/artifact registry state,
+#   job & inference session lifecycle records, discrete audit events,
+#   execution logs, and post-run summaries.
+#   RAW HIGH-FREQUENCY TELEMETRY (GPU/CPU/RAM/network samples, live tok/s)
+#   MUST REMAIN IN MEMORY (TelemetryHub) and fan out via WebSocket/SSE.
+
+server:
+  port: ${GPUMESH_SERVER_PORT:8080}
+
+spring:
+  application:
+    name: gpumesh-server
+
+  datasource:
+    url: ${GPUMESH_DB_URL:jdbc:postgresql://localhost:5432/gpumesh}
+    username: ${GPUMESH_DB_USER:gpumesh}
+    password: ${GPUMESH_DB_PASSWORD:gpumesh}
+    driver-class-name: org.postgresql.Driver
+
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate
+    properties:
+      hibernate:
+        dialect: org.hibernate.dialect.PostgreSQLDialect
+
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: true
+    validate-on-migrate: true
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      show-details: when_authorized
+
+gpumesh:
+  spec-version: 1.2-frozen
+  grpc:
+    port: ${GPUMESH_GRPC_PORT:9090}
+  telemetry:
+    # ADR-006: Live GPU/CPU/RAM/network samples & tok/s stay in-memory only.
+    storage: in-memory
+  auth:
+    bearer-token: ${GPUMESH_AUTH_TOKEN:}
+    manifest-hmac-key: ${GPUMESH_MANIFEST_HMAC_KEY:}

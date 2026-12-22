@@ -1,6 +1,6 @@
 # GPUmesh Development Progress (v1.2-frozen)
 
-**Current Milestone:** Milestones 1–4, 6 (Core), & 7 (Core) — COMPLETE; Remaining work requires external hardware/tooling (`protoc`, `psql`, WindowsAppSDK, 2nd LAN PC)
+**Current Milestone:** Milestones 1–4, 5 (WinUI 3 Native App + Spring Boot Profile), 6 (Core), & 7 (Core) — COMPLETE; Remaining: online `mvn -Pspring-boot` / `protoc` / PostgreSQL, and 2nd LAN PC
 **Repository:** `D:/GPU Project/GPUmesh` (`https://github.com/GauravWagh-01/gpumesh`, branch `main`)
 **Schedule:** `CRON_TZ=Asia/Kolkata 0 6,11,16,21 * * *`
 
@@ -13,7 +13,7 @@
   - `protoc` (or Maven `protobuf-maven-plugin` once online Spring Boot/gRPC deps are pinned)
   - PostgreSQL (`psql`) instance (Milestone 5 live DB migration/persistence)
   - Second physical PC on LAN (Milestone 6 multi-PC validation)
-  - Windows App SDK / WinUI 3 app shell packaging (Milestone 5 GUI)
+  - Windows App SDK `2.7.2` / BuildTools `10.0.26100.4654` **FOUND CACHED** in `~/.nuget/packages` (unpackaged WinUI 3 `win-x64` app builds offline!)
 
 ## Milestone 1: Architecture and Foundation — COMPLETE (`5e18d01`)
 - [x] Freeze v1.2-frozen architecture reference (`docs/architecture/ARCHITECTURE_v1.2-frozen.md`)
@@ -63,8 +63,8 @@
 - [x] `.NET 10` desktop modules `GPUmesh.Hardware`, `GPUmesh.Runtime`, `GPUmesh.Security` + `GPUmesh.Modules.Tests`
 - [x] Coordinator-side `llama.cpp` C++ `vocab_only` tokenization sidecar (`backend/gpumesh-server/native-tokenizer/`) + `TokenizerService` / `SidecarTokenizerService` + `JobOrchestrator` prompt tokenization, UTF-8 detokenization, & `stopSequences` enforcement (`TokenizerControlPlaneTest`)
 - [x] Desktop `GPUmesh.Agent` worker supervisor (`WorkerAgentSupervisor`) + `GPUmesh.App` MVVM ViewModels & WinUI 3 XAML shell (`MainWindow.xaml` / `#if GPUMESH_WINUI`) + `GPUmesh.App.Tests`
-- [ ] Spring Boot REST/WebSocket/gRPC server wiring & Flyway/PostgreSQL integration (requires pinned deps + `psql`)
-- [ ] WinUI 3 Windows App SDK native packaging (`GPUMESH_WINUI` build; requires WindowsAppSDK NuGet restore)
+- [ ] Spring Boot REST/WebSocket/gRPC server wiring & live Flyway/PostgreSQL run (profile `-Pspring-boot` pinned to Spring Boot `3.5.16` / gRPC `1.86.0` / Protobuf `4.37.0` + `V1__init_schema.sql` + `docker-compose.postgres.yml`; requires online `mvn` + `psql`/`docker`)
+- [x] WinUI 3 Windows App SDK native unpackaged build (`apps/desktop/GPUmesh.App.WinUI/`, `net10.0-windows10.0.19041.0`, `win-x64`, `Microsoft.WindowsAppSDK 2.7.2`, offline build 0 warnings/0 errors)
 
 ## Milestone 6: Physical Network Workers — CORE COMPLETE
 - [x] Remote worker registration, bearer auth & stale-heartbeat health monitoring (`ControlPlaneAuth`, `POST /api/v1/workers/sweep-stale`, `GET /api/v1/sessions`, `POST /api/v1/manifests/sign`, `RemoteWorkerSecurityTest`)
@@ -78,6 +78,18 @@
 - [x] Resource-aware scheduling & benchmarks (`PipelineScheduler.planWithMetrics`, `SchedulingWeights`, `WorkerScore`, `rankWorkers`; `SchedulerOptimizationTest` at 125,062 plans/sec; `gpumesh_bench_pipeline` + `run_benchmarks.py` + `docs/architecture/M7_OPTIMIZATION_NOTES.md`)
 
 ## Latest Run Log
+### 2026-12-23 — WinUI 3 Native Build & Spring Boot/Flyway Profile Ready
+- **WinUI 3 Native Desktop App (`apps/desktop/GPUmesh.App.WinUI/`)**:
+  - Discovered `Microsoft.WindowsAppSDK 2.7.2` and `Microsoft.Windows.SDK.BuildTools 10.0.26100.4654` already cached locally in `~/.nuget/packages`.
+  - Created unpackaged `win-x64` WinUI 3 executable (`net10.0-windows10.0.19041.0`, `UseWinUI=true`, `WindowsPackageType=None`, `TreatWarningsAsErrors=true`) wiring `JsonFileSettingsStore`, `CoordinatorClient`, `SessionStreamController`, `WorkerAgentSupervisor`, and all three MVVM ViewModels (`NumberBox` `double` adapters + strongly-typed `x:DataType` `ListView` templates).
+  - Fixed `AsyncRelayCommand.RaiseCanExecuteChanged()` in `GPUmesh.App/ViewModels/RelayCommand.cs` to marshal back to captured `SynchronizationContext` (prevents WinUI 3 `RPC_E_WRONG_THREAD` exceptions).
+  - Offline restore & build: **0 Warning(s), 0 Error(s)**; produced `GPUmesh.App.WinUI.exe`, `.pri`, `App.xbf`, `MainWindow.xbf`; `GPUmesh.App.Tests` **11/11 PASSED**.
+- **Spring Boot / gRPC / Flyway Profile (`backend/gpumesh-server/`)**:
+  - Added opt-in `-Pspring-boot` Maven profile (`activeByDefault=false`, keeping default build 100% zero-dep offline) pinning Spring Boot `3.5.16`, gRPC `1.86.0`, Protobuf `4.37.0`, `os-maven-plugin 1.7.1`, `protobuf-maven-plugin 0.6.1`, PostgreSQL, and Flyway (`flyway-core` + `flyway-database-postgresql`).
+  - Added `src/main/resources/application.yml`, `src/main/resources/db/migration/V1__init_schema.sql` (verbatim copy of `infrastructure/database/schema.sql`), and `docker-compose.postgres.yml` (`postgres:17-alpine`).
+  - `validate_specs.py`: **5/5 PASS**.
+- **Remaining externally gated items**: `protoc` / online `mvn -Pspring-boot compile`, live PostgreSQL (`psql` or `docker compose -f backend/gpumesh-server/docker-compose.postgres.yml up -d`), and second physical PC on LAN (`docs/security/M6_REMOTE_WORKERS.md`).
+
 ### 2026-12-23 — Milestone 7 Optimization, Buffer Pooling, Resource-Aware Scheduling & Benchmarks
 - **C++20 Transport & Buffer Pool (`compute-engine/`, `tests/performance/bench_pipeline_transport.cpp`)**:
   - Added `TcpSocket::set_socket_buffers` (`SO_RCVBUF`/`SO_SNDBUF`), zero-copy scatter-gather `send_frame_view` (`WSASend` on Windows, `sendmsg` on POSIX), and capacity-reusing `recv_frame_into` (existing `send_frame`/`recv_frame` delegate cleanly).

@@ -84,7 +84,8 @@ public sealed class AsyncRelayCommand : ICommand
             return;
         }
 
-        RaiseCanExecuteChanged();
+        var syncContext = SynchronizationContext.Current;
+        RaiseCanExecuteChanged(syncContext);
         try
         {
             await _execute().ConfigureAwait(false);
@@ -92,9 +93,27 @@ public sealed class AsyncRelayCommand : ICommand
         finally
         {
             Volatile.Write(ref _isExecuting, 0);
-            RaiseCanExecuteChanged();
+            RaiseCanExecuteChanged(syncContext);
         }
     }
 
-    public void RaiseCanExecuteChanged() => CanExecuteChanged?.Invoke(this, EventArgs.Empty);
+    public void RaiseCanExecuteChanged() => RaiseCanExecuteChanged(SynchronizationContext.Current);
+
+    private void RaiseCanExecuteChanged(SynchronizationContext? syncContext)
+    {
+        var handler = CanExecuteChanged;
+        if (handler is null)
+        {
+            return;
+        }
+
+        if (syncContext is not null && !ReferenceEquals(syncContext, SynchronizationContext.Current))
+        {
+            syncContext.Post(_ => CanExecuteChanged?.Invoke(this, EventArgs.Empty), null);
+        }
+        else
+        {
+            handler.Invoke(this, EventArgs.Empty);
+        }
+    }
 }

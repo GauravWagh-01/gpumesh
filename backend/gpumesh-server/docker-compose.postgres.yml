@@ -1,0 +1,28 @@
+# Optional local PostgreSQL 17 instance for GPUmesh Control Plane development.
+# Usage:
+#   docker compose -f backend/gpumesh-server/docker-compose.postgres.yml up -d
+#
+# Environment defaults align with src/main/resources/application.yml.
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: gpumesh-postgres
+    restart: unless-stopped
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: ${GPUMESH_DB_NAME:-gpumesh}
+      POSTGRES_USER: ${GPUMESH_DB_USER:-gpumesh}
+      POSTGRES_PASSWORD: ${GPUMESH_DB_PASSWORD:-gpumesh}
+    volumes:
+      - gpumesh_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${GPUMESH_DB_USER:-gpumesh} -d ${GPUMESH_DB_NAME:-gpumesh}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+volumes:
+  gpumesh_pgdata:
