@@ -1,6 +1,6 @@
 # GPUmesh Development Progress (v1.2-frozen)
 
-**Current Milestone:** Milestone 2 — Four-Worker Simulation (Milestone 1 Complete!)
+**Current Milestone:** Milestone 3 — Artifact and Session Foundation (Milestones 1 & 2 Complete!)
 **Repository:** `D:/GPU Project/GPUmesh` (`https://github.com/GauravWagh-01/gpumesh`, branch `main`)
 **Schedule:** `CRON_TZ=Asia/Kolkata 0 6,11,16,21 * * *`
 
@@ -8,7 +8,7 @@
 - Available: `git 2.56.1`, `cmake 4.4.4`, `g++ 15.2.0` (MSYS2 UCRT64), JDK `25.0.5.1`, `mvn 3.10.3`, `.NET SDK 10.0.405` (and `9.0.321`), `python 3.12`
 - Missing from `PATH`: `protoc`, `psql` (PostgreSQL), MSVC `cl`
 
-## Milestone 1: Architecture and Foundation — COMPLETE
+## Milestone 1: Architecture and Foundation — COMPLETE (`5e18d01`)
 - [x] Freeze v1.2-frozen architecture reference (`docs/architecture/ARCHITECTURE_v1.2-frozen.md`)
 - [x] Define `IComputeBackend`, `ExecutionRequest`, `ExecutionResult`, `SessionConfig`, `Tensor` C++ headers (`compute-engine/core/include/gpumesh/`)
 - [x] Define P2P binary wire protocol spec (`docs/api/PROTOCOLS.md`) and C++ framing helpers (`compute-engine/core/include/gpumesh/wire_protocol.hpp`)
@@ -19,14 +19,14 @@
 - [x] Build & pass C++ contract unit tests (`tests/unit/test_contracts.cpp`)
 - [x] Pass spec/schema validation script (`infrastructure/scripts/validate_specs.py`)
 
-## Milestone 2: Four-Worker Simulation
-- [ ] CPU-only `MockComputeBackend` implementing `IComputeBackend` (next slice)
-- [ ] Four independent mock worker processes (`FIRST`, `MIDDLE`, `MIDDLE`, `LAST`) + `SINGLE` mode
-- [ ] Worker registration & heartbeat simulation
-- [ ] Persistent P2P TCP server/client with framed binary messages & backpressure
-- [ ] Forward activation handoffs & `LAST`→`FIRST` 4-byte `INT32` token-ID return + `DECODE_COMPLETE`
-- [ ] Mock token sampling & configurable latency
-- [ ] Worker timeout, disconnect, and session failure tests
+## Milestone 2: Four-Worker Simulation — COMPLETE
+- [x] CPU-only `MockComputeBackend` implementing `IComputeBackend` (`compute-engine/core/{include/gpumesh/mock_backend.hpp,src/mock_backend.cpp}`)
+- [x] Four independent mock worker processes (`FIRST`, `MIDDLE`, `MIDDLE`, `LAST`) + `SINGLE` mode (`compute-engine/worker/`, `mock_worker_main.cpp`)
+- [x] Worker registration & heartbeat simulation (`compute-engine/scheduler/{include/gpumesh/worker_manager.hpp,src/worker_manager.cpp}`)
+- [x] Persistent P2P TCP server/client with framed binary messages (`compute-engine/synchronization/{include/gpumesh/tcp_transport.hpp,src/tcp_transport.cpp}`)
+- [x] Forward activation handoffs & `LAST`→`FIRST` 4-byte `INT32` token-ID return + `DECODE_COMPLETE`
+- [x] Mock token sampling & configurable latency
+- [x] Worker timeout, disconnect, and session failure tests (`tests/simulation/test_four_worker_sim.cpp`, `infrastructure/scripts/run_4worker_sim.py`)
 
 ## Milestone 3: Artifact and Session Foundation
 - [ ] GGUF header parser (`llama` architecture validation, tensor offsets, `tied_embeddings`)
@@ -62,9 +62,8 @@
 - [ ] Resource-aware scheduling & benchmarks
 
 ## Latest Run Log
-### 2026-12-22 — Milestone 1 Complete (Test Run)
-- Dispatched 3 parallel subagents (`Protocol and Schema Architect`, `C++ Compute Contract Engineer`, `Control Plane and Spec Validator Engineer`) across disjoint folders.
-- Created `.proto`, `PROTOCOLS.md`, `manifest.schema.json`, `MANIFEST_SCHEMA.md`, `types.hpp`, `compute_backend.hpp`, `wire_protocol.hpp`, `compute-engine/CMakeLists.txt`, `tests/unit/test_contracts.cpp`, `backend/gpumesh-server/{README.md,pom.xml}`, `apps/desktop/README.md`, `infrastructure/scripts/validate_specs.py`, and `.gitignore`.
-- Fixed `validate_specs.py` check 3 to inspect `wire_protocol.hpp` + `types.hpp` together.
-- Build & tests: `cmake` + `g++ 15.2.0` (`MinGW Makefiles`) passed `gpumesh_test_contracts` (1/1 passed in 0.24s); `validate_specs.py` re-run verified in same turn.
-- Next slice (Milestone 2): `MockComputeBackend` (configurable latency, dummy activations, deterministic token sampling, `STOP_EOS` / `STOP_MAX_TOKENS`), Winsock2 TCP framing transport helper (`compute-engine/synchronization/`), and unit tests for mock backend + loopback framing.
+### 2026-12-22 — Milestone 2 Complete
+- Built `gpumesh_mock_backend`, `gpumesh_transport` (Winsock2 + POSIX fallback), `gpumesh_worker_lib`, `gpumesh_scheduler_lib`, and `gpumesh_mock_worker.exe` with GCC 15.2.0 `-Wall -Wextra -Wpedantic` (zero warnings).
+- CTest: 3/3 passed (`gpumesh_test_contracts` 0.05s, `gpumesh_test_mock_backend` 0.12s, `gpumesh_test_four_worker_sim` 0.17s).
+- 4-process Python P2P ring sim (`infrastructure/scripts/run_4worker_sim.py`): PASS (`tokens=[101, 102, 103, 104]`, `positions=[3, 4, 5, 6]`, `status=STOP_MAX_TOKENS`).
+- Next: Milestone 3 (SHA-256, GGUF v2/v3 header parser & two-pass manifest generator, HTTP Range server & atomic worker cache, loading strategy decision, and `SessionCoordinator` lifecycle/recovery).
