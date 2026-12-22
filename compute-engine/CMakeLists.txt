@@ -164,4 +164,24 @@ if(GPUMESH_BUILD_TESTS)
     target_link_libraries(gpumesh_test_synthetic_gguf_loader PRIVATE gpumesh_llama_cpp_adapter gpumesh_model_loader)
     gpumesh_apply_warnings(gpumesh_test_synthetic_gguf_loader)
     add_test(NAME gpumesh_test_synthetic_gguf_loader COMMAND gpumesh_test_synthetic_gguf_loader)
+
+    add_executable(gpumesh_test_artifact_cache
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_artifact_cache.cpp"
+    )
+    target_link_libraries(gpumesh_test_artifact_cache PRIVATE gpumesh_artifact_cache gpumesh_model_loader)
+    gpumesh_apply_warnings(gpumesh_test_artifact_cache)
+    add_test(NAME gpumesh_test_artifact_cache COMMAND gpumesh_test_artifact_cache)
+
+    add_executable(gpumesh_test_e2e_recovery_sim
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/simulation/test_e2e_recovery_sim.cpp"
+    )
+    target_link_libraries(gpumesh_test_e2e_recovery_sim
+        PRIVATE
+            gpumesh_worker_lib
+            gpumesh_mock_backend
+            gpumesh_scheduler_lib
+            Threads::Threads
+    )
+    gpumesh_apply_warnings(gpumesh_test_e2e_recovery_sim)
+    add_test(NAME gpumesh_test_e2e_recovery_sim COMMAND gpumesh_test_e2e_recovery_sim)
 endif()

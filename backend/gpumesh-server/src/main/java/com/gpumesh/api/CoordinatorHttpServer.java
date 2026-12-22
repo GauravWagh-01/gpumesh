@@ -1,0 +1,1309 @@
+package com.gpumesh.api;
+
+import com.gpumesh.control.JobOrchestrator;
+import com.gpumesh.control.JobOrchestrator.JobSubmissionResult;
+import com.gpumesh.control.JobOrchestrator.SessionSummaryView;
+import com.gpumesh.control.JobOrchestrator.TokenChunkPayload;
+import com.gpumesh.control.JobOrchestrator.WorkerView;
+import com.gpumesh.model.DomainTypes.ExecutionSummary;
+import com.gpumesh.model.DomainTypes.FinishReason;
+import com.gpumesh.model.DomainTypes.SamplingConfig;
+import com.gpumesh.model.DomainTypes.SessionState;
+import com.gpumesh.model.DomainTypes.StopConfig;
+import com.gpumesh.model.DomainTypes.WorkerMetrics;
+import com.gpumesh.model.DomainTypes.WorkerSnapshot;
+import com.gpumesh.model.DomainTypes.WorkerState;
+import com.gpumesh.scheduler.PipelineScheduler.InsufficientVramException;
+import com.gpumesh.telemetry.TelemetryHub.ClusterSummary;
+import com.sun.net.httpserver.Headers;
+import com.sun.net.httpserver.HttpExchange;
+import com.sun.net.httpserver.HttpServer;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.InetSocketAddress;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.format.DateTimeParseException;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Pure JDK 25 HTTP/SSE control-plane server for GPUmesh (v1.2-frozen).
+ *
+ * <p>Zero external dependencies: uses {@link HttpServer}, virtual threads, and a compact
+ * RFC 8259 JSON parser/serializer aligned with {@code GPUmesh.Network} (camelCase fields,
+ * UPPER_SNAKE_CASE enums).</p>
+ */
+public final class CoordinatorHttpServer {
+
+    public static final String SPEC_VERSION = "1.2-frozen";
+    private static final String JSON_CONTENT_TYPE = "application/json; charset=utf-8";
+    private static final String SSE_CONTENT_TYPE = "text/event-stream; charset=utf-8";
+    private static final int MAX_BODY_BYTES = 4 * 1024 * 1024;
+    private static final int SSE_QUEUE_CAPACITY = 256;
+    private static final String SSE_CLOSE_SENTINEL = "\0CLOSE\0";
+
+    private static final int DEFAULT_TOTAL_LAYERS = 32;
+    private static final long DEFAULT_WEIGHTS_BYTES = 1024L * 1024L * 1024L;
+    private static final long DEFAULT_GLOBALS_BYTES = 128L * 1024L * 1024L;
+    private static final long DEFAULT_KV_BYTES = 256L * 1024L * 1024L;
+    private static final int DEFAULT_MAX_TOKENS = 256;
+    private static final int DEFAULT_P2P_PORT = 5000;
+
+    private final JobOrchestrator orchestrator;
+    private final String bindHost;
+    private final int requestedPort;
+    private final AtomicBoolean running = new AtomicBoolean(false);
+
+    private volatile HttpServer server;
+    private volatile ExecutorService executor;
+
+    public CoordinatorHttpServer(JobOrchestrator orchestrator, String bindHost, int port) {
+        this.orchestrator = Objects.requireNonNull(orchestrator, "orchestrator must not be null");
+        if (bindHost == null || bindHost.isBlank()) {
+            throw new IllegalArgumentException("bindHost must not be null or blank");
+        }
+        if (port < 0 || port > 65535) {
+            throw new IllegalArgumentException("port must be in [0, 65535]");
+        }
+        this.bindHost = bindHost;
+        this.requestedPort = port;
+    }
+
+    public JobOrchestrator orchestrator() {
+        return orchestrator;
+    }
+
+    public synchronized void start() throws IOException {
+        if (running.get()) {
+            return;
+        }
+        HttpServer httpServer = HttpServer.create(new InetSocketAddress(bindHost, requestedPort), 0);
+        ExecutorService vtExecutor = Executors.newVirtualThreadPerTaskExecutor();
+        httpServer.setExecutor(vtExecutor);
+        httpServer.createContext("/", this::dispatch);
+        this.server = httpServer;
+        this.executor = vtExecutor;
+        running.set(true);
+        httpServer.start();
+    }
+
+    public int boundPort() {
+        HttpServer httpServer = this.server;
+        if (httpServer == null) {
+            throw new IllegalStateException("Server has not been started");
+        }
+        return httpServer.getAddress().getPort();
+    }
+
+    public synchronized void stop() {
+        if (!running.compareAndSet(true, false)) {
+            return;
+        }
+        HttpServer httpServer = this.server;
+        ExecutorService vtExecutor = this.executor;
+        this.server = null;
+        this.executor = null;
+        if (httpServer != null) {
+            httpServer.stop(0);
+        }
+        if (vtExecutor != null) {
+            vtExecutor.shutdownNow();
+            try {
+                vtExecutor.awaitTermination(2, TimeUnit.SECONDS);
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private void dispatch(HttpExchange exchange) throws IOException {
+        String method = exchange.getRequestMethod().toUpperCase(java.util.Locale.ROOT);
+        String rawPath = exchange.getRequestURI().getRawPath();
+        String path = rawPath == null ? "/" : rawPath;
+
+        try {
+            if ("/api/v1/health".equals(path)) {
+                if (!"GET".equals(method)) {
+                    sendMethodNotAllowed(exchange, "GET");
+                    return;
+                }
+                handleHealth(exchange);
+                return;
+            }
+
+            if ("/api/v1/workers".equals(path)) {
+                if (!"GET".equals(method)) {
+                    sendMethodNotAllowed(exchange, "GET");
+                    return;
+                }
+                handleListWorkers(exchange);
+                return;
+            }
+
+            if ("/api/v1/workers/register".equals(path)) {
+                if (!"POST".equals(method)) {
+                    sendMethodNotAllowed(exchange, "POST");
+                    return;
+                }
+                handleRegisterWorker(exchange);
+                return;
+            }
+
+            if ("/api/v1/jobs".equals(path)) {
+                if (!"POST".equals(method)) {
+                    sendMethodNotAllowed(exchange, "POST");
+                    return;
+                }
+                handleSubmitJob(exchange);
+                return;
+            }
+
+            if ("/api/v1/telemetry/stream".equals(path)) {
+                if (!"GET".equals(method)) {
+                    sendMethodNotAllowed(exchange, "GET");
+                    return;
+                }
+                handleTelemetryStream(exchange);
+                return;
+            }
+
+            String workerId = matchSingleSegment(path, "/api/v1/workers/", "/heartbeat");
+            if (workerId != null) {
+                if (!"POST".equals(method)) {
+                    sendMethodNotAllowed(exchange, "POST");
+                    return;
+                }
+                handleHeartbeat(exchange, workerId);
+                return;
+            }
+
+            String cancelSessionId = matchSingleSegment(path, "/api/v1/sessions/", "/cancel");
+            if (cancelSessionId != null) {
+                if (!"POST".equals(method)) {
+                    sendMethodNotAllowed(exchange, "POST");
+                    return;
+                }
+                handleCancelSession(exchange, cancelSessionId);
+                return;
+            }
+
+            String summarySessionId = matchSingleSegment(path, "/api/v1/sessions/", "/summary");
+            if (summarySessionId != null) {
+                if (!"GET".equals(method)) {
+                    sendMethodNotAllowed(exchange, "GET");
+                    return;
+                }
+                handleSessionSummary(exchange, summarySessionId);
+                return;
+            }
+
+            String streamSessionId = matchSingleSegment(path, "/api/v1/sessions/", "/stream");
+            if (streamSessionId != null) {
+                if (!"GET".equals(method)) {
+                    sendMethodNotAllowed(exchange, "GET");
+                    return;
+                }
+                handleSessionStream(exchange, streamSessionId);
+                return;
+            }
+
+            sendError(exchange, 404, "NOT_FOUND", "Unknown path: " + path);
+        } catch (InsufficientVramException ex) {
+            sendError(exchange, 503, "INSUFFICIENT_VRAM", ex.getMessage());
+        } catch (NoSuchElementException ex) {
+            sendError(exchange, 404, "NOT_FOUND", ex.getMessage());
+        } catch (IllegalArgumentException | JsonParseException ex) {
+            sendError(exchange, 400, "BAD_REQUEST", ex.getMessage());
+        } catch (Exception ex) {
+            sendError(exchange, 500, "INTERNAL_ERROR", ex.getMessage() == null ? ex.getClass().getSimpleName() : ex.getMessage());
+        } finally {
+            exchange.close();
+        }
+    }
+
+    private void handleHealth(HttpExchange exchange) throws IOException {
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .field("status", "ok")
+                .field("specVersion", SPEC_VERSION)
+                .endObject();
+        sendJson(exchange, 200, w.toString());
+    }
+
+    private void handleListWorkers(HttpExchange exchange) throws IOException {
+        List<WorkerView> views = orchestrator.listWorkerViews();
+        JsonWriter w = new JsonWriter();
+        w.beginArray();
+        for (WorkerView view : views) {
+            writeWorkerJson(w, view);
+        }
+        w.endArray();
+        sendJson(exchange, 200, w.toString());
+    }
+
+    private void handleRegisterWorker(HttpExchange exchange) throws IOException {
+        Map<String, Object> body = requireJsonObject(readBodyUtf8(exchange));
+        String workerId = requireString(body, "workerId");
+        WorkerState state = optionalEnum(body, "state", WorkerState.class, WorkerState.AVAILABLE);
+
+        long vramTotal = optionalLong(body, "vramTotalBytes", 0L);
+        long vramUsed;
+        if (body.containsKey("vramUsedBytes") && body.get("vramUsedBytes") != null) {
+            vramUsed = requireLong(body, "vramUsedBytes");
+        } else if (body.containsKey("vramAvailableBytes") && body.get("vramAvailableBytes") != null) {
+            long vramAvail = requireLong(body, "vramAvailableBytes");
+            vramUsed = Math.max(0L, vramTotal - vramAvail);
+        } else {
+            vramUsed = 0L;
+        }
+
+        long ramTotal = optionalLong(body, "ramTotalBytes", 0L);
+        long ramAvailable;
+        if (body.containsKey("ramAvailableBytes") && body.get("ramAvailableBytes") != null) {
+            ramAvailable = requireLong(body, "ramAvailableBytes");
+        } else if (body.containsKey("ramUsedBytes") && body.get("ramUsedBytes") != null) {
+            long ramUsed = requireLong(body, "ramUsedBytes");
+            ramAvailable = Math.max(0L, ramTotal - ramUsed);
+        } else {
+            ramAvailable = ramTotal;
+        }
+
+        int activeSessions = optionalInt(body, "activeSessions", 0);
+        int maxConcurrent = optionalInt(body, "maxConcurrentSessions", Math.max(1, activeSessions));
+        if (maxConcurrent <= 0) {
+            maxConcurrent = 1;
+        }
+
+        String host = optionalString(body, "p2pHost");
+        if (host == null || host.isBlank()) {
+            host = optionalString(body, "hostname");
+        }
+        if (host == null || host.isBlank()) {
+            throw new IllegalArgumentException("p2pHost or hostname is required");
+        }
+        int p2pPort = optionalInt(body, "p2pPort", DEFAULT_P2P_PORT);
+
+        Instant lastSeen = optionalInstant(body, "lastSeen");
+        if (lastSeen == null) {
+            lastSeen = optionalInstant(body, "lastHeartbeatUtc");
+        }
+        if (lastSeen == null) {
+            lastSeen = Instant.now();
+        }
+
+        String computeBackend = optionalString(body, "computeBackend");
+        WorkerSnapshot snapshot = new WorkerSnapshot(
+                workerId,
+                state,
+                vramTotal,
+                vramUsed,
+                ramTotal,
+                ramAvailable,
+                activeSessions,
+                maxConcurrent,
+                host,
+                p2pPort,
+                lastSeen);
+        orchestrator.registerWorker(snapshot, computeBackend);
+
+        WorkerView view = orchestrator.listWorkerViews().stream()
+                .filter(v -> v.snapshot().workerId().equals(workerId))
+                .findFirst()
+                .orElse(new WorkerView(snapshot, null, null, computeBackend));
+
+        JsonWriter w = new JsonWriter();
+        writeWorkerJson(w, view);
+        sendJson(exchange, 201, w.toString());
+    }
+
+    private void handleHeartbeat(HttpExchange exchange, String workerId) throws IOException {
+        String raw = readBodyUtf8(exchange);
+        Map<String, Object> body = raw.isBlank() ? Map.of() : requireJsonObject(raw);
+
+        WorkerState state = optionalEnum(body, "state", WorkerState.class, null);
+        WorkerMetrics metrics = parseOptionalMetrics(workerId, body);
+        WorkerSnapshot updated = orchestrator.recordHeartbeat(workerId, state, metrics);
+
+        WorkerView view = orchestrator.listWorkerViews().stream()
+                .filter(v -> v.snapshot().workerId().equals(workerId))
+                .findFirst()
+                .orElse(new WorkerView(updated, metrics, null, null));
+
+        JsonWriter w = new JsonWriter();
+        writeWorkerJson(w, view);
+        sendJson(exchange, 200, w.toString());
+    }
+
+    private void handleSubmitJob(HttpExchange exchange) throws IOException {
+        Map<String, Object> body = requireJsonObject(readBodyUtf8(exchange));
+        String prompt = requireString(body, "prompt");
+        String modelId = requireString(body, "modelId");
+
+        SamplingConfig sampling = parseSamplingConfig(body);
+        StopConfig stop = parseStopConfig(body);
+
+        int totalLayers = optionalInt(body, "totalLayers", DEFAULT_TOTAL_LAYERS);
+        long weightsBytes = optionalLong(body, "weightsBytes", DEFAULT_WEIGHTS_BYTES);
+        long globalsBytes = optionalLong(body, "globalsBytes", DEFAULT_GLOBALS_BYTES);
+        long kvBytes = optionalLong(body, "kvBytes", DEFAULT_KV_BYTES);
+
+        JobSubmissionResult result = orchestrator.submitJob(
+                modelId,
+                prompt,
+                totalLayers,
+                weightsBytes,
+                globalsBytes,
+                kvBytes,
+                sampling,
+                stop);
+
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .field("sessionId", result.sessionId())
+                .field("jobId", result.jobId())
+                .field("state", result.state().name())
+                .field("sessionState", result.state().name())
+                .endObject();
+        sendJson(exchange, 201, w.toString());
+    }
+
+    private void handleCancelSession(HttpExchange exchange, String sessionId) throws IOException {
+        Optional<SessionState> stateOpt = orchestrator.cancelSession(sessionId);
+        if (stateOpt.isEmpty()) {
+            sendError(exchange, 404, "NOT_FOUND", "Unknown session: " + sessionId);
+            return;
+        }
+        String stateName = stateOpt.get().name();
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .field("sessionId", sessionId)
+                .field("state", stateName)
+                .field("sessionState", stateName)
+                .endObject();
+        sendJson(exchange, 200, w.toString());
+    }
+
+    private void handleSessionSummary(HttpExchange exchange, String sessionId) throws IOException {
+        Optional<SessionSummaryView> summaryOpt = orchestrator.getSessionSummaryView(sessionId);
+        if (summaryOpt.isEmpty()) {
+            sendError(exchange, 404, "NOT_FOUND", "Unknown session: " + sessionId);
+            return;
+        }
+        SessionSummaryView view = summaryOpt.get();
+        ExecutionSummary s = view.summary();
+        String finishReason = s.finishReason() == FinishReason.UNSPECIFIED ? null : s.finishReason().name();
+
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .field("sessionId", s.sessionId())
+                .field("jobId", s.jobId())
+                .field("modelId", s.modelVersionId())
+                .field("status", s.status().name())
+                .field("sessionState", view.sessionState().name())
+                .field("promptTokens", s.promptTokens())
+                .field("generatedTokens", s.generatedTokens())
+                .field("prefillDurationMs", s.prefillLatencyMs())
+                .field("decodeDurationMs", s.decodeLatencyMs())
+                .field("tokensPerSecond", s.avgTokensPerSec())
+                .fieldNullable("finishReason", finishReason)
+                .fieldNullable("errorCode", null)
+                .fieldNullable("errorMessage", null)
+                .field("startedAtUtc", s.startedAt().toString())
+                .fieldNullable("completedAtUtc", view.terminal() ? s.completedAt().toString() : null)
+                .endObject();
+        sendJson(exchange, 200, w.toString());
+    }
+
+    private void handleTelemetryStream(HttpExchange exchange) throws IOException {
+        Headers headers = exchange.getResponseHeaders();
+        headers.set("Content-Type", SSE_CONTENT_TYPE);
+        headers.set("Cache-Control", "no-cache");
+        headers.set("Connection", "keep-alive");
+        exchange.sendResponseHeaders(200, 0);
+
+        BlockingQueue<String> queue = new LinkedBlockingQueue<>(SSE_QUEUE_CAPACITY);
+        AutoCloseable sub = orchestrator.telemetryHub().subscribe((_, summary) ->
+                enqueueBounded(queue, serializeClusterSummary(summary)));
+
+        try (OutputStream out = exchange.getResponseBody()) {
+            writeSseFrame(out, serializeClusterSummary(orchestrator.telemetryHub().clusterSummary()));
+            while (running.get() && !Thread.currentThread().isInterrupted()) {
+                String json = queue.poll(500, TimeUnit.MILLISECONDS);
+                if (json == null) {
+                    continue;
+                }
+                writeSseFrame(out, json);
+            }
+        } catch (IOException | InterruptedException ex) {
+            if (ex instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+        } finally {
+            closeQuietly(sub);
+        }
+    }
+
+    private void handleSessionStream(HttpExchange exchange, String sessionId) throws IOException {
+        if (orchestrator.getSessionState(sessionId).isEmpty()) {
+            sendError(exchange, 404, "NOT_FOUND", "Unknown session: " + sessionId);
+            return;
+        }
+
+        Headers headers = exchange.getResponseHeaders();
+        headers.set("Content-Type", SSE_CONTENT_TYPE);
+        headers.set("Cache-Control", "no-cache");
+        headers.set("Connection", "keep-alive");
+        exchange.sendResponseHeaders(200, 0);
+
+        BlockingQueue<String> queue = new LinkedBlockingQueue<>(SSE_QUEUE_CAPACITY);
+        AutoCloseable sub = orchestrator.subscribeTokens(
+                sessionId,
+                chunk -> enqueueBounded(queue, serializeTokenChunk(chunk)),
+                () -> enqueueBounded(queue, SSE_CLOSE_SENTINEL));
+
+        try (OutputStream out = exchange.getResponseBody()) {
+            while (running.get() && !Thread.currentThread().isInterrupted()) {
+                String item = queue.poll(500, TimeUnit.MILLISECONDS);
+                if (item == null) {
+                    continue;
+                }
+                if (SSE_CLOSE_SENTINEL.equals(item)) {
+                    break;
+                }
+                writeSseFrame(out, item);
+            }
+        } catch (IOException | InterruptedException ex) {
+            if (ex instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+        } finally {
+            closeQuietly(sub);
+        }
+    }
+
+    private String serializeClusterSummary(ClusterSummary summary) {
+        List<WorkerView> views = orchestrator.listWorkerViews();
+        int totalWorkers = views.size();
+        int availableWorkers = 0;
+        int busyWorkers = 0;
+        double sumGpu = 0.0;
+        double sumCpu = 0.0;
+        int metricsCount = 0;
+        long aggTx = 0L;
+        long aggRx = 0L;
+        long totalVram = 0L;
+        long usedVram = 0L;
+
+        for (WorkerView view : views) {
+            WorkerSnapshot snap = view.snapshot();
+            totalVram += snap.vramTotalBytes();
+            usedVram += snap.vramUsedBytes();
+            if (snap.state() == WorkerState.AVAILABLE) {
+                availableWorkers++;
+            } else if (snap.state() == WorkerState.BUSY) {
+                busyWorkers++;
+            }
+            WorkerMetrics m = view.latestMetrics();
+            if (m != null) {
+                sumGpu += m.gpuUtilizationPct();
+                sumCpu += m.cpuUtilizationPct();
+                aggTx += m.networkTxBps();
+                aggRx += m.networkRxBps();
+                metricsCount++;
+            }
+        }
+
+        double avgGpu = metricsCount > 0 ? sumGpu / metricsCount : 0.0;
+        double avgCpu = metricsCount > 0 ? sumCpu / metricsCount : 0.0;
+        int activeSessions = orchestrator.activeSessionCount();
+
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .field("capturedAtUtc", summary.generatedAt().toString())
+                .field("totalWorkers", totalWorkers)
+                .field("availableWorkers", availableWorkers)
+                .field("busyWorkers", busyWorkers)
+                .field("activeSessions", activeSessions)
+                .field("totalVramBytes", totalVram)
+                .field("usedVramBytes", usedVram)
+                .field("averageGpuUtilizationPct", avgGpu)
+                .field("averageCpuUtilizationPct", avgCpu)
+                .field("aggregateNetworkTxBps", aggTx)
+                .field("aggregateNetworkRxBps", aggRx)
+                .field("activeWorkers", summary.activeWorkers())
+                .field("totalThroughputTokensPerSec", summary.totalThroughputTokensPerSec())
+                .fieldRaw("workers", serializeWorkersArray(views))
+                .endObject();
+        return w.toString();
+    }
+
+    private static String serializeWorkersArray(List<WorkerView> views) {
+        JsonWriter w = new JsonWriter();
+        w.beginArray();
+        for (WorkerView view : views) {
+            writeWorkerJson(w, view);
+        }
+        w.endArray();
+        return w.toString();
+    }
+
+    private static void writeWorkerJson(JsonWriter w, WorkerView view) {
+        WorkerSnapshot snap = view.snapshot();
+        WorkerMetrics m = view.latestMetrics();
+        long ramUsed = m != null ? m.ramUsedBytes() : Math.max(0L, snap.ramTotalBytes() - snap.ramAvailableBytes());
+        double cpuPct = m != null ? m.cpuUtilizationPct() : 0.0;
+        double gpuPct = m != null ? m.gpuUtilizationPct() : 0.0;
+        long txBps = m != null ? m.networkTxBps() : 0L;
+        long rxBps = m != null ? m.networkRxBps() : 0L;
+
+        w.beginObject()
+                .field("workerId", snap.workerId())
+                .field("hostname", snap.p2pHost())
+                .field("state", snap.state().name())
+                .fieldNullable("assignedRole", view.assignedRole() == null ? null : view.assignedRole().name())
+                .fieldNullable("computeBackend", view.computeBackend())
+                .field("vramTotalBytes", snap.vramTotalBytes())
+                .field("vramAvailableBytes", snap.vramAvailableBytes())
+                .field("ramTotalBytes", snap.ramTotalBytes())
+                .field("ramAvailableBytes", snap.ramAvailableBytes())
+                .field("cpuUtilizationPct", cpuPct)
+                .field("gpuUtilizationPct", gpuPct)
+                .field("vramUsedBytes", snap.vramUsedBytes())
+                .field("ramUsedBytes", ramUsed)
+                .field("networkTxBps", txBps)
+                .field("networkRxBps", rxBps)
+                .field("activeSessions", snap.activeSessions())
+                .field("lastHeartbeatUtc", snap.lastSeen().toString())
+                .endObject();
+    }
+
+    private static String serializeTokenChunk(TokenChunkPayload chunk) {
+        String finishReason = chunk.finishReason() == FinishReason.UNSPECIFIED ? null : chunk.finishReason().name();
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .field("sessionId", chunk.sessionId())
+                .field("sequencePos", chunk.sequencePos())
+                .field("textChunk", chunk.textChunk())
+                .field("isFinal", chunk.isFinal())
+                .fieldNullable("finishReason", finishReason)
+                .endObject();
+        return w.toString();
+    }
+
+    private static SamplingConfig parseSamplingConfig(Map<String, Object> root) {
+        Map<String, Object> cfg = optionalObject(root, "samplingConfig");
+        if (cfg == null) {
+            cfg = optionalObject(root, "sampling");
+        }
+        if (cfg == null) {
+            return SamplingConfig.greedyDefault();
+        }
+        float temperature = (float) optionalDouble(cfg, "temperature", 0.7);
+        float topP = (float) optionalDouble(cfg, "topP", 0.9);
+        int topK = optionalInt(cfg, "topK", 40);
+        float minP = (float) optionalDouble(cfg, "minP", 0.0);
+        float repeatPenalty = (float) optionalDouble(cfg, "repeatPenalty", 1.0);
+        int repeatLastN = optionalInt(cfg, "repeatLastN", 64);
+        long seed = optionalLong(cfg, "seed", 0L);
+        boolean greedy = optionalBoolean(cfg, "greedy", false);
+        return new SamplingConfig(temperature, topP, topK, minP, repeatPenalty, repeatLastN, seed, greedy);
+    }
+
+    private static StopConfig parseStopConfig(Map<String, Object> root) {
+        Map<String, Object> cfg = optionalObject(root, "stopConfig");
+        if (cfg == null) {
+            cfg = optionalObject(root, "stop");
+        }
+        if (cfg == null) {
+            return new StopConfig(List.of(), DEFAULT_MAX_TOKENS, List.of());
+        }
+        int maxTokens = optionalInt(cfg, "maxTokens", DEFAULT_MAX_TOKENS);
+        List<Integer> eosTokenIds = optionalIntList(cfg, "eosTokenIds");
+        List<String> stopSequences = optionalStringList(cfg, "stopSequences");
+        return new StopConfig(eosTokenIds, maxTokens, stopSequences);
+    }
+
+    private static WorkerMetrics parseOptionalMetrics(String workerId, Map<String, Object> body) {
+        Map<String, Object> m = optionalObject(body, "metrics");
+        if (m == null) {
+            boolean hasFlatMetric = body.containsKey("cpuUtilizationPct")
+                    || body.containsKey("gpuUtilizationPct")
+                    || body.containsKey("vramTotalBytes")
+                    || body.containsKey("vramUsedBytes")
+                    || body.containsKey("throughputTokensPerSec")
+                    || body.containsKey("networkTxBps")
+                    || body.containsKey("networkRxBps");
+            if (!hasFlatMetric) {
+                return null;
+            }
+            m = body;
+        }
+        double cpuPct = optionalDouble(m, "cpuUtilizationPct", 0.0);
+        long ramUsed = optionalLong(m, "ramUsedBytes", 0L);
+        double gpuPct = optionalDouble(m, "gpuUtilizationPct", 0.0);
+        long vramTotal = optionalLong(m, "vramTotalBytes", 0L);
+        long vramUsed = optionalLong(m, "vramUsedBytes", 0L);
+        long txBps = optionalLong(m, "networkTxBps", 0L);
+        long rxBps = optionalLong(m, "networkRxBps", 0L);
+        double tokPerSec = optionalDouble(m, "throughputTokensPerSec", 0.0);
+        int activeSessions = optionalInt(m, "activeSessions", 0);
+        Instant recordedAt = optionalInstant(m, "recordedAt");
+        if (recordedAt == null) {
+            recordedAt = optionalInstant(m, "lastHeartbeatUtc");
+        }
+        if (recordedAt == null) {
+            recordedAt = Instant.now();
+        }
+        return new WorkerMetrics(
+                workerId,
+                cpuPct,
+                ramUsed,
+                gpuPct,
+                vramTotal,
+                vramUsed,
+                txBps,
+                rxBps,
+                tokPerSec,
+                activeSessions,
+                recordedAt);
+    }
+
+    private static String matchSingleSegment(String path, String prefix, String suffix) {
+        if (!path.startsWith(prefix) || !path.endsWith(suffix)) {
+            return null;
+        }
+        int start = prefix.length();
+        int end = path.length() - suffix.length();
+        if (end <= start) {
+            return null;
+        }
+        String rawSegment = path.substring(start, end);
+        if (rawSegment.indexOf('/') >= 0) {
+            return null;
+        }
+        return URLDecoder.decode(rawSegment, StandardCharsets.UTF_8);
+    }
+
+    private static void enqueueBounded(BlockingQueue<String> queue, String item) {
+        while (!queue.offer(item)) {
+            queue.poll();
+        }
+    }
+
+    private static void writeSseFrame(OutputStream out, String jsonPayload) throws IOException {
+        byte[] bytes = ("data: " + jsonPayload + "\n\n").getBytes(StandardCharsets.UTF_8);
+        out.write(bytes);
+        out.flush();
+    }
+
+    private static void closeQuietly(AutoCloseable closeable) {
+        try {
+            closeable.close();
+        } catch (Exception ignored) {
+            // Best-effort cleanup.
+        }
+    }
+
+    private static String readBodyUtf8(HttpExchange exchange) throws IOException {
+        try (InputStream in = exchange.getRequestBody();
+             ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buffer = new byte[4096];
+            int total = 0;
+            int read;
+            while ((read = in.read(buffer)) != -1) {
+                total += read;
+                if (total > MAX_BODY_BYTES) {
+                    throw new IllegalArgumentException("Request body exceeds maximum size of " + MAX_BODY_BYTES + " bytes");
+                }
+                out.write(buffer, 0, read);
+            }
+            return out.toString(StandardCharsets.UTF_8);
+        }
+    }
+
+    private static void sendMethodNotAllowed(HttpExchange exchange, String allowed) throws IOException {
+        exchange.getResponseHeaders().set("Allow", allowed);
+        sendError(exchange, 405, "METHOD_NOT_ALLOWED", "Method " + exchange.getRequestMethod() + " not allowed");
+    }
+
+    private static void sendError(HttpExchange exchange, int status, String code, String message) throws IOException {
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .field("error", code)
+                .field("message", message == null ? code : message)
+                .endObject();
+        sendJson(exchange, status, w.toString());
+    }
+
+    private static void sendJson(HttpExchange exchange, int status, String json) throws IOException {
+        byte[] bytes = json.getBytes(StandardCharsets.UTF_8);
+        exchange.getResponseHeaders().set("Content-Type", JSON_CONTENT_TYPE);
+        exchange.sendResponseHeaders(status, bytes.length);
+        try (OutputStream out = exchange.getResponseBody()) {
+            out.write(bytes);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // JSON value extraction helpers
+    // -----------------------------------------------------------------------
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> requireJsonObject(String raw) {
+        if (raw == null || raw.isBlank()) {
+            throw new IllegalArgumentException("Request body must be a JSON object");
+        }
+        Object parsed = new JsonParser(raw).parse();
+        if (!(parsed instanceof Map<?, ?> map)) {
+            throw new IllegalArgumentException("Expected JSON object at root");
+        }
+        return (Map<String, Object>) map;
+    }
+
+    @SuppressWarnings("unchecked")
+    private static Map<String, Object> optionalObject(Map<String, Object> map, String key) {
+        Object value = map.get(key);
+        if (value == null) {
+            return null;
+        }
+        if (!(value instanceof Map<?, ?> nested)) {
+            throw new IllegalArgumentException("Field '" + key + "' must be a JSON object");
+        }
+        return (Map<String, Object>) nested;
+    }
+
+    private static String requireString(Map<String, Object> map, String key) {
+        Object value = map.get(key);
+        if (!(value instanceof String str) || str.isBlank()) {
+            throw new IllegalArgumentException("Field '" + key + "' must be a non-blank string");
+        }
+        return str;
+    }
+
+    private static String optionalString(Map<String, Object> map, String key) {
+        Object value = map.get(key);
+        if (value == null) {
+            return null;
+        }
+        if (!(value instanceof String str)) {
+            throw new IllegalArgumentException("Field '" + key + "' must be a string");
+        }
+        return str;
+    }
+
+    private static long requireLong(Map<String, Object> map, String key) {
+        Object value = map.get(key);
+        if (!(value instanceof Number num)) {
+            throw new IllegalArgumentException("Field '" + key + "' must be a number");
+        }
+        if (value instanceof Long l) {
+            return l;
+        }
+        double d = num.doubleValue();
+        if (!Double.isFinite(d) || d != Math.rint(d)) {
+            throw new IllegalArgumentException("Field '" + key + "' must be an integer");
+        }
+        return (long) d;
+    }
+
+    private static long optionalLong(Map<String, Object> map, String key, long fallback) {
+        Object value = map.get(key);
+        if (value == null) {
+            return fallback;
+        }
+        return requireLong(map, key);
+    }
+
+    private static int optionalInt(Map<String, Object> map, String key, int fallback) {
+        Object value = map.get(key);
+        if (value == null) {
+            return fallback;
+        }
+        long l = requireLong(map, key);
+        if (l < Integer.MIN_VALUE || l > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Field '" + key + "' out of int32 range");
+        }
+        return (int) l;
+    }
+
+    private static double optionalDouble(Map<String, Object> map, String key, double fallback) {
+        Object value = map.get(key);
+        if (value == null) {
+            return fallback;
+        }
+        if (!(value instanceof Number num)) {
+            throw new IllegalArgumentException("Field '" + key + "' must be a number");
+        }
+        double d = num.doubleValue();
+        if (!Double.isFinite(d)) {
+            throw new IllegalArgumentException("Field '" + key + "' must be finite");
+        }
+        return d;
+    }
+
+    private static boolean optionalBoolean(Map<String, Object> map, String key, boolean fallback) {
+        Object value = map.get(key);
+        if (value == null) {
+            return fallback;
+        }
+        if (!(value instanceof Boolean b)) {
+            throw new IllegalArgumentException("Field '" + key + "' must be a boolean");
+        }
+        return b;
+    }
+
+    private static <E extends Enum<E>> E optionalEnum(Map<String, Object> map, String key, Class<E> enumType, E fallback) {
+        String raw = optionalString(map, key);
+        if (raw == null || raw.isBlank()) {
+            return fallback;
+        }
+        try {
+            return Enum.valueOf(enumType, raw.toUpperCase(java.util.Locale.ROOT));
+        } catch (IllegalArgumentException ex) {
+            throw new IllegalArgumentException("Invalid " + enumType.getSimpleName() + " value for '" + key + "': " + raw);
+        }
+    }
+
+    private static Instant optionalInstant(Map<String, Object> map, String key) {
+        String raw = optionalString(map, key);
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        try {
+            return Instant.parse(raw);
+        } catch (DateTimeParseException ex) {
+            throw new IllegalArgumentException("Invalid ISO-8601 instant for '" + key + "': " + raw);
+        }
+    }
+
+    private static List<Integer> optionalIntList(Map<String, Object> map, String key) {
+        Object value = map.get(key);
+        if (value == null) {
+            return List.of();
+        }
+        if (!(value instanceof List<?> list)) {
+            throw new IllegalArgumentException("Field '" + key + "' must be an array");
+        }
+        List<Integer> out = new ArrayList<>(list.size());
+        for (Object item : list) {
+            if (!(item instanceof Number num)) {
+                throw new IllegalArgumentException("Field '" + key + "' must contain integers");
+            }
+            long l = (item instanceof Long lv) ? lv : (long) num.doubleValue();
+            if (l < Integer.MIN_VALUE || l > Integer.MAX_VALUE) {
+                throw new IllegalArgumentException("Field '" + key + "' element out of int32 range");
+            }
+            out.add((int) l);
+        }
+        return out;
+    }
+
+    private static List<String> optionalStringList(Map<String, Object> map, String key) {
+        Object value = map.get(key);
+        if (value == null) {
+            return List.of();
+        }
+        if (!(value instanceof List<?> list)) {
+            throw new IllegalArgumentException("Field '" + key + "' must be an array");
+        }
+        List<String> out = new ArrayList<>(list.size());
+        for (Object item : list) {
+            if (!(item instanceof String s)) {
+                throw new IllegalArgumentException("Field '" + key + "' must contain strings");
+            }
+            out.add(s);
+        }
+        return out;
+    }
+
+    // -----------------------------------------------------------------------
+    // Compact RFC 8259 JSON serializer
+    // -----------------------------------------------------------------------
+
+    private static final class JsonWriter {
+        private final StringBuilder sb = new StringBuilder(128);
+        private boolean needsComma = false;
+
+        JsonWriter beginObject() {
+            commaIfNeeded();
+            sb.append('{');
+            needsComma = false;
+            return this;
+        }
+
+        JsonWriter endObject() {
+            sb.append('}');
+            needsComma = true;
+            return this;
+        }
+
+        JsonWriter beginArray() {
+            commaIfNeeded();
+            sb.append('[');
+            needsComma = false;
+            return this;
+        }
+
+        JsonWriter endArray() {
+            sb.append(']');
+            needsComma = true;
+            return this;
+        }
+
+        JsonWriter field(String name, String value) {
+            writeKey(name);
+            writeString(value);
+            needsComma = true;
+            return this;
+        }
+
+        JsonWriter fieldNullable(String name, String value) {
+            writeKey(name);
+            if (value == null) {
+                sb.append("null");
+            } else {
+                writeString(value);
+            }
+            needsComma = true;
+            return this;
+        }
+
+        JsonWriter field(String name, long value) {
+            writeKey(name);
+            sb.append(value);
+            needsComma = true;
+            return this;
+        }
+
+        JsonWriter field(String name, int value) {
+            writeKey(name);
+            sb.append(value);
+            needsComma = true;
+            return this;
+        }
+
+        JsonWriter field(String name, double value) {
+            writeKey(name);
+            sb.append(Double.isFinite(value) ? Double.toString(value) : "0.0");
+            needsComma = true;
+            return this;
+        }
+
+        JsonWriter field(String name, boolean value) {
+            writeKey(name);
+            sb.append(value);
+            needsComma = true;
+            return this;
+        }
+
+        JsonWriter fieldRaw(String name, String rawJson) {
+            writeKey(name);
+            sb.append(rawJson);
+            needsComma = true;
+            return this;
+        }
+
+        private void writeKey(String name) {
+            commaIfNeeded();
+            writeString(name);
+            sb.append(':');
+        }
+
+        private void commaIfNeeded() {
+            if (needsComma) {
+                sb.append(',');
+            }
+        }
+
+        private void writeString(String value) {
+            sb.append('"');
+            for (int i = 0; i < value.length(); i++) {
+                char c = value.charAt(i);
+                switch (c) {
+                    case '"' -> sb.append("\\\"");
+                    case '\\' -> sb.append("\\\\");
+                    case '\b' -> sb.append("\\b");
+                    case '\f' -> sb.append("\\f");
+                    case '\n' -> sb.append("\\n");
+                    case '\r' -> sb.append("\\r");
+                    case '\t' -> sb.append("\\t");
+                    default -> {
+                        if (c < 0x20) {
+                            sb.append(String.format(java.util.Locale.ROOT, "\\u%04x", (int) c));
+                        } else {
+                            sb.append(c);
+                        }
+                    }
+                }
+            }
+            sb.append('"');
+        }
+
+        @Override
+        public String toString() {
+            return sb.toString();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Minimal RFC 8259 recursive-descent JSON parser
+    // -----------------------------------------------------------------------
+
+    private static final class JsonParseException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        JsonParseException(String message) {
+            super(message);
+        }
+    }
+
+    private static final class JsonParser {
+        private static final int MAX_DEPTH = 64;
+        private final String input;
+        private int pos = 0;
+
+        JsonParser(String input) {
+            this.input = input;
+        }
+
+        Object parse() {
+            skipWhitespace();
+            Object value = parseValue(0);
+            skipWhitespace();
+            if (pos != input.length()) {
+                throw new JsonParseException("Unexpected trailing character at index " + pos);
+            }
+            return value;
+        }
+
+        private Object parseValue(int depth) {
+            if (depth > MAX_DEPTH) {
+                throw new JsonParseException("JSON nesting exceeds maximum depth of " + MAX_DEPTH);
+            }
+            skipWhitespace();
+            if (pos >= input.length()) {
+                throw new JsonParseException("Unexpected end of JSON input");
+            }
+            char c = input.charAt(pos);
+            return switch (c) {
+                case '{' -> parseObject(depth + 1);
+                case '[' -> parseArray(depth + 1);
+                case '"' -> parseString();
+                case 't' -> parseLiteral("true", Boolean.TRUE);
+                case 'f' -> parseLiteral("false", Boolean.FALSE);
+                case 'n' -> parseLiteral("null", null);
+                default -> {
+                    if (c == '-' || (c >= '0' && c <= '9')) {
+                        yield parseNumber();
+                    }
+                    throw new JsonParseException("Unexpected character '" + c + "' at index " + pos);
+                }
+            };
+        }
+
+        private Map<String, Object> parseObject(int depth) {
+            expect('{');
+            Map<String, Object> map = new LinkedHashMap<>();
+            skipWhitespace();
+            if (peek('}')) {
+                pos++;
+                return map;
+            }
+            while (true) {
+                skipWhitespace();
+                if (!peek('"')) {
+                    throw new JsonParseException("Expected string key at index " + pos);
+                }
+                String key = parseString();
+                skipWhitespace();
+                expect(':');
+                Object value = parseValue(depth);
+                map.put(key, value);
+                skipWhitespace();
+                if (peek('}')) {
+                    pos++;
+                    return map;
+                }
+                expect(',');
+            }
+        }
+
+        private List<Object> parseArray(int depth) {
+            expect('[');
+            List<Object> list = new ArrayList<>();
+            skipWhitespace();
+            if (peek(']')) {
+                pos++;
+                return list;
+            }
+            while (true) {
+                list.add(parseValue(depth));
+                skipWhitespace();
+                if (peek(']')) {
+                    pos++;
+                    return list;
+                }
+                expect(',');
+            }
+        }
+
+        private String parseString() {
+            expect('"');
+            StringBuilder sb = new StringBuilder();
+            while (pos < input.length()) {
+                char c = input.charAt(pos++);
+                if (c == '"') {
+                    return sb.toString();
+                }
+                if (c < 0x20) {
+                    throw new JsonParseException("Unescaped control character in string at index " + (pos - 1));
+                }
+                if (c == '\\') {
+                    if (pos >= input.length()) {
+                        throw new JsonParseException("Unterminated escape sequence");
+                    }
+                    char esc = input.charAt(pos++);
+                    switch (esc) {
+                        case '"' -> sb.append('"');
+                        case '\\' -> sb.append('\\');
+                        case '/' -> sb.append('/');
+                        case 'b' -> sb.append('\b');
+                        case 'f' -> sb.append('\f');
+                        case 'n' -> sb.append('\n');
+                        case 'r' -> sb.append('\r');
+                        case 't' -> sb.append('\t');
+                        case 'u' -> sb.append(parseUnicodeEscape());
+                        default -> throw new JsonParseException("Invalid escape '\\" + esc + "' at index " + (pos - 1));
+                    }
+                } else {
+                    sb.append(c);
+                }
+            }
+            throw new JsonParseException("Unterminated JSON string");
+        }
+
+        private char parseUnicodeEscape() {
+            if (pos + 4 > input.length()) {
+                throw new JsonParseException("Truncated \\u escape at index " + pos);
+            }
+            int code = 0;
+            for (int i = 0; i < 4; i++) {
+                int digit = Character.digit(input.charAt(pos + i), 16);
+                if (digit < 0) {
+                    throw new JsonParseException("Invalid hex digit in \\u escape at index " + (pos + i));
+                }
+                code = (code << 4) | digit;
+            }
+            pos += 4;
+            return (char) code;
+        }
+
+        private Number parseNumber() {
+            int start = pos;
+            if (peek('-')) {
+                pos++;
+            }
+            if (pos >= input.length()) {
+                throw new JsonParseException("Invalid number at index " + start);
+            }
+            if (peek('0')) {
+                pos++;
+            } else if (isDigit(input.charAt(pos))) {
+                while (pos < input.length() && isDigit(input.charAt(pos))) {
+                    pos++;
+                }
+            } else {
+                throw new JsonParseException("Invalid number at index " + start);
+            }
+
+            boolean isFloat = false;
+            if (pos < input.length() && peek('.')) {
+                isFloat = true;
+                pos++;
+                if (pos >= input.length() || !isDigit(input.charAt(pos))) {
+                    throw new JsonParseException("Invalid fractional number at index " + start);
+                }
+                while (pos < input.length() && isDigit(input.charAt(pos))) {
+                    pos++;
+                }
+            }
+            if (pos < input.length() && (peek('e') || peek('E'))) {
+                isFloat = true;
+                pos++;
+                if (pos < input.length() && (peek('+') || peek('-'))) {
+                    pos++;
+                }
+                if (pos >= input.length() || !isDigit(input.charAt(pos))) {
+                    throw new JsonParseException("Invalid exponent in number at index " + start);
+                }
+                while (pos < input.length() && isDigit(input.charAt(pos))) {
+                    pos++;
+                }
+            }
+
+            String token = input.substring(start, pos);
+            try {
+                if (!isFloat) {
+                    return Long.parseLong(token);
+                }
+            } catch (NumberFormatException ignored) {
+                // Fall through to double parsing for very large integer tokens.
+            }
+            try {
+                return Double.parseDouble(token);
+            } catch (NumberFormatException ex) {
+                throw new JsonParseException("Invalid number '" + token + "' at index " + start);
+            }
+        }
+
+        private Object parseLiteral(String literal, Object value) {
+            if (!input.startsWith(literal, pos)) {
+                throw new JsonParseException("Expected '" + literal + "' at index " + pos);
+            }
+            pos += literal.length();
+            return value;
+        }
+
+        private void skipWhitespace() {
+            while (pos < input.length()) {
+                char c = input.charAt(pos);
+                if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                    pos++;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        private boolean peek(char expected) {
+            return pos < input.length() && input.charAt(pos) == expected;
+        }
+
+        private void expect(char expected) {
+            if (pos >= input.length() || input.charAt(pos) != expected) {
+                throw new JsonParseException("Expected '" + expected + "' at index " + pos);
+            }
+            pos++;
+        }
+
+        private static boolean isDigit(char c) {
+            return c >= '0' && c <= '9';
+        }
+    }
+}

@@ -48,15 +48,19 @@
 - [x] `LlamaCppBackend` `IComputeBackend` adapter skeleton with explicit `GPUMESH_ENABLE_LLAMA_CPP` guard
 - [x] ADR-018 evaluation & patch spec (`docs/architecture/M4_LLAMA_CPP_DESIGN.md` — `llama_set_causal_attn(ctx, true)` + `inp_out_ids` shard-final `end_layer`)
 - [x] Unit test (`tests/unit/test_synthetic_gguf_loader.cpp` — `FIRST`, `MIDDLE`, `LAST`, `SINGLE`, tied embeddings)
+- [x] `ArtifactCacheManager` unit test (`tests/unit/test_artifact_cache.cpp`)
+- [x] End-to-end coordinator-to-4-worker orchestration + recovery simulation harness (`tests/simulation/test_e2e_recovery_sim.cpp`, CPU mock backend)
 - [ ] Live `llama.cpp` fork integration & real Llama 3.x closed-loop inference (requires local `llama.cpp` clone + Llama 3.x GGUF)
 - [ ] Live end-to-end session-level failure recovery recomputation on real shards
 
 ## Milestone 5: Monitoring and Dashboard — CORE COMPLETE
 - [x] PostgreSQL DDL schema for all 13 v1.2-frozen entities (`infrastructure/database/schema.sql`)
 - [x] Java 25 control-plane core (`DomainTypes`, `TelemetryHub`, `PipelineScheduler`, `ControlPlaneSelfTest`)
+- [x] Java 25 HTTP/SSE control-plane server fallback (`CoordinatorHttpServer`) + `JobOrchestrator` wiring (`HttpControlPlaneSelfTest`)
 - [x] `.NET 10` desktop client contract & HTTP/WebSocket client library (`apps/desktop/GPUmesh.Network/`, `tests/unit/desktop/GPUmesh.Contracts.Tests/`)
+- [x] `.NET 10` desktop modules `GPUmesh.Hardware`, `GPUmesh.Runtime`, `GPUmesh.Security` + `GPUmesh.Modules.Tests`
 - [ ] Spring Boot REST/WebSocket/gRPC server wiring & Flyway/PostgreSQL integration (requires pinned deps + `psql`)
-- [ ] WinUI 3 GUI views (`apps/desktop/GPUmesh.App/`) + SQLite settings storage
+- [ ] WinUI 3 GUI views (`apps/desktop/GPUmesh.App/`) + JSON/SQLite settings UI storage (JSON file store in `GPUmesh.Runtime`)
 - [ ] Coordinator-side `llama.cpp` C++/JNI tokenization sidecar (ADR-013)
 
 ## Milestone 6: Physical Network Workers
@@ -70,6 +74,15 @@
 - [ ] Resource-aware scheduling & benchmarks
 
 ## Latest Run Log
+### 2026-12-22 — M4/M5 Integration Slice (End-to-End Recovery Sim, HTTP Control Plane, Desktop Modules)
+- Added and verified:
+  - **C++20**: `ArtifactCacheManager` unit test + CPU-mock end-to-end orchestration/recovery simulation harness; CTest **8/8 PASSED** (0.75s).
+  - **Java 25** (`-Xlint:all -Werror`): `CoordinatorHttpServer` REST/SSE server + `JobOrchestrator` (fixed static initializer order); `ControlPlaneSelfTest` **14/14 PASSED**, `HttpControlPlaneSelfTest` **9/9 PASSED**.
+  - **.NET 10** (`TreatWarningsAsErrors`): `GPUmesh.Hardware` (nvidia-smi parser + hardware probe), `GPUmesh.Runtime` (`SessionStreamController`, `JsonFileSettingsStore`), `GPUmesh.Security` (SHA-256 integrity, HMAC manifest verifier, worker bearer tokens); `GPUmesh.Contracts.Tests` **12/12 PASSED**, `GPUmesh.Modules.Tests` **15/15 PASSED**.
+  - **Spec Validator** (`validate_specs.py`): **5/5 PASS**.
+- Note: `dotnet build` fails silently (`0 Error(s)`, exit 1) when run with a redirected `APPDATA` and a cleared NuGet config; the normal user environment builds and runs all .NET suites cleanly.
+- Next scheduled slice: Spring Boot + Flyway/PostgreSQL integration (blocked on pinned deps + `psql`), WinUI 3 GUI views, or live `llama.cpp` clone/model integration.
+
 ### 2026-12-22 — Milestones 4 Prep & 5 Core Complete
 - Built & verified across all 3 stacks with zero warnings:
   - **C++20** (`g++ 15.2.0` `-Wall -Wextra -Wpedantic`): CTest **6/6 PASSED** (0.44s).

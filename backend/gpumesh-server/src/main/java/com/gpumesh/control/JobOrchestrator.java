@@ -1,0 +1,696 @@
+package com.gpumesh.control;
+
+import com.gpumesh.model.DomainTypes.ExecutionStatus;
+import com.gpumesh.model.DomainTypes.ExecutionSummary;
+import com.gpumesh.model.DomainTypes.FinishReason;
+import com.gpumesh.model.DomainTypes.PipelineAssignment;
+import com.gpumesh.model.DomainTypes.SamplingConfig;
+import com.gpumesh.model.DomainTypes.SessionState;
+import com.gpumesh.model.DomainTypes.ShardAssignment;
+import com.gpumesh.model.DomainTypes.StageRole;
+import com.gpumesh.model.DomainTypes.StopConfig;
+import com.gpumesh.model.DomainTypes.TokenEvent;
+import com.gpumesh.model.DomainTypes.WorkerMetrics;
+import com.gpumesh.model.DomainTypes.WorkerSnapshot;
+import com.gpumesh.model.DomainTypes.WorkerState;
+import com.gpumesh.scheduler.PipelineScheduler;
+import com.gpumesh.scheduler.PipelineScheduler.InsufficientVramException;
+import com.gpumesh.scheduler.PipelineScheduler.ModelRequirements;
+import com.gpumesh.telemetry.TelemetryHub;
+
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.EnumMap;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.Map;
+import java.util.NoSuchElementException;
+import java.util.Objects;
+import java.util.Optional;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.function.Consumer;
+
+/**
+ * Thread-safe coordinator combining the worker registry, {@link PipelineScheduler},
+ * {@link TelemetryHub}, and v1.2-frozen inference session state machine.
+ */
+public final class JobOrchestrator {
+
+    private static final String DEFAULT_MODEL_VERSION = "1.0.0";
+    private static final long MAX_DEFAULT_SAFETY_MARGIN_BYTES = 256L * 1024L * 1024L;
+
+    private static final Set<SessionState> TERMINAL_STATES = EnumSet.of(
+            SessionState.COMPLETED,
+            SessionState.EVICTED,
+            SessionState.ALLOCATION_FAILED,
+            SessionState.PREFILL_FAILED,
+            SessionState.WORKER_LOST,
+            SessionState.CANCELLED,
+            SessionState.EXPIRED);
+    private static final Map<SessionState, Set<SessionState>> ALLOWED_TRANSITIONS = buildTransitionTable();
+
+    /** Result returned when a raw prompt job is accepted and scheduled. */
+    public record JobSubmissionResult(
+            String sessionId,
+            String jobId,
+            SessionState state,
+            PipelineAssignment pipeline
+    ) {
+        public JobSubmissionResult {
+            requireNonBlank(sessionId, "sessionId");
+            requireNonBlank(jobId, "jobId");
+            Objects.requireNonNull(state, "state must not be null");
+            Objects.requireNonNull(pipeline, "pipeline must not be null");
+        }
+    }
+
+    /** Detokenized UTF-8 token chunk payload pushed to session stream subscribers. */
+    public record TokenChunkPayload(
+            String sessionId,
+            int sequencePos,
+            String textChunk,
+            boolean isFinal,
+            FinishReason finishReason
+    ) {
+        public TokenChunkPayload {
+            requireNonBlank(sessionId, "sessionId");
+            if (sequencePos < 0) {
+                throw new IllegalArgumentException("sequencePos must be >= 0");
+            }
+            Objects.requireNonNull(textChunk, "textChunk must not be null");
+            Objects.requireNonNull(finishReason, "finishReason must not be null");
+        }
+    }
+
+    /** Enriched worker view merging capacity snapshot, telemetry metrics, and active role. */
+    public record WorkerView(
+            WorkerSnapshot snapshot,
+            WorkerMetrics latestMetrics,
+            StageRole assignedRole,
+            String computeBackend
+    ) {
+        public WorkerView {
+            Objects.requireNonNull(snapshot, "snapshot must not be null");
+        }
+    }
+
+    /** Summary view exposing both {@link ExecutionSummary} and the current {@link SessionState}. */
+    public record SessionSummaryView(
+            ExecutionSummary summary,
+            SessionState sessionState,
+            boolean terminal
+    ) {
+        public SessionSummaryView {
+            Objects.requireNonNull(summary, "summary must not be null");
+            Objects.requireNonNull(sessionState, "sessionState must not be null");
+        }
+    }
+
+    private static final class WorkerEntry {
+        private volatile WorkerSnapshot snapshot;
+        private volatile String computeBackend;
+
+        WorkerEntry(WorkerSnapshot snapshot, String computeBackend) {
+            this.snapshot = snapshot;
+            this.computeBackend = computeBackend;
+        }
+    }
+
+    private static final class TokenSubscriber {
+        final Consumer<TokenChunkPayload> onChunk;
+        final Runnable onClose;
+
+        TokenSubscriber(Consumer<TokenChunkPayload> onChunk, Runnable onClose) {
+            this.onChunk = onChunk;
+            this.onClose = onClose;
+        }
+    }
+
+    private static final class SessionRecord {
+        final String sessionId;
+        final String jobId;
+        final String modelId;
+        @SuppressWarnings("unused")
+        final String rawPrompt;
+        @SuppressWarnings("unused")
+        final SamplingConfig sampling;
+        @SuppressWarnings("unused")
+        final StopConfig stop;
+        final Instant startedAt;
+        final CopyOnWriteArrayList<TokenSubscriber> subscribers = new CopyOnWriteArrayList<>();
+
+        SessionState state = SessionState.CREATED;
+        PipelineAssignment pipeline;
+        Instant firstTokenAt;
+        Instant completedAt;
+        int generatedTokens;
+        FinishReason finishReason = FinishReason.UNSPECIFIED;
+        ExecutionSummary finalSummary;
+
+        SessionRecord(
+                String sessionId,
+                String jobId,
+                String modelId,
+                String rawPrompt,
+                SamplingConfig sampling,
+                StopConfig stop,
+                Instant startedAt
+        ) {
+            this.sessionId = sessionId;
+            this.jobId = jobId;
+            this.modelId = modelId;
+            this.rawPrompt = rawPrompt;
+            this.sampling = sampling;
+            this.stop = stop;
+            this.startedAt = startedAt;
+        }
+
+        void transitionTo(SessionState next) {
+            Set<SessionState> allowed = ALLOWED_TRANSITIONS.getOrDefault(state, Set.of());
+            if (!allowed.contains(next)) {
+                throw new IllegalStateException("Illegal session transition: " + state + " -> " + next);
+            }
+            this.state = next;
+        }
+
+        boolean isTerminal() {
+            return TERMINAL_STATES.contains(state);
+        }
+
+        ExecutionSummary buildSummary(Instant effectiveCompletedAt, ExecutionStatus status, FinishReason reason) {
+            Instant safeCompleted = effectiveCompletedAt.isBefore(startedAt) ? startedAt : effectiveCompletedAt;
+            double prefillMs = firstTokenAt != null ? elapsedMs(startedAt, firstTokenAt) : 0.0;
+            double decodeMs = firstTokenAt != null ? elapsedMs(firstTokenAt, safeCompleted) : 0.0;
+            double avgTokPerSec;
+            if (generatedTokens <= 0) {
+                avgTokPerSec = 0.0;
+            } else if (decodeMs > 0.0) {
+                avgTokPerSec = generatedTokens / (decodeMs / 1000.0);
+            } else {
+                double totalMs = elapsedMs(startedAt, safeCompleted);
+                avgTokPerSec = totalMs > 0.0 ? generatedTokens / (totalMs / 1000.0) : 0.0;
+            }
+            return new ExecutionSummary(
+                    sessionId,
+                    jobId,
+                    modelId,
+                    status,
+                    reason,
+                    0, // Raw prompt is never tokenized in Coordinator (ADR-013).
+                    generatedTokens,
+                    prefillMs,
+                    decodeMs,
+                    avgTokPerSec,
+                    0,
+                    startedAt,
+                    safeCompleted);
+        }
+    }
+
+    private final PipelineScheduler scheduler;
+    private final TelemetryHub telemetryHub;
+    private final ConcurrentHashMap<String, WorkerEntry> workers = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, SessionRecord> sessions = new ConcurrentHashMap<>();
+
+    public JobOrchestrator() {
+        this(new PipelineScheduler(), new TelemetryHub());
+    }
+
+    public JobOrchestrator(PipelineScheduler scheduler, TelemetryHub telemetryHub) {
+        this.scheduler = Objects.requireNonNull(scheduler, "scheduler must not be null");
+        this.telemetryHub = Objects.requireNonNull(telemetryHub, "telemetryHub must not be null");
+    }
+
+    public PipelineScheduler scheduler() {
+        return scheduler;
+    }
+
+    public TelemetryHub telemetryHub() {
+        return telemetryHub;
+    }
+
+    /** Registers or updates a worker capacity snapshot in the coordinator registry. */
+    public void registerWorker(WorkerSnapshot snapshot) {
+        registerWorker(snapshot, null);
+    }
+
+    /** Registers or updates a worker capacity snapshot with optional compute backend metadata. */
+    public void registerWorker(WorkerSnapshot snapshot, String computeBackend) {
+        Objects.requireNonNull(snapshot, "snapshot must not be null");
+        String normalizedBackend = (computeBackend == null || computeBackend.isBlank()) ? null : computeBackend;
+        workers.put(snapshot.workerId(), new WorkerEntry(snapshot, normalizedBackend));
+        telemetryHub.updateWorkerState(snapshot.workerId(), snapshot.state());
+    }
+
+    /** Records a worker heartbeat, optionally updating state and ingesting telemetry metrics. */
+    public WorkerSnapshot recordHeartbeat(String workerId, WorkerState state, WorkerMetrics metricsOpt) {
+        requireNonBlank(workerId, "workerId");
+        WorkerEntry entry = workers.get(workerId);
+        if (entry == null) {
+            throw new NoSuchElementException("Unknown worker: " + workerId);
+        }
+        if (metricsOpt != null && !metricsOpt.workerId().equals(workerId)) {
+            throw new IllegalArgumentException(
+                    "metrics.workerId (" + metricsOpt.workerId() + ") does not match path workerId (" + workerId + ")");
+        }
+
+        WorkerSnapshot updated;
+        synchronized (entry) {
+            WorkerSnapshot current = entry.snapshot;
+            WorkerState nextState = state != null ? state : current.state();
+            if (metricsOpt != null) {
+                long ramAvailable = Math.max(0L, current.ramTotalBytes() - Math.min(current.ramTotalBytes(), metricsOpt.ramUsedBytes()));
+                updated = new WorkerSnapshot(
+                        current.workerId(),
+                        nextState,
+                        metricsOpt.vramTotalBytes(),
+                        metricsOpt.vramUsedBytes(),
+                        current.ramTotalBytes(),
+                        ramAvailable,
+                        metricsOpt.activeSessions(),
+                        Math.max(current.maxConcurrentSessions(), Math.max(1, metricsOpt.activeSessions())),
+                        current.p2pHost(),
+                        current.p2pPort(),
+                        metricsOpt.recordedAt());
+            } else {
+                updated = new WorkerSnapshot(
+                        current.workerId(),
+                        nextState,
+                        current.vramTotalBytes(),
+                        current.vramUsedBytes(),
+                        current.ramTotalBytes(),
+                        current.ramAvailableBytes(),
+                        current.activeSessions(),
+                        current.maxConcurrentSessions(),
+                        current.p2pHost(),
+                        current.p2pPort(),
+                        Instant.now());
+            }
+            entry.snapshot = updated;
+        }
+
+        if (metricsOpt != null) {
+            telemetryHub.record(metricsOpt, updated.state());
+        } else {
+            telemetryHub.updateWorkerState(workerId, updated.state());
+        }
+        return updated;
+    }
+
+    /** Marks workers whose last heartbeat is older than {@code maxAge} as {@link WorkerState#DISCONNECTED}. */
+    public List<String> evictStaleWorkers(Duration maxAge) {
+        Objects.requireNonNull(maxAge, "maxAge must not be null");
+        if (maxAge.isNegative()) {
+            throw new IllegalArgumentException("maxAge must not be negative");
+        }
+        Instant cutoff = Instant.now().minus(maxAge);
+        List<String> evicted = new ArrayList<>();
+
+        for (Map.Entry<String, WorkerEntry> mapEntry : workers.entrySet()) {
+            WorkerEntry entry = mapEntry.getValue();
+            boolean changed = false;
+            synchronized (entry) {
+                WorkerSnapshot current = entry.snapshot;
+                if (current.state() != WorkerState.DISCONNECTED && current.lastSeen().isBefore(cutoff)) {
+                    entry.snapshot = new WorkerSnapshot(
+                            current.workerId(),
+                            WorkerState.DISCONNECTED,
+                            current.vramTotalBytes(),
+                            current.vramUsedBytes(),
+                            current.ramTotalBytes(),
+                            current.ramAvailableBytes(),
+                            current.activeSessions(),
+                            current.maxConcurrentSessions(),
+                            current.p2pHost(),
+                            current.p2pPort(),
+                            current.lastSeen());
+                    changed = true;
+                }
+            }
+            if (changed) {
+                telemetryHub.updateWorkerState(mapEntry.getKey(), WorkerState.DISCONNECTED);
+                evicted.add(mapEntry.getKey());
+            }
+        }
+        return List.copyOf(evicted);
+    }
+
+    /**
+     * Validates a raw prompt submission, schedules a pipeline via {@link PipelineScheduler},
+     * and transitions the session through {@code CREATED -> ALLOCATING -> PREFILLING}.
+     */
+    public JobSubmissionResult submitJob(
+            String modelId,
+            String rawPrompt,
+            int totalLayers,
+            long weightsBytes,
+            long globalsBytes,
+            long kvBytes,
+            SamplingConfig sampling,
+            StopConfig stop
+    ) {
+        requireNonBlank(modelId, "modelId");
+        requireNonBlank(rawPrompt, "prompt");
+        Objects.requireNonNull(sampling, "sampling must not be null");
+        Objects.requireNonNull(stop, "stop must not be null");
+
+        long safetyMarginBytes = Math.min(MAX_DEFAULT_SAFETY_MARGIN_BYTES, Math.max(0L, weightsBytes / 16L));
+        ModelRequirements requirements = new ModelRequirements(
+                modelId,
+                DEFAULT_MODEL_VERSION,
+                totalLayers,
+                weightsBytes,
+                globalsBytes,
+                kvBytes,
+                safetyMarginBytes);
+
+        String sessionId = "sess-" + UUID.randomUUID();
+        String jobId = "job-" + UUID.randomUUID();
+        Instant now = Instant.now();
+
+        SessionRecord record = new SessionRecord(sessionId, jobId, modelId, rawPrompt, sampling, stop, now);
+        PipelineAssignment pipeline;
+
+        synchronized (record) {
+            record.transitionTo(SessionState.ALLOCATING);
+            sessions.put(sessionId, record);
+            try {
+                pipeline = scheduler.plan(sessionId, 0, requirements, listWorkers());
+            } catch (InsufficientVramException ex) {
+                record.transitionTo(SessionState.ALLOCATION_FAILED);
+                record.completedAt = Instant.now();
+                record.finishReason = FinishReason.ERROR;
+                record.finalSummary = record.buildSummary(
+                        record.completedAt, ExecutionStatus.FAILED, FinishReason.ERROR);
+                throw ex;
+            }
+            record.pipeline = pipeline;
+            record.transitionTo(SessionState.PREFILLING);
+        }
+
+        return new JobSubmissionResult(sessionId, jobId, SessionState.PREFILLING, pipeline);
+    }
+
+    /**
+     * Transitions an active session to {@link SessionState#CANCELLED}, finalizes its summary,
+     * and notifies/closes all token stream subscribers.
+     */
+    public Optional<SessionState> cancelSession(String sessionId) {
+        requireNonBlank(sessionId, "sessionId");
+        SessionRecord record = sessions.get(sessionId);
+        if (record == null) {
+            return Optional.empty();
+        }
+
+        List<TokenSubscriber> toClose = List.of();
+        SessionState resultingState;
+        synchronized (record) {
+            if (record.isTerminal()) {
+                return Optional.of(record.state);
+            }
+            record.transitionTo(SessionState.CANCELLED);
+            record.finishReason = FinishReason.CANCELLED;
+            record.completedAt = Instant.now();
+            record.finalSummary = record.buildSummary(
+                    record.completedAt, ExecutionStatus.CANCELLED, FinishReason.CANCELLED);
+            resultingState = record.state;
+            toClose = new ArrayList<>(record.subscribers);
+            record.subscribers.clear();
+        }
+
+        closeSubscribers(toClose);
+        return Optional.of(resultingState);
+    }
+
+    /**
+     * Records a generated token event and pushes the detokenized UTF-8 chunk to subscribers.
+     * Tracks TTFT, generated token count, and completes the session when {@code event.isFinal()}.
+     */
+    public void recordTokenEvent(String sessionId, TokenEvent event, String utf8Chunk) {
+        requireNonBlank(sessionId, "sessionId");
+        Objects.requireNonNull(event, "event must not be null");
+        Objects.requireNonNull(utf8Chunk, "utf8Chunk must not be null");
+
+        SessionRecord record = sessions.get(sessionId);
+        if (record == null) {
+            throw new NoSuchElementException("Unknown session: " + sessionId);
+        }
+
+        TokenChunkPayload payload;
+        List<TokenSubscriber> notifyList;
+        List<TokenSubscriber> closeList = List.of();
+
+        synchronized (record) {
+            if (record.isTerminal()) {
+                return;
+            }
+            Instant effectiveTs = event.timestamp().isBefore(record.startedAt)
+                    ? record.startedAt
+                    : event.timestamp();
+
+            if (record.firstTokenAt == null) {
+                record.firstTokenAt = effectiveTs;
+                if (record.state == SessionState.PREFILLING) {
+                    record.transitionTo(SessionState.READY);
+                    record.transitionTo(SessionState.DECODING);
+                } else if (record.state == SessionState.READY) {
+                    record.transitionTo(SessionState.DECODING);
+                }
+            }
+
+            record.generatedTokens++;
+            payload = new TokenChunkPayload(
+                    sessionId,
+                    event.sequencePos(),
+                    utf8Chunk,
+                    event.isFinal(),
+                    event.finishReason());
+            notifyList = new ArrayList<>(record.subscribers);
+
+            if (event.isFinal()) {
+                FinishReason reason = event.finishReason() == FinishReason.UNSPECIFIED
+                        ? FinishReason.EOS_TOKEN
+                        : event.finishReason();
+                record.finishReason = reason;
+                record.completedAt = effectiveTs;
+                record.transitionTo(SessionState.COMPLETED);
+                record.finalSummary = record.buildSummary(
+                        record.completedAt, ExecutionStatus.COMPLETED, reason);
+                closeList = new ArrayList<>(record.subscribers);
+                record.subscribers.clear();
+            }
+        }
+
+        for (TokenSubscriber sub : notifyList) {
+            try {
+                sub.onChunk.accept(payload);
+            } catch (RuntimeException ignored) {
+                // Best-effort fan-out: one failing subscriber must not break token ingestion.
+            }
+        }
+        closeSubscribers(closeList);
+    }
+
+    /** Returns a deterministic snapshot of all registered workers sorted by workerId. */
+    public List<WorkerSnapshot> listWorkers() {
+        return workers.values().stream()
+                .map(entry -> entry.snapshot)
+                .sorted(Comparator.comparing(WorkerSnapshot::workerId))
+                .toList();
+    }
+
+    /** Returns enriched views combining worker capacity snapshots, telemetry metrics, and active roles. */
+    public List<WorkerView> listWorkerViews() {
+        Map<String, StageRole> activeRoles = new ConcurrentHashMap<>();
+        for (SessionRecord record : sessions.values()) {
+            PipelineAssignment pipeline;
+            boolean active;
+            synchronized (record) {
+                active = !record.isTerminal();
+                pipeline = record.pipeline;
+            }
+            if (active && pipeline != null) {
+                for (ShardAssignment stage : pipeline.stages()) {
+                    activeRoles.putIfAbsent(stage.workerId(), stage.role());
+                }
+            }
+        }
+
+        List<WorkerView> views = new ArrayList<>(workers.size());
+        for (WorkerEntry entry : workers.values()) {
+            WorkerSnapshot snap = entry.snapshot;
+            WorkerMetrics metrics = telemetryHub.latest(snap.workerId()).orElse(null);
+            views.add(new WorkerView(snap, metrics, activeRoles.get(snap.workerId()), entry.computeBackend));
+        }
+        views.sort(Comparator.comparing(v -> v.snapshot().workerId()));
+        return List.copyOf(views);
+    }
+
+    /** Returns the count of currently non-terminal sessions. */
+    public int activeSessionCount() {
+        int count = 0;
+        for (SessionRecord record : sessions.values()) {
+            synchronized (record) {
+                if (!record.isTerminal()) {
+                    count++;
+                }
+            }
+        }
+        return count;
+    }
+
+    public Optional<SessionState> getSessionState(String sessionId) {
+        requireNonBlank(sessionId, "sessionId");
+        SessionRecord record = sessions.get(sessionId);
+        if (record == null) {
+            return Optional.empty();
+        }
+        synchronized (record) {
+            return Optional.of(record.state);
+        }
+    }
+
+    public Optional<ExecutionSummary> getExecutionSummary(String sessionId) {
+        return getSessionSummaryView(sessionId).map(SessionSummaryView::summary);
+    }
+
+    public Optional<SessionSummaryView> getSessionSummaryView(String sessionId) {
+        requireNonBlank(sessionId, "sessionId");
+        SessionRecord record = sessions.get(sessionId);
+        if (record == null) {
+            return Optional.empty();
+        }
+        synchronized (record) {
+            if (record.finalSummary != null) {
+                return Optional.of(new SessionSummaryView(record.finalSummary, record.state, true));
+            }
+            ExecutionStatus status = switch (record.state) {
+                case CREATED, ALLOCATING -> ExecutionStatus.ACCEPTED;
+                case PREFILLING, READY -> ExecutionStatus.RUNNING;
+                case DECODING -> ExecutionStatus.DECODE_STEP;
+                case COMPLETED -> ExecutionStatus.COMPLETED;
+                case CANCELLED -> ExecutionStatus.CANCELLED;
+                default -> ExecutionStatus.FAILED;
+            };
+            ExecutionSummary live = record.buildSummary(Instant.now(), status, record.finishReason);
+            return Optional.of(new SessionSummaryView(live, record.state, record.isTerminal()));
+        }
+    }
+
+    /** Subscribes to detokenized UTF-8 chunks for the given session. */
+    public AutoCloseable subscribeTokens(String sessionId, Consumer<TokenChunkPayload> listener) {
+        return subscribeTokens(sessionId, listener, () -> {});
+    }
+
+    /** Subscribes to token chunks with a close callback invoked when the session completes or is cancelled. */
+    public AutoCloseable subscribeTokens(
+            String sessionId,
+            Consumer<TokenChunkPayload> listener,
+            Runnable onClose
+    ) {
+        requireNonBlank(sessionId, "sessionId");
+        Objects.requireNonNull(listener, "listener must not be null");
+        Objects.requireNonNull(onClose, "onClose must not be null");
+
+        SessionRecord record = sessions.get(sessionId);
+        if (record == null) {
+            throw new NoSuchElementException("Unknown session: " + sessionId);
+        }
+
+        TokenSubscriber subscriber = new TokenSubscriber(listener, onClose);
+        boolean alreadyTerminal;
+        synchronized (record) {
+            alreadyTerminal = record.isTerminal();
+            if (!alreadyTerminal) {
+                record.subscribers.add(subscriber);
+            }
+        }
+        if (alreadyTerminal) {
+            onClose.run();
+            return () -> {};
+        }
+        return () -> record.subscribers.remove(subscriber);
+    }
+
+    private static void closeSubscribers(List<TokenSubscriber> subscribers) {
+        for (TokenSubscriber sub : subscribers) {
+            try {
+                sub.onClose.run();
+            } catch (RuntimeException ignored) {
+                // Best-effort close notification.
+            }
+        }
+    }
+
+    private static double elapsedMs(Instant start, Instant end) {
+        Duration d = Duration.between(start, end);
+        if (d.isNegative()) {
+            return 0.0;
+        }
+        return (d.getSeconds() * 1_000.0) + (d.getNano() / 1_000_000.0);
+    }
+
+    private static Map<SessionState, Set<SessionState>> buildTransitionTable() {
+        EnumMap<SessionState, Set<SessionState>> table = new EnumMap<>(SessionState.class);
+        table.put(SessionState.CREATED, EnumSet.of(
+                SessionState.ALLOCATING,
+                SessionState.CANCELLED,
+                SessionState.EXPIRED,
+                SessionState.EVICTED));
+        table.put(SessionState.ALLOCATING, EnumSet.of(
+                SessionState.PREFILLING,
+                SessionState.ALLOCATION_FAILED,
+                SessionState.WORKER_LOST,
+                SessionState.CANCELLED,
+                SessionState.EXPIRED,
+                SessionState.EVICTED));
+        table.put(SessionState.PREFILLING, EnumSet.of(
+                SessionState.READY,
+                SessionState.DECODING,
+                SessionState.PREFILL_FAILED,
+                SessionState.WORKER_LOST,
+                SessionState.RECOVERY_REQUIRED,
+                SessionState.CANCELLED,
+                SessionState.EXPIRED,
+                SessionState.EVICTED));
+        table.put(SessionState.READY, EnumSet.of(
+                SessionState.DECODING,
+                SessionState.COMPLETED,
+                SessionState.WORKER_LOST,
+                SessionState.RECOVERY_REQUIRED,
+                SessionState.CANCELLED,
+                SessionState.EXPIRED,
+                SessionState.EVICTED));
+        table.put(SessionState.DECODING, EnumSet.of(
+                SessionState.COMPLETED,
+                SessionState.WORKER_LOST,
+                SessionState.RECOVERY_REQUIRED,
+                SessionState.CANCELLED,
+                SessionState.EXPIRED,
+                SessionState.EVICTED));
+        table.put(SessionState.RECOVERY_REQUIRED, EnumSet.of(
+                SessionState.ALLOCATING,
+                SessionState.PREFILLING,
+                SessionState.DECODING,
+                SessionState.WORKER_LOST,
+                SessionState.CANCELLED,
+                SessionState.EXPIRED,
+                SessionState.EVICTED));
+        for (SessionState terminal : TERMINAL_STATES) {
+            table.put(terminal, EnumSet.noneOf(SessionState.class));
+        }
+        return Map.copyOf(table);
+    }
+
+    private static String requireNonBlank(String value, String field) {
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException(field + " must not be null or blank");
+        }
+        return value;
+    }
+}
