@@ -2,6 +2,11 @@ cmake_minimum_required(VERSION 3.20)
 project(gpumesh_compute_engine VERSION 0.1.0 LANGUAGES CXX)
 
 option(GPUMESH_BUILD_TESTS "Build GPUmesh unit and simulation tests" ON)
+option(GPUMESH_ENABLE_LLAMA_CPP "Enable the live llama.cpp backend (requires a local llama.cpp clone and prebuilt libraries)" OFF)
+set(GPUMESH_LLAMA_CPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/llama.cpp"
+    CACHE PATH "Path to a local llama.cpp clone")
+set(GPUMESH_LLAMA_CPP_BUILD_DIR "${GPUMESH_LLAMA_CPP_DIR}/build"
+    CACHE PATH "Path to the prebuilt llama.cpp CMake build directory")
 
 add_library(gpumesh_core INTERFACE)
 target_include_directories(gpumesh_core
@@ -105,6 +110,47 @@ target_include_directories(gpumesh_llama_cpp_adapter
 target_link_libraries(gpumesh_llama_cpp_adapter PUBLIC gpumesh_core gpumesh_model_loader)
 target_compile_features(gpumesh_llama_cpp_adapter PUBLIC cxx_std_20)
 gpumesh_apply_warnings(gpumesh_llama_cpp_adapter)
+
+if(GPUMESH_ENABLE_LLAMA_CPP)
+    get_filename_component(GPUMESH_LLAMA_CPP_DIR "${GPUMESH_LLAMA_CPP_DIR}" ABSOLUTE)
+    get_filename_component(GPUMESH_LLAMA_CPP_BUILD_DIR "${GPUMESH_LLAMA_CPP_BUILD_DIR}" ABSOLUTE)
+
+    if(NOT EXISTS "${GPUMESH_LLAMA_CPP_DIR}/include/llama.h")
+        message(FATAL_ERROR
+            "GPUMESH_ENABLE_LLAMA_CPP=ON but llama.h was not found under "
+            "'${GPUMESH_LLAMA_CPP_DIR}/include'. Set GPUMESH_LLAMA_CPP_DIR to a local llama.cpp clone.")
+    endif()
+
+    # Pinned static libraries from the llama.cpp CPU build (M4_LLAMA_CPP_DESIGN.md Section 6).
+    set(GPUMESH_LLAMA_CPP_LIBRARIES
+        "${GPUMESH_LLAMA_CPP_BUILD_DIR}/src/libllama.a"
+        "${GPUMESH_LLAMA_CPP_BUILD_DIR}/ggml/src/ggml.a"
+        "${GPUMESH_LLAMA_CPP_BUILD_DIR}/ggml/src/ggml-cpu.a"
+        "${GPUMESH_LLAMA_CPP_BUILD_DIR}/ggml/src/ggml-base.a"
+    )
+    foreach(_gpumesh_llama_lib IN LISTS GPUMESH_LLAMA_CPP_LIBRARIES)
+        if(NOT EXISTS "${_gpumesh_llama_lib}")
+            message(FATAL_ERROR
+                "GPUMESH_ENABLE_LLAMA_CPP=ON but prebuilt library '${_gpumesh_llama_lib}' was not found. "
+                "Build llama.cpp first (docs/architecture/M4_LLAMA_CPP_DESIGN.md Section 6) or set "
+                "GPUMESH_LLAMA_CPP_BUILD_DIR.")
+        endif()
+    endforeach()
+
+    target_compile_definitions(gpumesh_llama_cpp_adapter PUBLIC GPUMESH_ENABLE_LLAMA_CPP=1)
+    target_include_directories(gpumesh_llama_cpp_adapter PUBLIC
+        "${GPUMESH_LLAMA_CPP_DIR}/include"
+        "${GPUMESH_LLAMA_CPP_DIR}/ggml/include"
+    )
+    target_link_libraries(gpumesh_llama_cpp_adapter PUBLIC ${GPUMESH_LLAMA_CPP_LIBRARIES})
+    if(WIN32)
+        target_link_libraries(gpumesh_llama_cpp_adapter PUBLIC ws2_32)
+    endif()
+    find_package(OpenMP QUIET)
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(gpumesh_llama_cpp_adapter PUBLIC OpenMP::OpenMP_CXX)
+    endif()
+endif()
 
 # Standalone mock worker process executable
 add_executable(gpumesh_mock_worker

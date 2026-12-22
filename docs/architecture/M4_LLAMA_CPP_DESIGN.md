@@ -1,6 +1,6 @@
 # Milestone 4 Design: `llama.cpp` Runtime Integration (ADR-018)
 
-**Status:** Prep Complete — Ready for Local `llama.cpp` Clone & Model Validation  
+**Status:** Prep Complete — Local `llama.cpp` clone pinned and CPU-built; awaiting Llama 3.x GGUF model file  
 **Baseline:** GPUmesh Architecture Specification `v1.2-frozen`  
 **Related Contracts:** [ARCHITECTURE_v1.2-frozen.md](./ARCHITECTURE_v1.2-frozen.md), [M3_LOADING_DECISION.md](./M3_LOADING_DECISION.md), [MANIFEST_SCHEMA.md](./MANIFEST_SCHEMA.md)  
 **Default Build Flag:** `GPUMESH_ENABLE_LLAMA_CPP=OFF` (safe build and error-returning stub when no local `llama.cpp` clone is present)
@@ -130,27 +130,36 @@ Per `ARCHITECTURE_v1.2-frozen.md` Section 2:
 
 ## 6. Build & Validation Steps (Once `llama.cpp` + Model Are Available)
 
+**Pinned upstream commit:** `892a853fd86852ea26e14c68d1202954b8b4b12d` (`892a853`, 2026-12-22, “CUDA: allow non contiguous src0 in IM2COL (#35469)”) in `third_party/llama.cpp` (not tracked by git; see `.gitignore`).
+
 1. **Clone and pin `llama.cpp`:**
-   ```powershell
-   git clone https://github.com/ggml-org/llama.cpp.git third_party/llama.cpp
-   git -C third_party/llama.cpp checkout <PINNED_COMMIT_SHA>
+   ```bash
+   git clone --depth 1 https://github.com/ggml-org/llama.cpp.git third_party/llama.cpp
+   git -C third_party/llama.cpp checkout 892a853fd86852ea26e14c68d1202954b8b4b12d
    ```
 2. **Apply the two Milestone 4 patches** from Section 3:
    - Explicit `llama_set_causal_attn(ctx, true)` on `FIRST` / `MIDDLE` contexts.
    - Shard-final `inp_out_ids` check (`il == shard_end_layer`).
    - Expose hidden-state activation input/output hooks for `FIRST` / `MIDDLE` / `LAST` stages.
 3. **Build `llama.cpp` (CPU baseline first, then GPU backend):**
-   ```powershell
-   cmake -S third_party/llama.cpp -B third_party/llama.cpp/build -DBUILD_SHARED_LIBS=OFF
-   cmake --build third_party/llama.cpp/build --config Release -j
+   ```bash
+   cmake -S third_party/llama.cpp -B third_party/llama.cpp/build \
+     -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release \
+     -DBUILD_SHARED_LIBS=OFF -DGGML_CCACHE=OFF \
+     -DLLAMA_BUILD_TESTS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TOOLS=OFF \
+     -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_COMMON=OFF -DLLAMA_BUILD_APP=OFF \
+     -DGGML_NATIVE=ON
+   cmake --build third_party/llama.cpp/build --config Release -j 8
    ```
+   On Windows, the `MinGW Makefiles` generator needs `mingw32-make` (MSYS2 UCRT64) and `g++` on `PATH`.
 4. **Build GPUmesh with `GPUMESH_ENABLE_LLAMA_CPP=ON`:**
-   ```powershell
-   cmake -S compute-engine -B compute-engine/build `
-     -DGPUMESH_ENABLE_LLAMA_CPP=ON `
-     -DLLAMA_CPP_DIR="D:/GPU Project/GPUmesh/third_party/llama.cpp"
+   ```bash
+   cmake -S compute-engine -B compute-engine/build \
+     -DGPUMESH_ENABLE_LLAMA_CPP=ON \
+     -DGPUMESH_LLAMA_CPP_DIR="D:/GPU Project/GPUmesh/third_party/llama.cpp"
    cmake --build compute-engine/build -j
    ```
+   `GPUMESH_LLAMA_CPP_BUILD_DIR` defaults to `${GPUMESH_LLAMA_CPP_DIR}/build`; set it if `llama.cpp` was built into a different directory.
 5. **Run unit tests (works with zero external model):**
    - `gpumesh_test_synthetic_gguf_loader` verifies GGUF v3 header validity, 32-byte alignment, exact tensor membership for `FIRST`/`MIDDLE`/`LAST`/`SINGLE` (untied and tied), metadata keys, and byte-for-byte SHA-256 payload parity.
 6. **Run real-model parity validation (requires Llama 3.x GGUF):**

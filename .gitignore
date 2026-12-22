@@ -8,6 +8,7 @@ tests/unit/desktop/**/bin/
 tests/unit/desktop/**/obj/
 apps/web/gpumesh-web/node_modules/
 apps/web/gpumesh-web/dist/
+third_party/llama.cpp/
 
 # Local caches & model artifacts
 cache/

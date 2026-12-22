@@ -6,8 +6,9 @@
 
 ## Environment Status
 - Available: `git 2.56.1`, `cmake 4.4.4`, `g++ 15.2.0` (MSYS2 UCRT64), JDK `25.0.5.1`, `mvn 3.10.3`, `.NET SDK 10.0.405` (and `9.0.321`), `python 3.12`
+- Local `llama.cpp` clone: present at `third_party/llama.cpp` (git-ignored) at pinned commit `892a853fd86852ea26e14c68d1202954b8b4b12d`; CPU-only static build at `third_party/llama.cpp/build` (`libllama.a`, `ggml.a`, `ggml-cpu.a`, `ggml-base.a`)
 - External dependencies still needed for remaining live integration:
-  - Local `llama.cpp` clone + Llama 3.x `llama`-architecture GGUF test model (Milestone 4 real inference)
+  - Llama 3.x `llama`-architecture GGUF test model (Milestone 4 real inference); recommended path `models/test-models/Llama-3.2-1B-Instruct-Q4_K_M.gguf` (~0.81 GB)
   - `protoc` (or Maven `protobuf-maven-plugin` once online Spring Boot/gRPC deps are pinned)
   - PostgreSQL (`psql`) instance (Milestone 5 live DB migration/persistence)
   - Second physical PC on LAN (Milestone 6 multi-PC validation)
@@ -74,6 +75,13 @@
 - [ ] Resource-aware scheduling & benchmarks
 
 ## Latest Run Log
+### 2026-12-22 — llama.cpp Setup (Pinned CPU Build + CMake Option)
+- Cloned `llama.cpp` into `third_party/llama.cpp` (git-ignored), pinned commit `892a853fd86852ea26e14c68d1202954b8b4b12d` (2026-12-22).
+- CPU-only static build (CMake 4.4.4, `MinGW Makefiles`, g++ 15.2.0, `BUILD_SHARED_LIBS=OFF`, `GGML_NATIVE=ON`, tests/tools/examples/server/common/app off): `libllama.a`, `ggml.a`, `ggml-cpu.a`, `ggml-base.a`.
+- Added `GPUMESH_ENABLE_LLAMA_CPP` (default `OFF`) with `GPUMESH_LLAMA_CPP_DIR` and `GPUMESH_LLAMA_CPP_BUILD_DIR` in `compute-engine/CMakeLists.txt`. When `ON`, the adapter links the prebuilt static libs, adds `include/` and `ggml/include/`, and defines `GPUMESH_ENABLE_LLAMA_CPP=1`.
+- Verified configure + build with `-DGPUMESH_ENABLE_LLAMA_CPP=ON`; CTest **8/8 PASSED** (0.76s). The hooks in `llama_cpp_backend.cpp` still return errors until the live integration is written.
+- Next: download a Llama 3.x GGUF model file, then implement the adapter hooks and real-model parity validation.
+
 ### 2026-12-22 — M4/M5 Integration Slice (End-to-End Recovery Sim, HTTP Control Plane, Desktop Modules)
 - Added and verified:
   - **C++20**: `ArtifactCacheManager` unit test + CPU-mock end-to-end orchestration/recovery simulation harness; CTest **8/8 PASSED** (0.75s).
