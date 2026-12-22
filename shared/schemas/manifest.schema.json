@@ -1,0 +1,342 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://gpumesh.dev/schemas/manifest.v1.schema.json",
+  "title": "GPUmesh Canonical GGUF Artifact Manifest (v1.2-frozen)",
+  "description": "Manifest describing a single canonical Llama GGUF artifact for selective HTTP Range retrieval, per-tensor and per-layer SHA-256 verification, and dynamic layer-wise pipeline sharding.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "model_id",
+    "architecture",
+    "format",
+    "version",
+    "tied_embeddings",
+    "artifact",
+    "global_tensors",
+    "tensors",
+    "layers"
+  ],
+  "properties": {
+    "model_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-zA-Z0-9._-]+$",
+      "description": "Unique canonical model identifier used in control-plane RPCs and worker cache directory names."
+    },
+    "architecture": {
+      "const": "llama",
+      "description": "Model architecture. Frozen to \"llama\" (standard Llama 3 / 3.x) for v1.2-frozen."
+    },
+    "format": {
+      "const": "GGUF",
+      "description": "Canonical artifact container format. Frozen to \"GGUF\" for v1.2-frozen."
+    },
+    "version": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Manifest or model revision identifier (e.g., \"1.0.0\" or schema revision)."
+    },
+    "tied_embeddings": {
+      "type": "boolean",
+      "description": "True when the LM head reuses token_embd.weight and output.weight is absent from the GGUF."
+    },
+    "artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "filename",
+        "size_bytes",
+        "sha256"
+      ],
+      "properties": {
+        "filename": {
+          "type": "string",
+          "minLength": 6,
+          "pattern": "^[^/\\\\]+\\.gguf$",
+          "description": "Canonical GGUF filename served via HTTP Range requests (no path separators)."
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Total byte size of the canonical GGUF file."
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        },
+        "gguf_version": {
+          "type": "integer",
+          "enum": [2, 3],
+          "description": "Optional GGUF container header version."
+        },
+        "alignment": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Optional GGUF tensor data alignment in bytes (typically 32)."
+        },
+        "data_section_offset": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Optional absolute byte offset where the GGUF tensor data section begins (absolute_offset - offset)."
+        }
+      }
+    },
+    "global_tensors": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "token_embd.weight",
+        "output_norm.weight"
+      ],
+      "properties": {
+        "token_embd.weight": {
+          "$ref": "#/$defs/global_tensor_entry"
+        },
+        "output_norm.weight": {
+          "$ref": "#/$defs/global_tensor_entry"
+        },
+        "output.weight": {
+          "$ref": "#/$defs/global_tensor_entry"
+        }
+      },
+      "description": "Model-global tensors outside transformer layers. output.weight is required when tied_embeddings is false and forbidden when tied_embeddings is true."
+    },
+    "tensors": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/tensor_entry"
+      },
+      "description": "Complete flat index of all tensors in the GGUF (global and per-layer) with both GGUF-relative offset and absolute_offset."
+    },
+    "layers": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/layer_entry"
+      },
+      "description": "Per-transformer-layer groupings (0..L-1) with sorted tensor_names and canonical per-layer SHA-256 digests."
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": true,
+      "description": "Optional non-normative GGUF metadata (e.g., num_layers, vocab_size, hidden_size, context_length, generated_at)."
+    }
+  },
+  "if": {
+    "properties": {
+      "tied_embeddings": {
+        "const": false
+      }
+    },
+    "required": [
+      "tied_embeddings"
+    ]
+  },
+  "then": {
+    "properties": {
+      "global_tensors": {
+        "required": [
+          "output.weight"
+        ]
+      }
+    }
+  },
+  "else": {
+    "properties": {
+      "global_tensors": {
+        "not": {
+          "required": [
+            "output.weight"
+          ]
+        }
+      }
+    }
+  },
+  "$defs": {
+    "sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$",
+      "description": "Lowercase hexadecimal SHA-256 digest (64 hex chars)."
+    },
+    "ggml_data_type": {
+      "type": "string",
+      "enum": [
+        "F32",
+        "F16",
+        "BF16",
+        "F64",
+        "I8",
+        "I16",
+        "I32",
+        "I64",
+        "Q4_0",
+        "Q4_1",
+        "Q5_0",
+        "Q5_1",
+        "Q8_0",
+        "Q8_1",
+        "Q2_K",
+        "Q3_K",
+        "Q4_K",
+        "Q5_K",
+        "Q6_K",
+        "Q8_K",
+        "IQ1_S",
+        "IQ1_M",
+        "IQ2_XXS",
+        "IQ2_XS",
+        "IQ2_S",
+        "IQ3_XXS",
+        "IQ3_S",
+        "IQ4_NL",
+        "IQ4_XS",
+        "FP32",
+        "FP16",
+        "INT32"
+      ],
+      "description": "GGUF/GGML tensor storage data type."
+    },
+    "tensor_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "layer",
+        "shape",
+        "data_type",
+        "offset",
+        "absolute_offset",
+        "size_bytes",
+        "sha256"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Canonical GGUF tensor name (e.g., \"blk.0.attn_q.weight\", \"token_embd.weight\")."
+        },
+        "layer": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Zero-based transformer layer index (0..L-1), or null for global tensors."
+        },
+        "shape": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "description": "Tensor dimensions in GGUF order."
+        },
+        "data_type": {
+          "$ref": "#/$defs/ggml_data_type"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "GGUF-relative byte offset from the start of the tensor data section."
+        },
+        "absolute_offset": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Absolute byte offset from byte 0 of the canonical GGUF file (data_section_offset + offset)."
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Serialized tensor byte length in the GGUF file."
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "global_tensor_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "shape",
+        "data_type",
+        "offset",
+        "absolute_offset",
+        "size_bytes",
+        "sha256"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "layer": {
+          "type": "null"
+        },
+        "shape": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "data_type": {
+          "$ref": "#/$defs/ggml_data_type"
+        },
+        "offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "absolute_offset": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256"
+        }
+      }
+    },
+    "layer_entry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "layer",
+        "tensor_names",
+        "size_bytes",
+        "sha256"
+      ],
+      "properties": {
+        "layer": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Zero-based transformer layer index."
+        },
+        "tensor_names": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Tensor names belonging to this layer, sorted in ascending UTF-8/ASCII ordinal order."
+        },
+        "size_bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Sum of size_bytes for all tensors in this layer."
+        },
+        "sha256": {
+          "$ref": "#/$defs/sha256",
+          "description": "SHA-256 over the canonical sorted \"<tensor_name>:<tensor_sha256>\\n\" UTF-8 sequence."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,27 @@
+# Build outputs
+compute-engine/build/
+build/
+backend/gpumesh-server/target/
+apps/desktop/**/bin/
+apps/desktop/**/obj/
+apps/web/gpumesh-web/node_modules/
+apps/web/gpumesh-web/dist/
+
+# Local caches & model artifacts
+cache/
+models/test-models/*.gguf
+*.gguf
+*.bin
+*.sqlite
+*.db
+
+# IDE / OS / Python
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+Thumbs.db
+.DS_Store
+__pycache__/
+*.pyc

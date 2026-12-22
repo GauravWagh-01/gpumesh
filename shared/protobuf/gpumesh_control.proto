@@ -1,0 +1,507 @@
+syntax = "proto3";
+
+package gpumesh.control.v1;
+
+option java_multiple_files = true;
+option java_package = "com.gpumesh.control.v1";
+option java_outer_classname = "GpumeshControlProto";
+option csharp_namespace = "Gpumesh.Control.V1";
+
+// GPUmesh Control Plane Protocol (v1.2-frozen)
+//
+// Architectural invariant (ADR-011 / ADR-013 / ADR-021 / ADR-022):
+// - This service carries CONTROL messages only.
+// - NO intermediate activation tensors, hidden states, logits, or KV-cache tensors
+//   may ever be carried in any RPC.
+// - Synchronous decode-loop token-ID return traffic (LAST -> FIRST) flows strictly
+//   over the persistent raw TCP P2P data plane (see docs/api/PROTOCOLS.md).
+// - ReportExecutionStatus carries ASYNCHRONOUS TokenEvent notifications to the
+//   Coordinator solely for detokenization and client streaming.
+// - Token IDs are 32-bit signed integers (int32, matching llama_token).
+//
+// Note on proto3 enum value scoping:
+// Proto3 requires enum value names to be unique within the package scope.
+// Each enum value uses the standard UPPER_SNAKE_CASE prefix matching its enum name;
+// the unprefixed canonical v1.2-frozen names are preserved verbatim after the prefix.
+
+// ---------------------------------------------------------------------------
+// Core Enums (v1.2-frozen)
+// ---------------------------------------------------------------------------
+
+// Explicit pipeline stage roles (ADR-011).
+// Canonical v1.2-frozen names: FIRST, MIDDLE, LAST, SINGLE.
+enum StageRole {
+  STAGE_ROLE_UNSPECIFIED = 0;
+  STAGE_ROLE_FIRST = 1;
+  STAGE_ROLE_MIDDLE = 2;
+  STAGE_ROLE_LAST = 3;
+  STAGE_ROLE_SINGLE = 4;
+}
+
+// Worker lifecycle states (v1.2-frozen Section 6).
+enum WorkerState {
+  WORKER_STATE_UNSPECIFIED = 0;
+  WORKER_STATE_DISCONNECTED = 1;
+  WORKER_STATE_AVAILABLE = 2;
+  WORKER_STATE_INITIALIZING = 3;
+  WORKER_STATE_STAGING_ARTIFACT = 4;
+  WORKER_STATE_LOADING_MODEL = 5;
+  WORKER_STATE_BUSY = 6;
+  WORKER_STATE_SYNCHRONIZING = 7;
+  WORKER_STATE_ERROR = 8;
+  WORKER_STATE_MAINTENANCE = 9;
+}
+
+// Inference session lifecycle states (v1.2-frozen Section 6).
+enum SessionState {
+  SESSION_STATE_UNSPECIFIED = 0;
+  SESSION_STATE_CREATED = 1;
+  SESSION_STATE_ALLOCATING = 2;
+  SESSION_STATE_PREFILLING = 3;
+  SESSION_STATE_READY = 4;
+  SESSION_STATE_DECODING = 5;
+  SESSION_STATE_COMPLETED = 6;
+  SESSION_STATE_EVICTED = 7;
+  SESSION_STATE_ALLOCATION_FAILED = 8;
+  SESSION_STATE_PREFILL_FAILED = 9;
+  SESSION_STATE_WORKER_LOST = 10;
+  SESSION_STATE_RECOVERY_REQUIRED = 11;
+  SESSION_STATE_CANCELLED = 12;
+  SESSION_STATE_EXPIRED = 13;
+}
+
+// Canonical GGUF artifact & worker cache states (v1.2-frozen Section 6).
+enum ArtifactState {
+  ARTIFACT_STATE_UNSPECIFIED = 0;
+  ARTIFACT_STATE_REGISTERED = 1;
+  ARTIFACT_STATE_INSPECTING = 2;
+  ARTIFACT_STATE_MANIFEST_GENERATED = 3;
+  ARTIFACT_STATE_AVAILABLE = 4;
+  ARTIFACT_STATE_DOWNLOADING = 5;
+  ARTIFACT_STATE_VERIFYING = 6;
+  ARTIFACT_STATE_CACHED = 7;
+  ARTIFACT_STATE_LOADING = 8;
+  ARTIFACT_STATE_READY = 9;
+  ARTIFACT_STATE_FAILED = 10;
+}
+
+// Execution status reported by workers to the Coordinator.
+enum ExecutionStatus {
+  EXECUTION_STATUS_UNSPECIFIED = 0;
+  EXECUTION_STATUS_ACCEPTED = 1;
+  EXECUTION_STATUS_RUNNING = 2;
+  EXECUTION_STATUS_PREFILL_COMPLETE = 3;
+  EXECUTION_STATUS_DECODE_STEP = 4;
+  EXECUTION_STATUS_COMPLETED = 5;
+  EXECUTION_STATUS_CANCELLED = 6;
+  EXECUTION_STATUS_FAILED = 7;
+}
+
+// Wire tensor/scalar data types aligned with P2P binary protocol IDs.
+enum DataType {
+  DATA_TYPE_UNSPECIFIED = 0;
+  DATA_TYPE_FP32 = 1;
+  DATA_TYPE_FP16 = 2;
+  DATA_TYPE_BF16 = 3;
+  DATA_TYPE_INT32 = 4;
+}
+
+// Reason generation stopped for a session or final TokenEvent.
+enum FinishReason {
+  FINISH_REASON_UNSPECIFIED = 0;
+  FINISH_REASON_EOS_TOKEN = 1;
+  FINISH_REASON_MAX_TOKENS = 2;
+  FINISH_REASON_STOP_SEQUENCE = 3;
+  FINISH_REASON_CANCELLED = 4;
+  FINISH_REASON_WORKER_LOST = 5;
+  FINISH_REASON_ERROR = 6;
+}
+
+// ---------------------------------------------------------------------------
+// Shared Configuration & Pipeline Messages
+// ---------------------------------------------------------------------------
+
+// Sampling parameters owned by Coordinator and enforced synchronously on LAST/SINGLE.
+message SamplingConfig {
+  float temperature = 1;
+  float top_p = 2;
+  int32 top_k = 3;
+  float min_p = 4;
+  float repeat_penalty = 5;
+  int32 repeat_last_n = 6;
+  uint64 seed = 7;
+  bool greedy = 8;
+}
+
+// Synchronous stop criteria enforced on LAST/SINGLE (eos_token_ids, max_tokens).
+// Coordinator-side string stop sequences trigger CancelSession asynchronously.
+message StopConfig {
+  repeated int32 eos_token_ids = 1;
+  int32 max_tokens = 2;
+  // Informational for Coordinator tracking; workers check eos_token_ids and max_tokens synchronously.
+  repeated string stop_sequences = 3;
+}
+
+// Hardware and runtime capabilities advertised by a worker.
+message WorkerCapabilities {
+  string os = 1;
+  string arch = 2;
+  uint32 cpu_cores = 3;
+  uint64 ram_total_bytes = 4;
+  uint64 ram_available_bytes = 5;
+  string gpu_name = 6;
+  string gpu_vendor = 7;
+  string compute_backend = 8; // e.g., "mock", "cpu", "cuda", "vulkan", "metal"
+  uint64 vram_total_bytes = 9;
+  uint64 vram_available_bytes = 10;
+  uint64 network_bandwidth_bps = 11;
+  uint64 disk_cache_total_bytes = 12;
+  uint64 disk_cache_available_bytes = 13;
+  repeated DataType supported_data_types = 14;
+  uint32 max_concurrent_sessions = 15;
+  string engine_version = 16;
+}
+
+// Live resource utilization snapshot piggybacked on heartbeats.
+message ResourceTelemetry {
+  double cpu_utilization_pct = 1;
+  uint64 ram_used_bytes = 2;
+  double gpu_utilization_pct = 3;
+  uint64 vram_used_bytes = 4;
+  uint64 network_tx_bps = 5;
+  uint64 network_rx_bps = 6;
+  uint32 active_sessions = 7;
+}
+
+// Description of a single stage in an assigned pipeline ring.
+message PipelineStage {
+  uint32 stage_id = 1;
+  string worker_id = 2;
+  StageRole role = 3;
+  // Inclusive layer indices [start_layer, end_layer] within [0, L-1].
+  uint32 start_layer = 4;
+  uint32 end_layer = 5;
+  bool includes_token_embd = 6;
+  bool includes_output_norm = 7;
+  bool includes_output_weight = 8;
+  string p2p_host = 9;
+  uint32 p2p_port = 10;
+  // Downstream peer for activation forwarding (empty for LAST/SINGLE).
+  string next_stage_host = 11;
+  uint32 next_stage_port = 12;
+  // FIRST stage endpoint used by LAST for INT32 token-ID return & DECODE_COMPLETE.
+  // Empty for SINGLE and stages other than LAST.
+  string first_stage_host = 13;
+  uint32 first_stage_port = 14;
+}
+
+// Per-worker shard assignment referencing the canonical GGUF + manifest.json.
+message ShardAssignment {
+  string model_id = 1;
+  string model_version = 2;
+  string manifest_url = 3;
+  string artifact_url = 4;
+  string manifest_sha256 = 5;
+  string artifact_sha256 = 6;
+  StageRole role = 7;
+  uint32 start_layer = 8;
+  uint32 end_layer = 9;
+  bool tied_embeddings = 10;
+  bool load_token_embd = 11;
+  bool load_output_norm = 12;
+  bool load_output_weight = 13;
+  string cache_relative_dir = 14; // e.g., "cache/models/<model_id>"
+}
+
+// Asynchronous generated token event reported from LAST/SINGLE to Coordinator.
+// Never used as the synchronous LAST -> FIRST decode feedback path.
+message TokenEvent {
+  int32 token_id = 1;
+  uint32 sequence_pos = 2;
+  bool is_final = 3;
+  FinishReason finish_reason = 4;
+  uint64 timestamp_unix_ms = 5;
+}
+
+// Standardized control-plane error payload.
+message ControlError {
+  string code = 1;
+  string message = 2;
+  bool retryable = 3;
+}
+
+// ---------------------------------------------------------------------------
+// RPC Request / Response Messages
+// ---------------------------------------------------------------------------
+
+// 1. RegisterWorker
+message RegisterWorkerRequest {
+  string worker_id = 1;
+  string hostname = 2;
+  string control_endpoint = 3;
+  string p2p_host = 4;
+  uint32 p2p_port = 5;
+  WorkerCapabilities capabilities = 6;
+  string auth_token = 7;
+  uint64 timestamp_unix_ms = 8;
+}
+
+message RegisterWorkerResponse {
+  bool accepted = 1;
+  string assigned_worker_id = 2;
+  WorkerState initial_state = 3;
+  uint32 heartbeat_interval_ms = 4;
+  ControlError error = 5;
+}
+
+// 2. WorkerHeartbeat
+message WorkerHeartbeatRequest {
+  string worker_id = 1;
+  WorkerState state = 2;
+  ResourceTelemetry telemetry = 3;
+  repeated string active_session_ids = 4;
+  uint64 timestamp_unix_ms = 5;
+}
+
+message WorkerHeartbeatResponse {
+  bool ok = 1;
+  uint32 next_heartbeat_interval_ms = 2;
+  WorkerState desired_state = 3;
+  repeated string cancel_session_ids = 4;
+  repeated string evict_session_ids = 5;
+  uint64 server_timestamp_unix_ms = 6;
+}
+
+// 3. ReportCapabilities
+message ReportCapabilitiesRequest {
+  string worker_id = 1;
+  WorkerCapabilities capabilities = 2;
+  uint64 timestamp_unix_ms = 3;
+}
+
+message ReportCapabilitiesResponse {
+  bool accepted = 1;
+  ControlError error = 2;
+}
+
+// 4. RegisterModel
+message RegisterModelRequest {
+  string model_id = 1;
+  string architecture = 2; // "llama" only for v1.2-frozen
+  string format = 3;       // "GGUF" only for v1.2-frozen
+  string version = 4;
+  bool tied_embeddings = 5;
+  uint32 total_layers = 6;
+  uint32 vocab_size = 7;
+  uint32 hidden_size = 8;
+  uint32 max_context_length = 9;
+  string artifact_filename = 10;
+  uint64 artifact_size_bytes = 11;
+  string artifact_sha256 = 12;
+  string artifact_url = 13;
+  string manifest_url = 14;
+  string manifest_sha256 = 15;
+  ArtifactState artifact_state = 16;
+}
+
+message RegisterModelResponse {
+  bool accepted = 1;
+  string model_id = 2;
+  ArtifactState artifact_state = 3;
+  ControlError error = 4;
+}
+
+// 5. ReportArtifactAvailability
+message ReportArtifactAvailabilityRequest {
+  string worker_id = 1;
+  string model_id = 2;
+  ArtifactState artifact_state = 3;
+  bool manifest_verified = 4;
+  bool has_global_tensors = 5;
+  repeated uint32 cached_layers = 6;
+  uint64 cache_bytes_used = 7;
+  string error_message = 8;
+  uint64 timestamp_unix_ms = 9;
+}
+
+message ReportArtifactAvailabilityResponse {
+  bool acknowledged = 1;
+  ControlError error = 2;
+}
+
+// 6. SubmitJob
+message SubmitJobRequest {
+  string job_id = 1;
+  string model_id = 2;
+  // Raw prompt submitted to Coordinator (the single owner of tokenization, ADR-013).
+  string prompt = 3;
+  SamplingConfig sampling_config = 4;
+  StopConfig stop_config = 5;
+  uint32 max_context_tokens = 6;
+  int32 priority = 7;
+  string client_id = 8;
+  uint64 timestamp_unix_ms = 9;
+}
+
+message SubmitJobResponse {
+  bool accepted = 1;
+  string job_id = 2;
+  string session_id = 3;
+  uint64 wire_session_id = 4;
+  SessionState session_state = 5;
+  ControlError error = 6;
+}
+
+// 7. AllocateSession
+message AllocateSessionRequest {
+  string session_id = 1;        // UUID string in control plane
+  uint64 wire_session_id = 2;   // 64-bit ID used in P2P binary header
+  uint32 sequence_id = 3;
+  string model_id = 4;
+  uint32 stage_id = 5;
+  StageRole role = 6;
+  uint32 max_context_tokens = 7;
+  DataType kv_cache_data_type = 8;
+  SamplingConfig sampling_config = 9;
+  StopConfig stop_config = 10;
+  // Recovery metadata (ADR-010): when reconstructing a session, Coordinator
+  // re-sends prompt + committed history token IDs for prefill replay.
+  bool is_recovery = 11;
+  uint32 recovery_attempt = 12;
+  uint64 deadline_unix_ms = 13;
+}
+
+message AllocateSessionResponse {
+  bool allocated = 1;
+  string session_id = 2;
+  uint64 wire_session_id = 3;
+  SessionState session_state = 4;
+  uint64 estimated_kv_bytes = 5;
+  ControlError error = 6;
+}
+
+// 8. AssignPipeline
+message AssignPipelineRequest {
+  string session_id = 1;
+  uint64 wire_session_id = 2;
+  uint32 sequence_id = 3;
+  uint32 pipeline_epoch = 4;
+  uint32 target_stage_id = 5;
+  ShardAssignment shard_assignment = 6;
+  repeated PipelineStage stages = 7;
+  SamplingConfig sampling_config = 8;
+  StopConfig stop_config = 9;
+  // Initial tokenized prompt IDs (int32, llama_token).
+  // Populated by Coordinator for FIRST or SINGLE stage only; empty on MIDDLE/LAST.
+  repeated int32 initial_prompt_token_ids = 10;
+  bool is_recovery = 11;
+  uint64 timestamp_unix_ms = 12;
+}
+
+message AssignPipelineResponse {
+  bool accepted = 1;
+  string session_id = 2;
+  uint32 target_stage_id = 3;
+  SessionState session_state = 4;
+  ControlError error = 5;
+}
+
+// 9. CancelSession
+message CancelSessionRequest {
+  string session_id = 1;
+  uint64 wire_session_id = 2;
+  FinishReason reason = 3;
+  string detail = 4;
+  // ADR-022: up to 1 in-flight token may be discarded during cancellation.
+  bool discard_in_flight_token = 5;
+  uint64 timestamp_unix_ms = 6;
+}
+
+message CancelSessionResponse {
+  bool acknowledged = 1;
+  string session_id = 2;
+  SessionState session_state = 3;
+  bool had_in_flight_token = 4;
+  ControlError error = 5;
+}
+
+// 10. ReportWorkerFailure
+message ReportWorkerFailureRequest {
+  string reporter_worker_id = 1;
+  string failed_worker_id = 2;
+  repeated string affected_session_ids = 3;
+  string failure_code = 4;
+  string failure_detail = 5;
+  bool is_recoverable = 6;
+  uint64 timestamp_unix_ms = 7;
+}
+
+message ReportWorkerFailureResponse {
+  bool acknowledged = 1;
+  repeated string sessions_marked_recovery_required = 2;
+  ControlError error = 3;
+}
+
+// 11. ReportExecutionStatus
+message ReportExecutionStatusRequest {
+  string worker_id = 1;
+  string session_id = 2;
+  uint64 wire_session_id = 3;
+  uint32 sequence_id = 4;
+  uint32 stage_id = 5;
+  StageRole role = 6;
+  ExecutionStatus status = 7;
+  SessionState session_state = 8;
+  uint32 sequence_pos = 9;
+  uint32 prefill_tokens_processed = 10;
+  uint32 decode_tokens_generated = 11;
+  // Async generated token events emitted by LAST or SINGLE only.
+  repeated TokenEvent token_events = 12;
+  FinishReason finish_reason = 13;
+  ControlError error = 14;
+  uint64 timestamp_unix_ms = 15;
+}
+
+message ReportExecutionStatusResponse {
+  bool acknowledged = 1;
+  // True if the Coordinator requests immediate cancellation (e.g., string stop sequence matched).
+  bool cancel_requested = 2;
+  ControlError error = 3;
+}
+
+// 12. EvictSession
+message EvictSessionRequest {
+  string session_id = 1;
+  uint64 wire_session_id = 2;
+  string reason = 3;
+  bool release_kv_cache = 4;
+  bool force = 5;
+  uint64 timestamp_unix_ms = 6;
+}
+
+message EvictSessionResponse {
+  bool evicted = 1;
+  string session_id = 2;
+  SessionState session_state = 3;
+  uint64 freed_kv_bytes = 4;
+  ControlError error = 5;
+}
+
+// ---------------------------------------------------------------------------
+// Control Plane Service (all 12 v1.2-frozen RPCs)
+// ---------------------------------------------------------------------------
+
+service GpumeshControlService {
+  rpc RegisterWorker(RegisterWorkerRequest) returns (RegisterWorkerResponse);
+  rpc WorkerHeartbeat(WorkerHeartbeatRequest) returns (WorkerHeartbeatResponse);
+  rpc ReportCapabilities(ReportCapabilitiesRequest) returns (ReportCapabilitiesResponse);
+  rpc RegisterModel(RegisterModelRequest) returns (RegisterModelResponse);
+  rpc ReportArtifactAvailability(ReportArtifactAvailabilityRequest) returns (ReportArtifactAvailabilityResponse);
+  rpc SubmitJob(SubmitJobRequest) returns (SubmitJobResponse);
+  rpc AllocateSession(AllocateSessionRequest) returns (AllocateSessionResponse);
+  rpc AssignPipeline(AssignPipelineRequest) returns (AssignPipelineResponse);
+  rpc CancelSession(CancelSessionRequest) returns (CancelSessionResponse);
+  rpc ReportWorkerFailure(ReportWorkerFailureRequest) returns (ReportWorkerFailureResponse);
+  rpc ReportExecutionStatus(ReportExecutionStatusRequest) returns (ReportExecutionStatusResponse);
+  rpc EvictSession(EvictSessionRequest) returns (EvictSessionResponse);
+}
