@@ -55,9 +55,10 @@ target_link_libraries(gpumesh_worker_lib PUBLIC gpumesh_core gpumesh_transport T
 target_compile_features(gpumesh_worker_lib PUBLIC cxx_std_20)
 gpumesh_apply_warnings(gpumesh_worker_lib)
 
-# Worker Manager & pipeline scheduler
+# Worker Manager & Session Coordinator (Milestones 2 & 3)
 add_library(gpumesh_scheduler_lib STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/scheduler/src/worker_manager.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/scheduler/src/session_coordinator.cpp"
 )
 target_include_directories(gpumesh_scheduler_lib
     PUBLIC
@@ -66,6 +67,31 @@ target_include_directories(gpumesh_scheduler_lib
 target_link_libraries(gpumesh_scheduler_lib PUBLIC gpumesh_core Threads::Threads)
 target_compile_features(gpumesh_scheduler_lib PUBLIC cxx_std_20)
 gpumesh_apply_warnings(gpumesh_scheduler_lib)
+
+# GGUF header parser, SHA-256, and two-pass manifest generator (Milestone 3)
+add_library(gpumesh_model_loader STATIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/model-loader/src/sha256.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/model-loader/src/gguf_manifest.cpp"
+)
+target_include_directories(gpumesh_model_loader
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/model-loader/include"
+)
+target_link_libraries(gpumesh_model_loader PUBLIC gpumesh_core)
+target_compile_features(gpumesh_model_loader PUBLIC cxx_std_20)
+gpumesh_apply_warnings(gpumesh_model_loader)
+
+# Worker local global/ + layers/ artifact cache manager (Milestone 3)
+add_library(gpumesh_artifact_cache STATIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/model-sharding/src/artifact_cache.cpp"
+)
+target_include_directories(gpumesh_artifact_cache
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/model-sharding/include"
+)
+target_link_libraries(gpumesh_artifact_cache PUBLIC gpumesh_core gpumesh_model_loader)
+target_compile_features(gpumesh_artifact_cache PUBLIC cxx_std_20)
+gpumesh_apply_warnings(gpumesh_artifact_cache)
 
 # Standalone mock worker process executable
 add_executable(gpumesh_mock_worker
@@ -104,4 +130,18 @@ if(GPUMESH_BUILD_TESTS)
     )
     gpumesh_apply_warnings(gpumesh_test_four_worker_sim)
     add_test(NAME gpumesh_test_four_worker_sim COMMAND gpumesh_test_four_worker_sim)
+
+    add_executable(gpumesh_test_gguf_manifest
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_gguf_manifest.cpp"
+    )
+    target_link_libraries(gpumesh_test_gguf_manifest PRIVATE gpumesh_model_loader gpumesh_artifact_cache)
+    gpumesh_apply_warnings(gpumesh_test_gguf_manifest)
+    add_test(NAME gpumesh_test_gguf_manifest COMMAND gpumesh_test_gguf_manifest)
+
+    add_executable(gpumesh_test_session_coordinator
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_session_coordinator.cpp"
+    )
+    target_link_libraries(gpumesh_test_session_coordinator PRIVATE gpumesh_scheduler_lib)
+    gpumesh_apply_warnings(gpumesh_test_session_coordinator)
+    add_test(NAME gpumesh_test_session_coordinator COMMAND gpumesh_test_session_coordinator)
 endif()

@@ -1,6 +1,6 @@
 # GPUmesh Development Progress (v1.2-frozen)
 
-**Current Milestone:** Milestone 3 — Artifact and Session Foundation (Milestones 1 & 2 Complete!)
+**Current Milestone:** Milestone 4/5 Scaffolds & Integration (Milestones 1, 2 & 3 Complete!)
 **Repository:** `D:/GPU Project/GPUmesh` (`https://github.com/GauravWagh-01/gpumesh`, branch `main`)
 **Schedule:** `CRON_TZ=Asia/Kolkata 0 6,11,16,21 * * *`
 
@@ -19,37 +19,36 @@
 - [x] Build & pass C++ contract unit tests (`tests/unit/test_contracts.cpp`)
 - [x] Pass spec/schema validation script (`infrastructure/scripts/validate_specs.py`)
 
-## Milestone 2: Four-Worker Simulation — COMPLETE
-- [x] CPU-only `MockComputeBackend` implementing `IComputeBackend` (`compute-engine/core/{include/gpumesh/mock_backend.hpp,src/mock_backend.cpp}`)
-- [x] Four independent mock worker processes (`FIRST`, `MIDDLE`, `MIDDLE`, `LAST`) + `SINGLE` mode (`compute-engine/worker/`, `mock_worker_main.cpp`)
-- [x] Worker registration & heartbeat simulation (`compute-engine/scheduler/{include/gpumesh/worker_manager.hpp,src/worker_manager.cpp}`)
-- [x] Persistent P2P TCP server/client with framed binary messages (`compute-engine/synchronization/{include/gpumesh/tcp_transport.hpp,src/tcp_transport.cpp}`)
+## Milestone 2: Four-Worker Simulation — COMPLETE (`657e7ce`)
+- [x] CPU-only `MockComputeBackend` implementing `IComputeBackend`
+- [x] Four independent mock worker processes (`FIRST`, `MIDDLE`, `MIDDLE`, `LAST`) + `SINGLE` mode
+- [x] Worker registration & heartbeat simulation (`WorkerManager`)
+- [x] Persistent P2P TCP server/client with framed binary messages (Winsock2 + POSIX fallback)
 - [x] Forward activation handoffs & `LAST`→`FIRST` 4-byte `INT32` token-ID return + `DECODE_COMPLETE`
 - [x] Mock token sampling & configurable latency
-- [x] Worker timeout, disconnect, and session failure tests (`tests/simulation/test_four_worker_sim.cpp`, `infrastructure/scripts/run_4worker_sim.py`)
+- [x] Worker timeout, disconnect, and session failure tests (`test_four_worker_sim.cpp`, `run_4worker_sim.py`)
 
-## Milestone 3: Artifact and Session Foundation
-- [ ] GGUF header parser (`llama` architecture validation, tensor offsets, `tied_embeddings`)
-- [ ] Two-pass `manifest.json` generator with per-tensor SHA-256 and per-layer sorted digests
-- [ ] HTTP Range artifact server & resumable range client
-- [ ] Worker `global/` and `layers/` cache with atomic install & SHA-256 verification
-- [ ] Document Milestone 3 loading decision (synthetic local GGUF vs direct GGML buffer population)
-- [ ] Session lifecycle ops (`ALLOCATE_KV_CACHE`, `RUN_PREFILL`, `RUN_DECODE_STEP`, `EVICT_SESSION`)
-- [ ] Dynamic layer-range reassignment tests
+## Milestone 3: Artifact and Session Foundation — COMPLETE
+- [x] Standalone FIPS 180-4 SHA-256 (`compute-engine/model-loader/{include/gpumesh/sha256.hpp,src/sha256.cpp}`)
+- [x] GGUF v2/v3 header parser (`llama` architecture validation, tensor offsets, `tied_embeddings`)
+- [x] Two-pass `manifest.json` generator with per-tensor SHA-256 and per-layer sorted digests
+- [x] HTTP Range artifact server (`infrastructure/scripts/artifact_server.py`) with `206`, `ETag`/`If-Range`, `416`, traversal protection
+- [x] Worker `global/` and `layers/` cache with atomic install & SHA-256 verification (`compute-engine/model-sharding/`)
+- [x] Document Milestone 3 loading decision (`docs/architecture/M3_LOADING_DECISION.md` — Option A: Synthetic Local GGUF Assembly behind `IShardLoader`)
+- [x] Session lifecycle ops & ADR-010 recovery coordinator (`compute-engine/scheduler/{include/gpumesh/session_coordinator.hpp,src/session_coordinator.cpp}`)
+- [x] Integration tests (`tests/integration/test_artifact_range_cache.py`, `tests/unit/test_gguf_manifest.cpp`, `tests/unit/test_session_coordinator.cpp`)
 
 ## Milestone 4: Custom C++ Pipeline Runtime
-- [ ] Integrate `llama.cpp` / GGML & decide minimal fork vs custom GGML graph builder (ADR-018)
+- [ ] `IShardLoader` + Synthetic Local GGUF assembler (Milestone 4 prep)
+- [ ] `llama.cpp` / GGML fork vs custom graph builder decision & adapter skeleton (ADR-018)
 - [ ] Enforce `llama_set_causal_attn(ctx, true)` and patch `inp_out_ids` for shard-final `end_layer`
-- [ ] Partial-layer execution (`FIRST`, `MIDDLE`, `LAST`, `SINGLE`)
-- [ ] Prefill final-token-only LM head on `LAST`
-- [ ] Worker-local KV caches & consistent RoPE `sequence_pos`
-- [ ] Real distributed Llama 3.x closed-loop inference
-- [ ] Session-level failure recovery recomputation
+- [ ] Real distributed Llama 3.x closed-loop inference (requires local `llama.cpp` clone + Llama 3 GGUF test model)
+- [ ] End-to-end session-level failure recovery recomputation
 
 ## Milestone 5: Monitoring and Dashboard
-- [ ] In-memory telemetry aggregation & WebSocket/SSE streaming
-- [ ] WinUI 3 (.NET 10) desktop client (`apps/desktop/`)
-- [ ] Control-plane PostgreSQL persistence for job summaries (`ExecutionSummary`)
+- [ ] PostgreSQL DDL schema (`infrastructure/database/schema.sql`) for all 13 entities
+- [ ] Java 25 control-plane core domain & in-memory telemetry / scheduler modules (`backend/gpumesh-server/`)
+- [ ] .NET 10 desktop client contract library (`apps/desktop/`) for REST prompt + WebSocket UTF-8 streaming + SQLite config interface
 
 ## Milestone 6: Physical Network Workers
 - [ ] Remote worker registration & health monitoring
@@ -62,8 +61,9 @@
 - [ ] Resource-aware scheduling & benchmarks
 
 ## Latest Run Log
-### 2026-12-22 — Milestone 2 Complete
-- Built `gpumesh_mock_backend`, `gpumesh_transport` (Winsock2 + POSIX fallback), `gpumesh_worker_lib`, `gpumesh_scheduler_lib`, and `gpumesh_mock_worker.exe` with GCC 15.2.0 `-Wall -Wextra -Wpedantic` (zero warnings).
-- CTest: 3/3 passed (`gpumesh_test_contracts` 0.05s, `gpumesh_test_mock_backend` 0.12s, `gpumesh_test_four_worker_sim` 0.17s).
-- 4-process Python P2P ring sim (`infrastructure/scripts/run_4worker_sim.py`): PASS (`tokens=[101, 102, 103, 104]`, `positions=[3, 4, 5, 6]`, `status=STOP_MAX_TOKENS`).
-- Next: Milestone 3 (SHA-256, GGUF v2/v3 header parser & two-pass manifest generator, HTTP Range server & atomic worker cache, loading strategy decision, and `SessionCoordinator` lifecycle/recovery).
+### 2026-12-22 — Milestone 3 Complete
+- Fixed transposed nibble in `sha256.cpp` (`K[60]`: `0x90beffaf` → `0x90befffa`) caught by NIST SHA-256 test vectors.
+- CTest: 5/5 passed (`gpumesh_test_contracts` 0.01s, `gpumesh_test_mock_backend` 0.08s, `gpumesh_test_four_worker_sim` 0.11s, `gpumesh_test_gguf_manifest` 0.08s, `gpumesh_test_session_coordinator` 0.01s).
+- Python HTTP Range & worker cache integration suite: 7/7 passed (3.95s).
+- `validate_specs.py`: 5/5 PASS.
+- Next: Parallel Milestone 4 prep (`IShardLoader` + synthetic local GGUF assembler + `llama.cpp` ADR-018 adapter/patch spec) + Milestone 5 (PostgreSQL schema, Java 25 control-plane core compile/testable with `javac`, .NET 10 desktop shared contracts/tests).
