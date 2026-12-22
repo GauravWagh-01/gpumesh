@@ -1,12 +1,17 @@
 # GPUmesh Development Progress (v1.2-frozen)
 
-**Current Milestone:** Milestone 4/5 Scaffolds & Integration (Milestones 1, 2 & 3 Complete!)
+**Current Milestone:** Milestone 4 (Live `llama.cpp` Integration) & Milestone 5 (UI/HTTP/DB Wiring)
 **Repository:** `D:/GPU Project/GPUmesh` (`https://github.com/GauravWagh-01/gpumesh`, branch `main`)
 **Schedule:** `CRON_TZ=Asia/Kolkata 0 6,11,16,21 * * *`
 
 ## Environment Status
 - Available: `git 2.56.1`, `cmake 4.4.4`, `g++ 15.2.0` (MSYS2 UCRT64), JDK `25.0.5.1`, `mvn 3.10.3`, `.NET SDK 10.0.405` (and `9.0.321`), `python 3.12`
-- Missing from `PATH`: `protoc`, `psql` (PostgreSQL), MSVC `cl`
+- External dependencies still needed for remaining live integration:
+  - Local `llama.cpp` clone + Llama 3.x `llama`-architecture GGUF test model (Milestone 4 real inference)
+  - `protoc` (or Maven `protobuf-maven-plugin` once online Spring Boot/gRPC deps are pinned)
+  - PostgreSQL (`psql`) instance (Milestone 5 live DB migration/persistence)
+  - Second physical PC on LAN (Milestone 6 multi-PC validation)
+  - Windows App SDK / WinUI 3 app shell packaging (Milestone 5 GUI)
 
 ## Milestone 1: Architecture and Foundation — COMPLETE (`5e18d01`)
 - [x] Freeze v1.2-frozen architecture reference (`docs/architecture/ARCHITECTURE_v1.2-frozen.md`)
@@ -14,8 +19,8 @@
 - [x] Define P2P binary wire protocol spec (`docs/api/PROTOCOLS.md`) and C++ framing helpers (`compute-engine/core/include/gpumesh/wire_protocol.hpp`)
 - [x] Define control-plane gRPC `.proto` contract (`shared/protobuf/gpumesh_control.proto`)
 - [x] Define GGUF manifest schema (`shared/schemas/manifest.schema.json`, `docs/architecture/MANIFEST_SCHEMA.md`)
-- [x] Define session lifecycle & state-transition contract (in `docs/api/PROTOCOLS.md`)
-- [x] Add Maven/Spring Boot & WinUI 3 module README/scaffold docs (`backend/gpumesh-server/`, `apps/desktop/`)
+- [x] Define session lifecycle & state-transition contract (`docs/api/PROTOCOLS.md`)
+- [x] Add Maven/Spring Boot & WinUI 3 module README/scaffold docs
 - [x] Build & pass C++ contract unit tests (`tests/unit/test_contracts.cpp`)
 - [x] Pass spec/schema validation script (`infrastructure/scripts/validate_specs.py`)
 
@@ -28,27 +33,31 @@
 - [x] Mock token sampling & configurable latency
 - [x] Worker timeout, disconnect, and session failure tests (`test_four_worker_sim.cpp`, `run_4worker_sim.py`)
 
-## Milestone 3: Artifact and Session Foundation — COMPLETE
-- [x] Standalone FIPS 180-4 SHA-256 (`compute-engine/model-loader/{include/gpumesh/sha256.hpp,src/sha256.cpp}`)
+## Milestone 3: Artifact and Session Foundation — COMPLETE (`290677a`)
+- [x] Standalone FIPS 180-4 SHA-256 (`compute-engine/model-loader/`)
 - [x] GGUF v2/v3 header parser (`llama` architecture validation, tensor offsets, `tied_embeddings`)
 - [x] Two-pass `manifest.json` generator with per-tensor SHA-256 and per-layer sorted digests
 - [x] HTTP Range artifact server (`infrastructure/scripts/artifact_server.py`) with `206`, `ETag`/`If-Range`, `416`, traversal protection
 - [x] Worker `global/` and `layers/` cache with atomic install & SHA-256 verification (`compute-engine/model-sharding/`)
-- [x] Document Milestone 3 loading decision (`docs/architecture/M3_LOADING_DECISION.md` — Option A: Synthetic Local GGUF Assembly behind `IShardLoader`)
-- [x] Session lifecycle ops & ADR-010 recovery coordinator (`compute-engine/scheduler/{include/gpumesh/session_coordinator.hpp,src/session_coordinator.cpp}`)
-- [x] Integration tests (`tests/integration/test_artifact_range_cache.py`, `tests/unit/test_gguf_manifest.cpp`, `tests/unit/test_session_coordinator.cpp`)
+- [x] Document Milestone 3 loading decision (`docs/architecture/M3_LOADING_DECISION.md` — ADR-023 Option A)
+- [x] Session lifecycle ops & ADR-010 recovery coordinator (`SessionCoordinator`)
+- [x] Integration & unit tests (`test_artifact_range_cache.py`, `test_gguf_manifest.cpp`, `test_session_coordinator.cpp`)
 
-## Milestone 4: Custom C++ Pipeline Runtime
-- [ ] `IShardLoader` + Synthetic Local GGUF assembler (Milestone 4 prep)
-- [ ] `llama.cpp` / GGML fork vs custom graph builder decision & adapter skeleton (ADR-018)
-- [ ] Enforce `llama_set_causal_attn(ctx, true)` and patch `inp_out_ids` for shard-final `end_layer`
-- [ ] Real distributed Llama 3.x closed-loop inference (requires local `llama.cpp` clone + Llama 3 GGUF test model)
-- [ ] End-to-end session-level failure recovery recomputation
+## Milestone 4: Custom C++ Pipeline Runtime — PREP COMPLETE
+- [x] `IShardLoader` + streaming `SyntheticGgufShardLoader` (`compute-engine/adapters/llama-cpp/`)
+- [x] `LlamaCppBackend` `IComputeBackend` adapter skeleton with explicit `GPUMESH_ENABLE_LLAMA_CPP` guard
+- [x] ADR-018 evaluation & patch spec (`docs/architecture/M4_LLAMA_CPP_DESIGN.md` — `llama_set_causal_attn(ctx, true)` + `inp_out_ids` shard-final `end_layer`)
+- [x] Unit test (`tests/unit/test_synthetic_gguf_loader.cpp` — `FIRST`, `MIDDLE`, `LAST`, `SINGLE`, tied embeddings)
+- [ ] Live `llama.cpp` fork integration & real Llama 3.x closed-loop inference (requires local `llama.cpp` clone + Llama 3.x GGUF)
+- [ ] Live end-to-end session-level failure recovery recomputation on real shards
 
-## Milestone 5: Monitoring and Dashboard
-- [ ] PostgreSQL DDL schema (`infrastructure/database/schema.sql`) for all 13 entities
-- [ ] Java 25 control-plane core domain & in-memory telemetry / scheduler modules (`backend/gpumesh-server/`)
-- [ ] .NET 10 desktop client contract library (`apps/desktop/`) for REST prompt + WebSocket UTF-8 streaming + SQLite config interface
+## Milestone 5: Monitoring and Dashboard — CORE COMPLETE
+- [x] PostgreSQL DDL schema for all 13 v1.2-frozen entities (`infrastructure/database/schema.sql`)
+- [x] Java 25 control-plane core (`DomainTypes`, `TelemetryHub`, `PipelineScheduler`, `ControlPlaneSelfTest`)
+- [x] `.NET 10` desktop client contract & HTTP/WebSocket client library (`apps/desktop/GPUmesh.Network/`, `tests/unit/desktop/GPUmesh.Contracts.Tests/`)
+- [ ] Spring Boot REST/WebSocket/gRPC server wiring & Flyway/PostgreSQL integration (requires pinned deps + `psql`)
+- [ ] WinUI 3 GUI views (`apps/desktop/GPUmesh.App/`) + SQLite settings storage
+- [ ] Coordinator-side `llama.cpp` C++/JNI tokenization sidecar (ADR-013)
 
 ## Milestone 6: Physical Network Workers
 - [ ] Remote worker registration & health monitoring
@@ -61,9 +70,10 @@
 - [ ] Resource-aware scheduling & benchmarks
 
 ## Latest Run Log
-### 2026-12-22 — Milestone 3 Complete
-- Fixed transposed nibble in `sha256.cpp` (`K[60]`: `0x90beffaf` → `0x90befffa`) caught by NIST SHA-256 test vectors.
-- CTest: 5/5 passed (`gpumesh_test_contracts` 0.01s, `gpumesh_test_mock_backend` 0.08s, `gpumesh_test_four_worker_sim` 0.11s, `gpumesh_test_gguf_manifest` 0.08s, `gpumesh_test_session_coordinator` 0.01s).
-- Python HTTP Range & worker cache integration suite: 7/7 passed (3.95s).
-- `validate_specs.py`: 5/5 PASS.
-- Next: Parallel Milestone 4 prep (`IShardLoader` + synthetic local GGUF assembler + `llama.cpp` ADR-018 adapter/patch spec) + Milestone 5 (PostgreSQL schema, Java 25 control-plane core compile/testable with `javac`, .NET 10 desktop shared contracts/tests).
+### 2026-12-22 — Milestones 4 Prep & 5 Core Complete
+- Built & verified across all 3 stacks with zero warnings:
+  - **C++20** (`g++ 15.2.0` `-Wall -Wextra -Wpedantic`): CTest **6/6 PASSED** (0.44s).
+  - **Java 25** (`JDK 25.0.5.1` `-Xlint:all -Werror`): `ControlPlaneSelfTest` **14/14 PASSED** (after adding `serialVersionUID` to `InsufficientVramException`).
+  - **.NET 10** (`SDK 10.0.405` `TreatWarningsAsErrors`): `GPUmesh.Contracts.Tests` **12/12 PASSED**.
+  - **Spec Validator** (`validate_specs.py`): **5/5 PASS**.
+- Next scheduled slice: Build end-to-end coordinator-to-4-worker orchestration harness (Milestone 4/5 integration without requiring external downloads), C++ `ArtifactCacheManager` unit test, and `GPUmesh.Hardware` / `GPUmesh.Runtime` `.NET 10` contracts; or wire live `llama.cpp` once a clone/model path is provided.

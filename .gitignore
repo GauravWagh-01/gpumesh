@@ -4,6 +4,8 @@ build/
 backend/gpumesh-server/target/
 apps/desktop/**/bin/
 apps/desktop/**/obj/
+tests/unit/desktop/**/bin/
+tests/unit/desktop/**/obj/
 apps/web/gpumesh-web/node_modules/
 apps/web/gpumesh-web/dist/
 

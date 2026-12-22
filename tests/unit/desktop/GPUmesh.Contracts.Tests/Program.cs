@@ -1,0 +1,484 @@
+using System.Net;
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using GPUmesh.Network.Clients;
+using GPUmesh.Network.Models;
+
+namespace GPUmesh.Contracts.Tests;
+
+internal static class Program
+{
+    private static async Task<int> Main()
+    {
+        var tests = new (string Name, Func<Task> Run)[]
+        {
+            ("EnumJsonRoundTrips", Sync(TestEnumJsonRoundTrips)),
+            ("EnumUpperSnakeCaseWireFormat", Sync(TestEnumUpperSnakeCaseWireFormat)),
+            ("DtoJsonRoundTrips", Sync(TestDtoJsonRoundTrips)),
+            ("PromptSubmissionValidation", Sync(TestPromptSubmissionValidation)),
+            ("CoordinatorSubmitPrompt", TestCoordinatorSubmitPromptAsync),
+            ("CoordinatorSubmitPromptRejectsNonSuccess", TestCoordinatorSubmitPromptRejectsNonSuccessAsync),
+            ("CoordinatorCancelSession", TestCoordinatorCancelSessionAsync),
+            ("CoordinatorGetWorkers", TestCoordinatorGetWorkersAsync),
+            ("CoordinatorGetWorkersEmpty", TestCoordinatorGetWorkersEmptyAsync),
+            ("CoordinatorStreamTokensValidatesSessionId", Sync(TestCoordinatorStreamTokensValidatesSessionId)),
+            ("CoordinatorBaseAddressValidation", Sync(TestCoordinatorBaseAddressValidation)),
+            ("NoTokenizationClassesInNetworkAssembly", Sync(TestNoTokenizationClassesInNetworkAssembly))
+        };
+
+        var passed = 0;
+        var failed = 0;
+
+        foreach (var (name, run) in tests)
+        {
+            try
+            {
+                await run().ConfigureAwait(false);
+                Console.WriteLine($"[PASS] {name}");
+                passed++;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[FAIL] {name}: {ex.Message}");
+                failed++;
+            }
+        }
+
+        Console.WriteLine($"Summary: {passed} passed, {failed} failed.");
+        return failed == 0 ? 0 : 1;
+    }
+
+    private static Func<Task> Sync(Action action) => () =>
+    {
+        action();
+        return Task.CompletedTask;
+    };
+
+    private static void TestEnumJsonRoundTrips()
+    {
+        AssertEnumRoundTrip<StageRole>();
+        AssertEnumRoundTrip<WorkerState>();
+        AssertEnumRoundTrip<SessionState>();
+        AssertEnumRoundTrip<ArtifactState>();
+        AssertEnumRoundTrip<ExecutionStatus>();
+    }
+
+    private static void AssertEnumRoundTrip<TEnum>() where TEnum : struct, Enum
+    {
+        foreach (var value in Enum.GetValues<TEnum>())
+        {
+            var json = JsonSerializer.Serialize(value, GpumeshJson.Options);
+            var roundTripped = JsonSerializer.Deserialize<TEnum>(json, GpumeshJson.Options);
+            AssertEqual(value, roundTripped, $"Enum round-trip failed for {typeof(TEnum).Name}.{value} ({json})");
+        }
+    }
+
+    private static void TestEnumUpperSnakeCaseWireFormat()
+    {
+        AssertEqual("\"FIRST\"", JsonSerializer.Serialize(StageRole.First, GpumeshJson.Options), "StageRole.First");
+        AssertEqual("\"SINGLE\"", JsonSerializer.Serialize(StageRole.Single, GpumeshJson.Options), "StageRole.Single");
+        AssertEqual("\"STAGING_ARTIFACT\"", JsonSerializer.Serialize(WorkerState.StagingArtifact, GpumeshJson.Options), "WorkerState.StagingArtifact");
+        AssertEqual("\"LOADING_MODEL\"", JsonSerializer.Serialize(WorkerState.LoadingModel, GpumeshJson.Options), "WorkerState.LoadingModel");
+        AssertEqual("\"ALLOCATION_FAILED\"", JsonSerializer.Serialize(SessionState.AllocationFailed, GpumeshJson.Options), "SessionState.AllocationFailed");
+        AssertEqual("\"RECOVERY_REQUIRED\"", JsonSerializer.Serialize(SessionState.RecoveryRequired, GpumeshJson.Options), "SessionState.RecoveryRequired");
+        AssertEqual("\"MANIFEST_GENERATED\"", JsonSerializer.Serialize(ArtifactState.ManifestGenerated, GpumeshJson.Options), "ArtifactState.ManifestGenerated");
+        AssertEqual("\"PREFILL_COMPLETE\"", JsonSerializer.Serialize(ExecutionStatus.PrefillComplete, GpumeshJson.Options), "ExecutionStatus.PrefillComplete");
+        AssertEqual("\"DECODE_STEP\"", JsonSerializer.Serialize(ExecutionStatus.DecodeStep, GpumeshJson.Options), "ExecutionStatus.DecodeStep");
+    }
+
+    private static void TestDtoJsonRoundTrips()
+    {
+        var sampling = new SamplingConfig(
+            Temperature: 0.65f,
+            TopP: 0.92f,
+            TopK: 32,
+            MinP: 0.05f,
+            RepeatPenalty: 1.08f,
+            RepeatLastN: 128,
+            Seed: 42UL,
+            Greedy: false);
+        AssertRoundTrip(sampling);
+
+        var stop = new StopConfig(
+            MaxTokens: 256,
+            EosTokenIds: [128001, 128009],
+            StopSequences: ["</s>", "END"]);
+        AssertRoundTrip(stop, (a, b) =>
+            a.MaxTokens == b.MaxTokens &&
+            a.EosTokenIds.SequenceEqual(b.EosTokenIds) &&
+            (a.StopSequences ?? []).SequenceEqual(b.StopSequences ?? []));
+
+        var request = new PromptSubmissionRequest(
+            Prompt: "Explain pipeline parallelism in one paragraph.",
+            ModelId: "llama-3.2-3b-instruct",
+            SamplingConfig: sampling,
+            StopConfig: stop,
+            MaxContextTokens: 4096,
+            Priority: 1,
+            ClientId: "desktop-win-1");
+        var requestJson = JsonSerializer.Serialize(request, GpumeshJson.Options);
+        using (var doc = JsonDocument.Parse(requestJson))
+        {
+            AssertTrue(doc.RootElement.TryGetProperty("prompt", out _), "Expected camelCase 'prompt' property");
+            AssertTrue(doc.RootElement.TryGetProperty("modelId", out _), "Expected camelCase 'modelId' property");
+            AssertTrue(doc.RootElement.TryGetProperty("samplingConfig", out _), "Expected camelCase 'samplingConfig' property");
+            AssertTrue(doc.RootElement.TryGetProperty("stopConfig", out _), "Expected camelCase 'stopConfig' property");
+        }
+        AssertRoundTrip(request, (a, b) =>
+            a.Prompt == b.Prompt &&
+            a.ModelId == b.ModelId &&
+            a.SamplingConfig == b.SamplingConfig &&
+            a.StopConfig.MaxTokens == b.StopConfig.MaxTokens &&
+            a.StopConfig.EosTokenIds.SequenceEqual(b.StopConfig.EosTokenIds) &&
+            (a.StopConfig.StopSequences ?? []).SequenceEqual(b.StopConfig.StopSequences ?? []) &&
+            a.MaxContextTokens == b.MaxContextTokens &&
+            a.Priority == b.Priority &&
+            a.ClientId == b.ClientId);
+
+        var response = new PromptSubmissionResponse("sess-100", "job-200", SessionState.Created);
+        AssertRoundTrip(response);
+
+        var chunk = new TokenChunkEvent("sess-100", 7, "hello world", false, null);
+        AssertRoundTrip(chunk);
+
+        var finalChunk = new TokenChunkEvent("sess-100", 8, "!", true, "EOS_TOKEN");
+        AssertRoundTrip(finalChunk);
+
+        var timestamp = new DateTimeOffset(2026, 12, 22, 0, 0, 0, TimeSpan.Zero);
+        var worker = new WorkerSnapshot(
+            WorkerId: "worker-1",
+            Hostname: "gpu-node-01",
+            State: WorkerState.Busy,
+            AssignedRole: StageRole.First,
+            ComputeBackend: "cuda",
+            VramTotalBytes: 24UL * 1024 * 1024 * 1024,
+            VramAvailableBytes: 8UL * 1024 * 1024 * 1024,
+            RamTotalBytes: 64UL * 1024 * 1024 * 1024,
+            RamAvailableBytes: 40UL * 1024 * 1024 * 1024,
+            CpuUtilizationPct: 22.5,
+            GpuUtilizationPct: 87.2,
+            VramUsedBytes: 16UL * 1024 * 1024 * 1024,
+            RamUsedBytes: 24UL * 1024 * 1024 * 1024,
+            NetworkTxBps: 500_000_000,
+            NetworkRxBps: 200_000_000,
+            ActiveSessions: 2,
+            LastHeartbeatUtc: timestamp);
+        AssertRoundTrip(worker);
+
+        var cluster = new ClusterTelemetrySnapshot(
+            CapturedAtUtc: timestamp,
+            TotalWorkers: 4,
+            AvailableWorkers: 2,
+            BusyWorkers: 2,
+            ActiveSessions: 3,
+            TotalVramBytes: 96UL * 1024 * 1024 * 1024,
+            UsedVramBytes: 32UL * 1024 * 1024 * 1024,
+            AverageGpuUtilizationPct: 45.0,
+            AverageCpuUtilizationPct: 18.0,
+            AggregateNetworkTxBps: 1_000_000_000,
+            AggregateNetworkRxBps: 800_000_000,
+            Workers: [worker]);
+        AssertRoundTrip(cluster, (a, b) =>
+            a.CapturedAtUtc == b.CapturedAtUtc &&
+            a.TotalWorkers == b.TotalWorkers &&
+            a.Workers.Count == b.Workers.Count &&
+            a.Workers[0] == b.Workers[0]);
+
+        var summary = new ExecutionSummaryDto(
+            SessionId: "sess-100",
+            JobId: "job-200",
+            ModelId: "llama-3.2-3b-instruct",
+            Status: ExecutionStatus.Completed,
+            SessionState: SessionState.Completed,
+            PromptTokens: 42,
+            GeneratedTokens: 128,
+            PrefillDurationMs: 112.4,
+            DecodeDurationMs: 1980.6,
+            TokensPerSecond: 64.6,
+            FinishReason: "EOS_TOKEN",
+            ErrorCode: null,
+            ErrorMessage: null,
+            StartedAtUtc: timestamp,
+            CompletedAtUtc: timestamp.AddSeconds(2.1));
+        AssertRoundTrip(summary);
+    }
+
+    private static void TestPromptSubmissionValidation()
+    {
+        var sampling = new SamplingConfig();
+        var stop = new StopConfig(64, [2]);
+
+        var rawTemplateLikePrompt = "<|begin_of_text|>User: hello\nAssistant:";
+        var valid = new PromptSubmissionRequest(rawTemplateLikePrompt, "llama-3", sampling, stop);
+        valid.Validate();
+        AssertEqual(rawTemplateLikePrompt, valid.Prompt, "Raw prompt must pass through unmodified");
+
+        AssertThrows<ArgumentException>(() =>
+            new PromptSubmissionRequest("", "llama-3", sampling, stop).Validate(), "Empty prompt");
+        AssertThrows<ArgumentException>(() =>
+            new PromptSubmissionRequest("   \t\n ", "llama-3", sampling, stop).Validate(), "Whitespace prompt");
+        AssertThrows<ArgumentException>(() =>
+            new PromptSubmissionRequest("hello", "", sampling, stop).Validate(), "Empty modelId");
+        AssertThrows<ArgumentException>(() =>
+            new PromptSubmissionRequest("hello", "   ", sampling, stop).Validate(), "Whitespace modelId");
+        AssertThrows<ArgumentNullException>(() =>
+            new PromptSubmissionRequest("hello", "llama-3", null!, stop).Validate(), "Null samplingConfig");
+        AssertThrows<ArgumentNullException>(() =>
+            new PromptSubmissionRequest("hello", "llama-3", sampling, null!).Validate(), "Null stopConfig");
+        AssertThrows<ArgumentNullException>(() =>
+            new PromptSubmissionRequest("hello", "llama-3", sampling, new StopConfig(16, null!)).Validate(), "Null EosTokenIds");
+    }
+
+    private static async Task TestCoordinatorSubmitPromptAsync()
+    {
+        var handler = new StubHttpMessageHandler(async req =>
+        {
+            AssertEqual(HttpMethod.Post, req.Method, "HTTP method");
+            AssertEqual("http://localhost:8080/api/v1/jobs", req.RequestUri?.ToString(), "Request URI");
+            AssertEqual("application/json", req.Content?.Headers.ContentType?.MediaType, "Content-Type");
+
+            var body = await req.Content!.ReadAsStringAsync().ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(body);
+            AssertEqual("raw prompt text", doc.RootElement.GetProperty("prompt").GetString(), "Raw prompt JSON value");
+            AssertEqual("llama-3.2", doc.RootElement.GetProperty("modelId").GetString(), "ModelId JSON value");
+            AssertFalse(doc.RootElement.TryGetProperty("tokenIds", out _), "Client must not send tokenIds");
+
+            return JsonResponse(HttpStatusCode.Accepted,
+                new PromptSubmissionResponse("sess-abc", "job-xyz", SessionState.Created));
+        });
+
+        using var http = new HttpClient(handler);
+        var client = new CoordinatorClient(http, new Uri("http://localhost:8080"));
+        var request = new PromptSubmissionRequest(
+            "raw prompt text",
+            "llama-3.2",
+            new SamplingConfig(Temperature: 0.5f),
+            new StopConfig(MaxTokens: 128, EosTokenIds: [128001]));
+
+        var response = await client.SubmitPromptAsync(request).ConfigureAwait(false);
+        AssertEqual("sess-abc", response.SessionId, "SessionId");
+        AssertEqual("job-xyz", response.JobId, "JobId");
+        AssertEqual(SessionState.Created, response.SessionState, "SessionState");
+    }
+
+    private static async Task TestCoordinatorSubmitPromptRejectsNonSuccessAsync()
+    {
+        var handler = new StubHttpMessageHandler(_ =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)));
+
+        using var http = new HttpClient(handler);
+        var client = new CoordinatorClient(http, new Uri("http://localhost:8080"));
+        var request = new PromptSubmissionRequest("hi", "llama-3", new SamplingConfig(), new StopConfig(16, [2]));
+
+        await AssertThrowsAsync<HttpRequestException>(() => client.SubmitPromptAsync(request)).ConfigureAwait(false);
+        await AssertThrowsAsync<ArgumentException>(() =>
+            client.SubmitPromptAsync(request with { Prompt = "   " })).ConfigureAwait(false);
+    }
+
+    private static async Task TestCoordinatorCancelSessionAsync()
+    {
+        Uri? seenUri = null;
+        HttpMethod? seenMethod = null;
+
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            seenMethod = req.Method;
+            seenUri = req.RequestUri;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK));
+        });
+
+        using var http = new HttpClient(handler);
+        var client = new CoordinatorClient(http, new Uri("http://localhost:8080/control"));
+
+        await client.CancelSessionAsync("sess/123").ConfigureAwait(false);
+        AssertEqual(HttpMethod.Post, seenMethod, "Cancel HTTP method");
+        AssertEqual("http://localhost:8080/control/api/v1/sessions/sess%2F123/cancel", seenUri?.ToString(), "Cancel URI");
+
+        await AssertThrowsAsync<ArgumentException>(() => client.CancelSessionAsync(" ")).ConfigureAwait(false);
+    }
+
+    private static async Task TestCoordinatorGetWorkersAsync()
+    {
+        var expected = new[]
+        {
+            new WorkerSnapshot(
+                "w-1", "node-a", WorkerState.Available, StageRole.First, "mock",
+                8000, 7500, 16000, 12000, 10.0, 0.0, 500, 4000, 0, 0, 0,
+                new DateTimeOffset(2026, 12, 22, 1, 0, 0, TimeSpan.Zero)),
+            new WorkerSnapshot(
+                "w-2", "node-b", WorkerState.LoadingModel, StageRole.Last, "cuda",
+                24000, 10000, 64000, 50000, 45.0, 30.0, 14000, 14000, 100, 200, 1,
+                new DateTimeOffset(2026, 12, 22, 1, 0, 5, TimeSpan.Zero))
+        };
+
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            AssertEqual(HttpMethod.Get, req.Method, "GetWorkers HTTP method");
+            AssertEqual("http://localhost:8080/api/v1/workers", req.RequestUri?.ToString(), "GetWorkers URI");
+            return Task.FromResult(JsonResponse(HttpStatusCode.OK, expected));
+        });
+
+        using var http = new HttpClient(handler);
+        var client = new CoordinatorClient(http, new Uri("http://localhost:8080"));
+        var workers = await client.GetWorkersAsync().ConfigureAwait(false);
+
+        AssertEqual(2, workers.Count, "Worker count");
+        AssertEqual(expected[0], workers[0], "Worker 0");
+        AssertEqual(expected[1], workers[1], "Worker 1");
+    }
+
+    private static async Task TestCoordinatorGetWorkersEmptyAsync()
+    {
+        var handler = new StubHttpMessageHandler(_ =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("[]", Encoding.UTF8, "application/json")
+            }));
+
+        using var http = new HttpClient(handler);
+        var client = new CoordinatorClient(http, new Uri("http://localhost:8080"));
+        var workers = await client.GetWorkersAsync().ConfigureAwait(false);
+        AssertEqual(0, workers.Count, "Expected empty worker list");
+    }
+
+    private static void TestCoordinatorStreamTokensValidatesSessionId()
+    {
+        using var http = new HttpClient(new StubHttpMessageHandler(_ =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK))));
+        var client = new CoordinatorClient(http, new Uri("http://localhost:8080"));
+
+        AssertThrows<ArgumentException>(() => _ = client.StreamTokensAsync(""), "Empty sessionId");
+        AssertThrows<ArgumentException>(() => _ = client.StreamTokensAsync("   "), "Whitespace sessionId");
+    }
+
+    private static void TestCoordinatorBaseAddressValidation()
+    {
+        using var http = new HttpClient(new StubHttpMessageHandler(_ =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK))));
+
+        AssertThrows<ArgumentException>(() => _ = new CoordinatorClient(http, new Uri("/relative", UriKind.Relative)), "Relative URI");
+        AssertThrows<ArgumentException>(() => _ = new CoordinatorClient(http, new Uri("ftp://localhost:21")), "Unsupported scheme");
+    }
+
+    private static void TestNoTokenizationClassesInNetworkAssembly()
+    {
+        var forbiddenTypeTerms = new[] { "tokenizer", "detokenizer", "chattemplate", "tokenize", "bpe" };
+        var forbiddenMethodTerms = new[] { "tokenize", "detokenize", "formatchattemplate", "parsechattemplate" };
+
+        var assembly = typeof(CoordinatorClient).Assembly;
+        foreach (var type in assembly.GetTypes())
+        {
+            foreach (var term in forbiddenTypeTerms)
+            {
+                AssertFalse(
+                    type.Name.Contains(term, StringComparison.OrdinalIgnoreCase),
+                    $"ADR-013 violation: forbidden type '{type.FullName}' found in {assembly.GetName().Name}");
+            }
+
+            foreach (var method in type.GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static | BindingFlags.DeclaredOnly))
+            {
+                foreach (var term in forbiddenMethodTerms)
+                {
+                    AssertFalse(
+                        method.Name.Contains(term, StringComparison.OrdinalIgnoreCase),
+                        $"ADR-013 violation: forbidden method '{type.Name}.{method.Name}' found in {assembly.GetName().Name}");
+                }
+            }
+        }
+
+        var reqProps = typeof(PromptSubmissionRequest).GetProperties().Select(p => p.Name).ToArray();
+        AssertFalse(reqProps.Contains("TokenIds", StringComparer.OrdinalIgnoreCase), "PromptSubmissionRequest must not carry TokenIds");
+        AssertFalse(reqProps.Contains("InitialPromptTokenIds", StringComparer.OrdinalIgnoreCase), "PromptSubmissionRequest must not carry InitialPromptTokenIds");
+    }
+
+    private static HttpResponseMessage JsonResponse<T>(HttpStatusCode status, T payload)
+    {
+        var json = JsonSerializer.Serialize(payload, GpumeshJson.Options);
+        return new HttpResponseMessage(status)
+        {
+            Content = new StringContent(json, Encoding.UTF8, "application/json")
+        };
+    }
+
+    private static void AssertRoundTrip<T>(T value) where T : notnull
+    {
+        var json = JsonSerializer.Serialize(value, GpumeshJson.Options);
+        var actual = JsonSerializer.Deserialize<T>(json, GpumeshJson.Options);
+        AssertEqual(value, actual, $"JSON round-trip mismatch for {typeof(T).Name}: {json}");
+    }
+
+    private static void AssertRoundTrip<T>(T value, Func<T, T, bool> equals) where T : notnull
+    {
+        var json = JsonSerializer.Serialize(value, GpumeshJson.Options);
+        var actual = JsonSerializer.Deserialize<T>(json, GpumeshJson.Options);
+        AssertTrue(actual is not null && equals(value, actual), $"JSON round-trip mismatch for {typeof(T).Name}: {json}");
+    }
+
+    private static void AssertEqual<T>(T expected, T actual, string message)
+    {
+        if (!EqualityComparer<T>.Default.Equals(expected, actual))
+        {
+            throw new InvalidOperationException($"{message}. Expected: '{expected}', Actual: '{actual}'.");
+        }
+    }
+
+    private static void AssertTrue(bool condition, string message)
+    {
+        if (!condition)
+        {
+            throw new InvalidOperationException(message);
+        }
+    }
+
+    private static void AssertFalse(bool condition, string message)
+    {
+        if (condition)
+        {
+            throw new InvalidOperationException(message);
+        }
+    }
+
+    private static void AssertThrows<TException>(Action action, string label) where TException : Exception
+    {
+        try
+        {
+            action();
+        }
+        catch (TException)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException($"{label}: expected {typeof(TException).Name}, got {ex.GetType().Name}.");
+        }
+
+        throw new InvalidOperationException($"{label}: expected {typeof(TException).Name}, but no exception was thrown.");
+    }
+
+    private static async Task AssertThrowsAsync<TException>(Func<Task> action) where TException : Exception
+    {
+        try
+        {
+            await action().ConfigureAwait(false);
+        }
+        catch (TException)
+        {
+            return;
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException($"Expected {typeof(TException).Name}, got {ex.GetType().Name}.");
+        }
+
+        throw new InvalidOperationException($"Expected {typeof(TException).Name}, but no exception was thrown.");
+    }
+
+    private sealed class StubHttpMessageHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> handler)
+        : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => handler(request);
+    }
+}

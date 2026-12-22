@@ -1,0 +1,233 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
+namespace GPUmesh.Network.Models;
+
+/// <summary>
+/// Explicit pipeline stage roles matching GPUmesh v1.2-frozen (ADR-011).
+/// Canonical wire names: UNSPECIFIED, FIRST, MIDDLE, LAST, SINGLE.
+/// </summary>
+public enum StageRole
+{
+    Unspecified = 0,
+    First = 1,
+    Middle = 2,
+    Last = 3,
+    Single = 4
+}
+
+/// <summary>
+/// Worker lifecycle states matching GPUmesh v1.2-frozen Section 6.
+/// </summary>
+public enum WorkerState
+{
+    Unspecified = 0,
+    Disconnected = 1,
+    Available = 2,
+    Initializing = 3,
+    StagingArtifact = 4,
+    LoadingModel = 5,
+    Busy = 6,
+    Synchronizing = 7,
+    Error = 8,
+    Maintenance = 9
+}
+
+/// <summary>
+/// Inference session lifecycle states matching GPUmesh v1.2-frozen Section 6.
+/// </summary>
+public enum SessionState
+{
+    Unspecified = 0,
+    Created = 1,
+    Allocating = 2,
+    Prefilling = 3,
+    Ready = 4,
+    Decoding = 5,
+    Completed = 6,
+    Evicted = 7,
+    AllocationFailed = 8,
+    PrefillFailed = 9,
+    WorkerLost = 10,
+    RecoveryRequired = 11,
+    Cancelled = 12,
+    Expired = 13
+}
+
+/// <summary>
+/// Canonical GGUF artifact and worker cache states matching GPUmesh v1.2-frozen Section 6.
+/// </summary>
+public enum ArtifactState
+{
+    Unspecified = 0,
+    Registered = 1,
+    Inspecting = 2,
+    ManifestGenerated = 3,
+    Available = 4,
+    Downloading = 5,
+    Verifying = 6,
+    Cached = 7,
+    Loading = 8,
+    Ready = 9,
+    Failed = 10
+}
+
+/// <summary>
+/// Execution status values reported by workers to the Coordinator.
+/// </summary>
+public enum ExecutionStatus
+{
+    Unspecified = 0,
+    Accepted = 1,
+    Running = 2,
+    PrefillComplete = 3,
+    DecodeStep = 4,
+    Completed = 5,
+    Cancelled = 6,
+    Failed = 7
+}
+
+/// <summary>
+/// Sampling parameters owned by the Coordinator and enforced synchronously on LAST/SINGLE.
+/// </summary>
+public sealed record SamplingConfig(
+    float Temperature = 0.7f,
+    float TopP = 0.9f,
+    int TopK = 40,
+    float MinP = 0.0f,
+    float RepeatPenalty = 1.0f,
+    int RepeatLastN = 64,
+    ulong Seed = 0,
+    bool Greedy = false);
+
+/// <summary>
+/// Generation stop criteria passed to the Coordinator.
+/// Numeric criteria (MaxTokens, EosTokenIds) run synchronously on LAST/SINGLE;
+/// string StopSequences are tracked asynchronously by the Coordinator (ADR-013 / ADR-022).
+/// </summary>
+public sealed record StopConfig(
+    int MaxTokens,
+    IReadOnlyList<int> EosTokenIds,
+    IReadOnlyList<string>? StopSequences = null);
+
+/// <summary>
+/// Raw prompt submission sent by the desktop client to the Coordinator over REST.
+/// Explicitly carries RAW prompt text only — NO client-side tokenization or chat-template parsing (ADR-013).
+/// </summary>
+public sealed record PromptSubmissionRequest(
+    string Prompt,
+    string ModelId,
+    SamplingConfig SamplingConfig,
+    StopConfig StopConfig,
+    uint? MaxContextTokens = null,
+    int Priority = 0,
+    string? ClientId = null)
+{
+    /// <summary>
+    /// Validates required client-side invariants without mutating, parsing, or tokenizing the raw prompt.
+    /// </summary>
+    public void Validate()
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(Prompt, nameof(Prompt));
+        ArgumentException.ThrowIfNullOrWhiteSpace(ModelId, nameof(ModelId));
+        ArgumentNullException.ThrowIfNull(SamplingConfig, nameof(SamplingConfig));
+        ArgumentNullException.ThrowIfNull(StopConfig, nameof(StopConfig));
+        ArgumentNullException.ThrowIfNull(StopConfig.EosTokenIds, nameof(StopConfig.EosTokenIds));
+    }
+}
+
+/// <summary>
+/// Coordinator response returned when a raw prompt job is accepted.
+/// </summary>
+public sealed record PromptSubmissionResponse(
+    string SessionId,
+    string JobId,
+    SessionState SessionState);
+
+/// <summary>
+/// Already-detokenized UTF-8 text chunk streamed from the Coordinator over WebSocket.
+/// </summary>
+public sealed record TokenChunkEvent(
+    string SessionId,
+    uint SequencePos,
+    string TextChunk,
+    bool IsFinal,
+    string? FinishReason = null);
+
+/// <summary>
+/// Live snapshot of a registered worker node and its resource telemetry.
+/// </summary>
+public sealed record WorkerSnapshot(
+    string WorkerId,
+    string Hostname,
+    WorkerState State,
+    StageRole? AssignedRole,
+    string? ComputeBackend,
+    ulong VramTotalBytes,
+    ulong VramAvailableBytes,
+    ulong RamTotalBytes,
+    ulong RamAvailableBytes,
+    double CpuUtilizationPct,
+    double GpuUtilizationPct,
+    ulong VramUsedBytes,
+    ulong RamUsedBytes,
+    ulong NetworkTxBps,
+    ulong NetworkRxBps,
+    uint ActiveSessions,
+    DateTimeOffset LastHeartbeatUtc);
+
+/// <summary>
+/// Aggregated in-memory cluster telemetry snapshot pushed to desktop monitoring views.
+/// </summary>
+public sealed record ClusterTelemetrySnapshot(
+    DateTimeOffset CapturedAtUtc,
+    int TotalWorkers,
+    int AvailableWorkers,
+    int BusyWorkers,
+    int ActiveSessions,
+    ulong TotalVramBytes,
+    ulong UsedVramBytes,
+    double AverageGpuUtilizationPct,
+    double AverageCpuUtilizationPct,
+    ulong AggregateNetworkTxBps,
+    ulong AggregateNetworkRxBps,
+    IReadOnlyList<WorkerSnapshot> Workers);
+
+/// <summary>
+/// Post-run execution summary persisted by the Coordinator and displayed in the desktop client.
+/// </summary>
+public sealed record ExecutionSummaryDto(
+    string SessionId,
+    string JobId,
+    string ModelId,
+    ExecutionStatus Status,
+    SessionState SessionState,
+    uint PromptTokens,
+    uint GeneratedTokens,
+    double PrefillDurationMs,
+    double DecodeDurationMs,
+    double TokensPerSecond,
+    string? FinishReason,
+    string? ErrorCode,
+    string? ErrorMessage,
+    DateTimeOffset StartedAtUtc,
+    DateTimeOffset? CompletedAtUtc);
+
+/// <summary>
+/// Shared System.Text.Json serialization preset for GPUmesh control-plane REST and WebSocket contracts.
+/// </summary>
+public static class GpumeshJson
+{
+    public static JsonSerializerOptions Options { get; } = CreateOptions();
+
+    private static JsonSerializerOptions CreateOptions()
+    {
+        var options = new JsonSerializerOptions
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+            PropertyNameCaseInsensitive = true
+        };
+        options.Converters.Add(new JsonStringEnumConverter(JsonNamingPolicy.SnakeCaseUpper));
+        return options;
+    }
+}

@@ -93,6 +93,19 @@ target_link_libraries(gpumesh_artifact_cache PUBLIC gpumesh_core gpumesh_model_l
 target_compile_features(gpumesh_artifact_cache PUBLIC cxx_std_20)
 gpumesh_apply_warnings(gpumesh_artifact_cache)
 
+# Milestone 4 llama.cpp adapter & Synthetic Local GGUF shard loader (ADR-018 / ADR-023)
+add_library(gpumesh_llama_cpp_adapter STATIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/adapters/llama-cpp/src/synthetic_gguf_loader.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/adapters/llama-cpp/src/llama_cpp_backend.cpp"
+)
+target_include_directories(gpumesh_llama_cpp_adapter
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/adapters/llama-cpp/include"
+)
+target_link_libraries(gpumesh_llama_cpp_adapter PUBLIC gpumesh_core gpumesh_model_loader)
+target_compile_features(gpumesh_llama_cpp_adapter PUBLIC cxx_std_20)
+gpumesh_apply_warnings(gpumesh_llama_cpp_adapter)
+
 # Standalone mock worker process executable
 add_executable(gpumesh_mock_worker
     "${CMAKE_CURRENT_SOURCE_DIR}/worker/src/mock_worker_main.cpp"
@@ -144,4 +157,11 @@ if(GPUMESH_BUILD_TESTS)
     target_link_libraries(gpumesh_test_session_coordinator PRIVATE gpumesh_scheduler_lib)
     gpumesh_apply_warnings(gpumesh_test_session_coordinator)
     add_test(NAME gpumesh_test_session_coordinator COMMAND gpumesh_test_session_coordinator)
+
+    add_executable(gpumesh_test_synthetic_gguf_loader
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_synthetic_gguf_loader.cpp"
+    )
+    target_link_libraries(gpumesh_test_synthetic_gguf_loader PRIVATE gpumesh_llama_cpp_adapter gpumesh_model_loader)
+    gpumesh_apply_warnings(gpumesh_test_synthetic_gguf_loader)
+    add_test(NAME gpumesh_test_synthetic_gguf_loader COMMAND gpumesh_test_synthetic_gguf_loader)
 endif()
