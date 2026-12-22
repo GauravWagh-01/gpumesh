@@ -72,6 +72,8 @@ dotnet build apps\desktop\GPUmesh.App.WinUI\GPUmesh.App.WinUI.csproj --no-restor
 .\apps\desktop\GPUmesh.App.WinUI\bin\Debug\net10.0-windows10.0.19041.0\win-x64\GPUmesh.App.WinUI.exe
 ```
 
+> **Start the Coordinator first** (section 5E). The app needs it to submit prompts and show workers.
+
 ### Tabs in the App
 1. **Prompt Workspace** — Set `Model ID`, `Max Tokens`, `Temperature`, `Top P`, `Top K`, optional `Stop Sequences` (one per line), enter a **Raw Prompt**, and click **Submit Prompt** or **Cancel Session**.
 2. **Cluster Monitor** — Click **Refresh Workers** or start/stop the live **Telemetry Stream** to view workers, sessions, and cluster telemetry events.
@@ -120,6 +122,9 @@ $SRCS = Get-ChildItem "$ROOT\src\main\java","$ROOT\src\test\java" -Recurse -Filt
 & "$JDK\java.exe" -cp $OUT com.gpumesh.TokenizerControlPlaneTest
 & "$JDK\java.exe" -cp $OUT com.gpumesh.RemoteWorkerSecurityTest
 & "$JDK\java.exe" -cp $OUT com.gpumesh.SchedulerOptimizationTest
+
+# End-to-end mock chain (starts CoordinatorMain + 4 mock C++ workers, submits a job, reads SSE)
+& "$JDK\java.exe" -cp $OUT com.gpumesh.EndToEndCoordinatorMockTest
 ```
 
 ### C. `.NET 10` Desktop Unit Tests
@@ -196,6 +201,42 @@ For a full 4-worker ring, run `python infrastructure\scripts\run_4worker_sim.py`
 python tests\performance\run_benchmarks.py --include-specs --out benchmark_report.json
 ```
 Prints a Markdown table with `TOKEN_ID` round-trip latency (`p50/p95/p99`), 64 KiB `ACTIVATION_DATA` throughput (baseline vs tuned scatter-gather), and `TensorBufferPool` hit rate.
+
+### E. Coordinator Server (End-to-End: App → Coordinator → C++ Workers → App)
+
+The Coordinator has a runnable entry point: `com.gpumesh.CoordinatorMain`. It starts the HTTP/SSE control plane, owns prompt tokenization through the llama.cpp sidecar, registers logical workers, and starts one C++ worker process per scheduled pipeline stage for each job.
+
+```powershell
+Set-Location "D:\GPU Project\GPUmesh"
+$OUT = "backend\gpumesh-server\target\local-classes"
+$SRCS = Get-ChildItem "backend\gpumesh-server\src\main\java","backend\gpumesh-server\src\test\java" -Recurse -Filter *.java | ForEach-Object FullName
+& "C:\Program Files\Java\jdk-25.0.5.1\bin\javac.exe" --release 25 -Xlint:all -Werror -d $OUT $SRCS
+
+# Fast mock workers (CPU-only, no model load in the workers)
+& "C:\Program Files\Java\jdk-25.0.5.1\bin\java.exe" -cp $OUT com.gpumesh.CoordinatorMain --mode mock --port 8080
+
+# Live llama.cpp workers (real Llama 3.2 1B inference, 4-stage pipeline)
+& "C:\Program Files\Java\jdk-25.0.5.1\bin\java.exe" -cp $OUT com.gpumesh.CoordinatorMain --mode llama --workers 4 --port 8080
+```
+
+Key options: `--mode mock|llama`, `--workers N` (number of pipeline stages), `--total-layers N` (default 4 mock, 16 llama), `--threads N` (llama workers, default 4), `--model <gguf>`, `--sidecar <exe>`, `--bearer-token <token>`, `--manifest-key <key>`.
+
+Then start the WinUI app (section 3) or submit a job with `curl.exe`:
+
+```powershell
+$body = '{"prompt":"The capital of France is","modelId":"llama-3.2-1b-instruct","samplingConfig":{"temperature":0.0,"topP":1.0,"topK":0,"minP":0.0,"repeatPenalty":1.0,"repeatLastN":0,"seed":0,"greedy":true},"stopConfig":{"maxTokens":8,"eosTokenIds":[128001,128009]}}'
+$resp = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8080/api/v1/jobs" -ContentType "application/json" -Body $body
+$resp.sessionId
+curl.exe -N "http://127.0.0.1:8080/api/v1/sessions/$($resp.sessionId)/stream"
+curl.exe "http://127.0.0.1:8080/api/v1/sessions/$($resp.sessionId)/summary"
+```
+
+How it works:
+- The desktop client uses REST (`POST /api/v1/jobs`) and Server-Sent Events (`GET /api/v1/sessions/{id}/stream`).
+- `LocalWorkerPipeline` maps the scheduler plan to worker processes: `FIRST → MIDDLE* → LAST` (or `SINGLE`). FIRST/SINGLE get the tokenized prompt.
+- Each worker prints `TOKEN session=.. pos=.. token=.. final=.. status=..` lines on stdout. The Coordinator detokenizes them through the sidecar, enforces `stopSequences`, and streams UTF-8 chunks.
+- Cancel (`POST /api/v1/sessions/{id}/cancel`) stops the worker processes.
+- In `--mode llama`, workers need `compute-engine/build/gpumesh_llama_worker.exe` (built with `-DGPUMESH_ENABLE_LLAMA_CPP=ON`); each worker loads only its own layer range from a temporary synthetic shard directory.
 
 ---
 

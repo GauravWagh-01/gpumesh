@@ -61,10 +61,6 @@ public final class CoordinatorHttpServer {
     private static final int SSE_QUEUE_CAPACITY = 256;
     private static final String SSE_CLOSE_SENTINEL = "\0CLOSE\0";
 
-    private static final int DEFAULT_TOTAL_LAYERS = 32;
-    private static final long DEFAULT_WEIGHTS_BYTES = 1024L * 1024L * 1024L;
-    private static final long DEFAULT_GLOBALS_BYTES = 128L * 1024L * 1024L;
-    private static final long DEFAULT_KV_BYTES = 256L * 1024L * 1024L;
     private static final int DEFAULT_MAX_TOKENS = 256;
     private static final int DEFAULT_P2P_PORT = 5000;
     private static final long DEFAULT_SWEEP_MAX_AGE_MS = 15_000L;
@@ -409,10 +405,10 @@ public final class CoordinatorHttpServer {
         SamplingConfig sampling = parseSamplingConfig(body);
         StopConfig stop = parseStopConfig(body);
 
-        int totalLayers = optionalInt(body, "totalLayers", DEFAULT_TOTAL_LAYERS);
-        long weightsBytes = optionalLong(body, "weightsBytes", DEFAULT_WEIGHTS_BYTES);
-        long globalsBytes = optionalLong(body, "globalsBytes", DEFAULT_GLOBALS_BYTES);
-        long kvBytes = optionalLong(body, "kvBytes", DEFAULT_KV_BYTES);
+        int totalLayers = optionalInt(body, "totalLayers", orchestrator.defaultTotalLayers());
+        long weightsBytes = optionalLong(body, "weightsBytes", orchestrator.defaultWeightsBytes());
+        long globalsBytes = optionalLong(body, "globalsBytes", orchestrator.defaultGlobalsBytes());
+        long kvBytes = optionalLong(body, "kvBytes", orchestrator.defaultKvBytes());
 
         JobSubmissionResult result = orchestrator.submitJob(
                 modelId,

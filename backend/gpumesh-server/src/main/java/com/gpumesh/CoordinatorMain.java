@@ -1,0 +1,277 @@
+package com.gpumesh;
+
+import com.gpumesh.api.CoordinatorHttpServer;
+import com.gpumesh.control.JobOrchestrator;
+import com.gpumesh.control.LocalWorkerPipeline;
+import com.gpumesh.model.DomainTypes.SamplingConfig;
+import com.gpumesh.security.ControlPlaneAuth.AuthConfig;
+import com.gpumesh.tokenizer.ByteTokenizerService;
+import com.gpumesh.tokenizer.SidecarTokenizerService;
+import com.gpumesh.tokenizer.TokenizerService;
+
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+
+/**
+ * Runnable entry point for the GPUmesh Coordinator (v1.2-frozen).
+ *
+ * <p>Starts the HTTP/SSE control plane, owns prompt tokenization through the native
+ * llama.cpp tokenizer sidecar, registers logical workers, and launches a local C++
+ * worker pipeline per submitted job (mock backend or live llama.cpp).</p>
+ *
+ * <pre>
+ *   java -cp target/local-classes com.gpumesh.CoordinatorMain --mode mock
+ *   java -cp target/local-classes com.gpumesh.CoordinatorMain --mode llama --workers 4
+ * </pre>
+ */
+public final class CoordinatorMain {
+
+    private static final long MIB = 1024L * 1024L;
+    private static final long GIB = 1024L * MIB;
+    private static final String DEFAULT_MODEL =
+            "models/test-models/Llama-3.2-1B-Instruct-Q4_K_M.gguf";
+    private static final String DEFAULT_SIDECAR =
+            "backend/gpumesh-server/native-tokenizer/build/gpumesh_tokenizer_sidecar.exe";
+    private static final String DEFAULT_MOCK_WORKER =
+            "compute-engine/build/gpumesh_mock_worker.exe";
+    private static final String DEFAULT_LLAMA_WORKER =
+            "compute-engine/build/gpumesh_llama_worker.exe";
+
+    private static final class Options {
+        String host = "127.0.0.1";
+        int port = 8080;
+        LocalWorkerPipeline.Mode mode = LocalWorkerPipeline.Mode.MOCK;
+        int workers = 4;
+        int totalLayers = -1;
+        int threads = 4;
+        Path modelPath = Path.of(DEFAULT_MODEL);
+        Path sidecarPath = Path.of(DEFAULT_SIDECAR);
+        Path mockWorkerPath = Path.of(DEFAULT_MOCK_WORKER);
+        Path llamaWorkerPath = Path.of(DEFAULT_LLAMA_WORKER);
+        String bearerToken = System.getenv("GPUMESH_BEARER_TOKEN");
+        String manifestKey = System.getenv("GPUMESH_MANIFEST_KEY");
+        boolean help = false;
+    }
+
+    private CoordinatorMain() {
+    }
+
+    public static void main(String[] args) throws Exception {
+        Options options;
+        try {
+            options = parseArgs(args);
+        } catch (IllegalArgumentException ex) {
+            System.err.println("Argument error: " + ex.getMessage());
+            printUsage();
+            System.exit(2);
+            return;
+        }
+        if (options.help) {
+            printUsage();
+            return;
+        }
+
+        Path projectRoot = Path.of("").toAbsolutePath();
+        Path modelPath = options.modelPath.toAbsolutePath().normalize();
+        boolean llamaMode = options.mode == LocalWorkerPipeline.Mode.LLAMA;
+
+        if (llamaMode) {
+            if (!Files.isRegularFile(options.llamaWorkerPath)) {
+                fail("Live llama.cpp worker executable not found: " + options.llamaWorkerPath
+                        + " (build compute-engine with -DGPUMESH_ENABLE_LLAMA_CPP=ON)");
+                return;
+            }
+            if (!Files.isRegularFile(modelPath)) {
+                fail("GGUF model file not found: " + modelPath);
+                return;
+            }
+        } else if (!Files.isRegularFile(options.mockWorkerPath)) {
+            fail("Mock worker executable not found: " + options.mockWorkerPath
+                    + " (build compute-engine first)");
+            return;
+        }
+
+        TokenizerService tokenizer;
+        String tokenizerInfo;
+        Path sidecar = options.sidecarPath.toAbsolutePath().normalize();
+        if (Files.isRegularFile(sidecar) && Files.isRegularFile(modelPath)) {
+            tokenizer = new SidecarTokenizerService(sidecar, modelPath);
+            tokenizerInfo = "llama.cpp tokenizer sidecar (" + modelPath.getFileName() + ")";
+        } else if (!llamaMode) {
+            tokenizer = new ByteTokenizerService();
+            tokenizerInfo = "byte fallback (sidecar or model not found)";
+        } else {
+            fail("Tokenizer sidecar not found: " + sidecar + " (required for --mode llama)");
+            return;
+        }
+
+        int totalLayers = options.totalLayers > 0
+                ? options.totalLayers
+                : (llamaMode ? 16 : 4);
+        long weightsBytes = llamaMode ? Files.size(modelPath) : 8L * GIB;
+        long globalsBytes = 128L * MIB;
+        long kvBytes = 128L * MIB;
+
+        JobOrchestrator orchestrator = new JobOrchestrator(
+                new com.gpumesh.scheduler.PipelineScheduler(),
+                new com.gpumesh.telemetry.TelemetryHub(),
+                tokenizer);
+        orchestrator.setModelDefaults(totalLayers, weightsBytes, globalsBytes, kvBytes);
+
+        Path shardRoot = null;
+        if (llamaMode) {
+            shardRoot = Files.createTempDirectory("gpumesh-shards");
+        }
+        Path workerExecutable = llamaMode
+                ? options.llamaWorkerPath.toAbsolutePath().normalize()
+                : options.mockWorkerPath.toAbsolutePath().normalize();
+        LocalWorkerPipeline.Config pipelineConfig = new LocalWorkerPipeline.Config(
+                options.mode,
+                workerExecutable,
+                llamaMode ? modelPath : null,
+                options.workers,
+                totalLayers,
+                weightsBytes,
+                globalsBytes,
+                kvBytes,
+                options.threads,
+                shardRoot);
+        LocalWorkerPipeline pipeline = new LocalWorkerPipeline(pipelineConfig, orchestrator, projectRoot);
+        pipeline.registerWorkers();
+        orchestrator.setDispatcher(pipeline);
+
+        AuthConfig authConfig = new AuthConfig(options.bearerToken, options.manifestKey);
+        CoordinatorHttpServer server = new CoordinatorHttpServer(
+                orchestrator, options.host, options.port, authConfig);
+        server.start();
+
+        Path shardRootForHook = shardRoot;
+        Thread shutdownHook = new Thread(() -> {
+            try {
+                pipeline.close();
+            } catch (RuntimeException ignored) {
+                // Best-effort shutdown.
+            }
+            server.stop();
+            tokenizer.close();
+            if (shardRootForHook != null) {
+                try (var paths = Files.walk(shardRootForHook)) {
+                    paths.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                        try {
+                            Files.deleteIfExists(p);
+                        } catch (IOException ignored) {
+                            // Best-effort temp cleanup.
+                        }
+                    });
+                } catch (IOException ignored) {
+                    // Best-effort temp cleanup.
+                }
+            }
+        }, "gpumesh-shutdown");
+        Runtime.getRuntime().addShutdownHook(shutdownHook);
+
+        System.out.println("GPUmesh Coordinator " + CoordinatorHttpServer.SPEC_VERSION + " started");
+        System.out.println("  URL:       http://" + options.host + ":" + server.boundPort());
+        System.out.println("  Mode:      " + options.mode.name().toLowerCase(Locale.ROOT)
+                + " (" + options.workers + " worker(s), " + totalLayers + " layer(s))");
+        System.out.println("  Tokenizer: " + tokenizerInfo);
+        System.out.println("  Worker:    " + workerExecutable);
+        System.out.println("  Auth:      " + (authConfig.isBearerAuthEnabled()
+                ? "bearer token enabled" : "disabled (local open mode)"));
+        System.out.flush();
+
+        new CountDownLatch(1).await();
+    }
+
+    private static Options parseArgs(String[] args) {
+        Options options = new Options();
+        for (int i = 0; i < args.length; i++) {
+            String flag = args[i];
+            switch (flag) {
+                case "--help", "-h" -> options.help = true;
+                case "--host" -> options.host = value(args, ++i, flag);
+                case "--port" -> options.port = parseInt(value(args, ++i, flag), flag);
+                case "--mode" -> {
+                    String mode = value(args, ++i, flag).toLowerCase(Locale.ROOT);
+                    options.mode = switch (mode) {
+                        case "mock" -> LocalWorkerPipeline.Mode.MOCK;
+                        case "llama", "llama.cpp", "llamacpp" -> LocalWorkerPipeline.Mode.LLAMA;
+                        default -> throw new IllegalArgumentException("Invalid --mode value: " + mode);
+                    };
+                }
+                case "--workers" -> options.workers = parseInt(value(args, ++i, flag), flag);
+                case "--total-layers" -> options.totalLayers = parseInt(value(args, ++i, flag), flag);
+                case "--threads" -> options.threads = parseInt(value(args, ++i, flag), flag);
+                case "--model" -> options.modelPath = Path.of(value(args, ++i, flag));
+                case "--sidecar" -> options.sidecarPath = Path.of(value(args, ++i, flag));
+                case "--mock-worker" -> options.mockWorkerPath = Path.of(value(args, ++i, flag));
+                case "--llama-worker" -> options.llamaWorkerPath = Path.of(value(args, ++i, flag));
+                case "--bearer-token" -> options.bearerToken = value(args, ++i, flag);
+                case "--manifest-key" -> options.manifestKey = value(args, ++i, flag);
+                default -> throw new IllegalArgumentException("Unknown option: " + flag);
+            }
+        }
+        if (options.port < 0 || options.port > 65535) {
+            throw new IllegalArgumentException("--port must be in [0, 65535]");
+        }
+        if (options.workers <= 0) {
+            throw new IllegalArgumentException("--workers must be > 0");
+        }
+        if (options.threads <= 0) {
+            throw new IllegalArgumentException("--threads must be > 0");
+        }
+        if (options.host == null || options.host.isBlank()) {
+            throw new IllegalArgumentException("--host must not be blank");
+        }
+        return options;
+    }
+
+    private static String value(String[] args, int index, String flag) {
+        if (index >= args.length) {
+            throw new IllegalArgumentException("Missing value for " + flag);
+        }
+        return args[index];
+    }
+
+    private static int parseInt(String raw, String flag) {
+        try {
+            return Integer.parseInt(raw);
+        } catch (NumberFormatException ex) {
+            throw new IllegalArgumentException("Invalid integer for " + flag + ": " + raw);
+        }
+    }
+
+    private static void fail(String message) {
+        System.err.println("ERROR: " + message);
+    }
+
+    private static void printUsage() {
+        List<String> lines = new ArrayList<>(List.of(
+                "Usage: java -cp target/local-classes com.gpumesh.CoordinatorMain [options]",
+                "",
+                "Options:",
+                "  --host <addr>            Bind address (default 127.0.0.1)",
+                "  --port <port>            HTTP port (default 8080; 0 picks a free port)",
+                "  --mode <mock|llama>      Worker backend (default mock)",
+                "  --workers <n>            Number of pipeline stages/workers (default 4)",
+                "  --total-layers <n>       Model layer count (default 4 mock, 16 llama)",
+                "  --threads <n>            Worker CPU threads for llama mode (default 4)",
+                "  --model <path>           GGUF model for tokenizer/llama workers",
+                "  --sidecar <path>         gpumesh_tokenizer_sidecar executable",
+                "  --mock-worker <path>     gpumesh_mock_worker executable",
+                "  --llama-worker <path>    gpumesh_llama_worker executable",
+                "  --bearer-token <token>   Require Authorization: Bearer on /api/v1/*",
+                "  --manifest-key <key>     Enable HMAC manifest signing",
+                "  --help                   Show this help",
+                "",
+                "Environment: GPUMESH_BEARER_TOKEN, GPUMESH_MANIFEST_KEY"));
+        for (String line : lines) {
+            System.out.println(line);
+        }
+    }
+}

@@ -78,6 +78,20 @@
 - [x] Resource-aware scheduling & benchmarks (`PipelineScheduler.planWithMetrics`, `SchedulingWeights`, `WorkerScore`, `rankWorkers`; `SchedulerOptimizationTest` at 125,062 plans/sec; `gpumesh_bench_pipeline` + `run_benchmarks.py` + `docs/architecture/M7_OPTIMIZATION_NOTES.md`)
 
 ## Latest Run Log
+### 2026-12-22 — Automated Mock E2E Test, SSE Replay & Cluster Monitor Sessions
+- **Automated E2E test (`EndToEndCoordinatorMockTest`)**: starts `CoordinatorMain` as a child JVM (`--mode mock --port 0 --workers 4`), verifies health and 4 workers, submits a raw prompt job, consumes SSE UTF-8 chunks, and checks the `COMPLETED`/`MAX_TOKENS` summary and session list. Java suites now pass 6/6 (`14/14`, `9/9`, `3/3`, `7/7`, `7/7`, `3/3`).
+- **Deterministic token stream replay (`JobOrchestrator`)**: emitted `TokenChunkPayload`s are retained per session and replayed to late SSE subscribers, so a fast mock job cannot finish before the desktop stream connects. Terminal sessions close the subscriber after replay.
+- **Cluster Monitor sessions (`CoordinatorClient.GetSessionsAsync`, `ClusterMonitorViewModel`)**: refresh and telemetry polling now also load `GET /api/v1/sessions`, so the Sessions list follows the Coordinator instead of staying empty.
+- **WinUI app checked live against mock Coordinator**: Prompt Workspace submitted “The capital of France is”, streamed the detokenized UTF-8 response, and reached `Completed`; Cluster Monitor showed `w-1..w-4` as `Available`/`mock`, listed the completed session, and appended telemetry events while the stream was running. `.NET` suites: `13/13`, `15/15`, `11/11`; WinUI build 0 warnings/0 errors.
+
+### 2026-12-22 — End-to-End Coordinator, Live Worker Pipeline & Desktop SSE
+- **Runnable Coordinator (`com.gpumesh.CoordinatorMain`)**: starts `CoordinatorHttpServer` (REST + SSE), owns prompt tokenization through `SidecarTokenizerService` (byte fallback only for mock mode when the sidecar/model is missing), registers logical workers sized so `PipelineScheduler` picks the requested stage count, and installs `LocalWorkerPipeline` as the `JobOrchestrator` job dispatcher. Supports `--mode mock|llama`, `--workers`, `--total-layers`, `--threads`, `--model`, `--sidecar`, `--bearer-token`, `--manifest-key`.
+- **Worker dispatch chain**: `JobOrchestrator` now exposes `JobDispatcher`/`JobDispatch`, `failSession`, model size defaults, and dispatches after scheduling. `LocalWorkerPipeline` starts one C++ worker process per planned stage (`FIRST → MIDDLE* → LAST` or `SINGLE`), passes prompt tokens to FIRST/SINGLE, parses `TOKEN`/`DONE` stdout lines into `TokenEvent`s (Coordinator detokenizes and enforces `stopSequences`), and kills processes on cancel/failure. Adds MinGW runtime PATH for workers and waits for process exit before reporting lost workers.
+- **Live llama.cpp worker (`compute-engine/worker/src/llama_worker_main.cpp`)**: new `gpumesh_llama_worker.exe` target (built with `-DGPUMESH_ENABLE_LLAMA_CPP=ON`) running `LlamaCppBackend` + `WorkerNode` with the same stdout line protocol as the mock worker.
+- **Desktop transport fix**: `CoordinatorClient.StreamTokensAsync` now consumes the server's SSE endpoint (`GET /api/v1/sessions/{id}/stream`) instead of a non-existent WebSocket path; contract test `CoordinatorStreamTokensConsumesSse` added (`GPUmesh.Contracts.Tests` **13/13**).
+- **Tokenizer sidecar PATH fix**: `SidecarTokenizerService` prepends `C:\msys64\ucrt64\bin` (when present) to the child PATH, so `TokenizerControlPlaneTest` live sidecar passes without manual PATH setup.
+- **Verified**: all five Java self-tests pass (40/40), C++ build + fast CTest pass, `.NET` suites `13/13`, `15/15`, `11/11`, WinUI 3 build 0 warnings/0 errors, and end-to-end mock + live llama.cpp runs from HTTP job submit to streamed UTF-8 output.
+
 ### 2026-12-23 — WinUI 3 Native Build & Spring Boot/Flyway Profile Ready
 - **WinUI 3 Native Desktop App (`apps/desktop/GPUmesh.App.WinUI/`)**:
   - Discovered `Microsoft.WindowsAppSDK 2.7.2` and `Microsoft.Windows.SDK.BuildTools 10.0.26100.4654` already cached locally in `~/.nuget/packages`.

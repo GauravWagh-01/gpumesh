@@ -264,6 +264,21 @@ if(GPUMESH_BUILD_TESTS)
     add_test(NAME gpumesh_bench_pipeline COMMAND gpumesh_bench_pipeline)
 
     if(GPUMESH_ENABLE_LLAMA_CPP)
+        # Standalone live llama.cpp worker process (used by CoordinatorMain --mode llama)
+        add_executable(gpumesh_llama_worker
+            "${CMAKE_CURRENT_SOURCE_DIR}/worker/src/llama_worker_main.cpp"
+        )
+        target_link_libraries(gpumesh_llama_worker
+            PRIVATE
+                gpumesh_worker_lib
+                gpumesh_llama_cpp_adapter
+        )
+        target_compile_features(gpumesh_llama_worker PRIVATE cxx_std_20)
+        gpumesh_apply_warnings(gpumesh_llama_worker)
+        if(WIN32)
+            target_link_libraries(gpumesh_llama_worker PRIVATE ws2_32)
+        endif()
+
         add_executable(gpumesh_test_llama_cpp_live
             "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_llama_cpp_live.cpp"
         )

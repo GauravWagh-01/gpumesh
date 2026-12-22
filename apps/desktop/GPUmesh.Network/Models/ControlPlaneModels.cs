@@ -214,6 +214,11 @@ public sealed record ExecutionSummaryDto(
     DateTimeOffset? CompletedAtUtc);
 
 /// <summary>
+/// Wrapper returned by <c>GET /api/v1/sessions</c>.
+/// </summary>
+public sealed record SessionListResponse(IReadOnlyList<ExecutionSummaryDto> Sessions);
+
+/// <summary>
 /// Shared System.Text.Json serialization preset for GPUmesh control-plane REST and WebSocket contracts.
 /// </summary>
 public static class GpumeshJson

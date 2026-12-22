@@ -380,6 +380,7 @@ static async Task TestClusterMonitorRefreshAsync()
 
     AssertEqual(2, vm.Workers.Count, "Workers count");
     AssertEqual(1, vm.TelemetryEvents.Count, "TelemetryEvents count");
+    AssertEqual(0, vm.Sessions.Count, "Sessions count from empty coordinator list");
     AssertEqual(3, vm.LatestTelemetry?.ActiveSessions, "Aggregated ActiveSessions");
     AssertEqual(50.0, vm.LatestTelemetry?.AverageGpuUtilizationPct, "Average GPU utilization");
 
@@ -562,7 +563,8 @@ sealed class FakeWorkerAgentClient : IWorkerAgentClient
 
 sealed class FakeAppCoordinatorClient(
     IReadOnlyList<TokenChunkEvent> chunks,
-    IReadOnlyList<WorkerSnapshot>? workers = null) : ICoordinatorClient
+    IReadOnlyList<WorkerSnapshot>? workers = null,
+    IReadOnlyList<ExecutionSummaryDto>? sessions = null) : ICoordinatorClient
 {
     public PromptSubmissionRequest? LastSubmittedRequest { get; private set; }
 
@@ -577,6 +579,9 @@ sealed class FakeAppCoordinatorClient(
 
     public Task<IReadOnlyList<WorkerSnapshot>> GetWorkersAsync(CancellationToken ct = default) =>
         Task.FromResult(workers ?? []);
+
+    public Task<IReadOnlyList<ExecutionSummaryDto>> GetSessionsAsync(CancellationToken ct = default) =>
+        Task.FromResult(sessions ?? []);
 
     public async IAsyncEnumerable<TokenChunkEvent> StreamTokensAsync(
         string sessionId,
@@ -608,6 +613,9 @@ sealed class BlockingAppCoordinatorClient(TaskCompletionSource firstChunkSeen) :
 
     public Task<IReadOnlyList<WorkerSnapshot>> GetWorkersAsync(CancellationToken ct = default) =>
         Task.FromResult<IReadOnlyList<WorkerSnapshot>>([]);
+
+    public Task<IReadOnlyList<ExecutionSummaryDto>> GetSessionsAsync(CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<ExecutionSummaryDto>>([]);
 
     public async IAsyncEnumerable<TokenChunkEvent> StreamTokensAsync(
         string sessionId,

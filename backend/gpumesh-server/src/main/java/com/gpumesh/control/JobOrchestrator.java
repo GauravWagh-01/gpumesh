@@ -21,8 +21,10 @@ import com.gpumesh.tokenizer.TokenizerService;
 
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.Deque;
 import java.util.EnumMap;
 import java.util.EnumSet;
 import java.util.List;
@@ -112,6 +114,40 @@ public final class JobOrchestrator {
         }
     }
 
+    /** Prompt execution request handed to a {@link JobDispatcher} after scheduling. */
+    public record JobDispatch(
+            String sessionId,
+            String jobId,
+            String modelId,
+            int[] promptTokens,
+            SamplingConfig sampling,
+            StopConfig stop,
+            PipelineAssignment pipeline
+    ) {
+        public JobDispatch {
+            requireNonBlank(sessionId, "sessionId");
+            requireNonBlank(jobId, "jobId");
+            requireNonBlank(modelId, "modelId");
+            promptTokens = promptTokens != null ? promptTokens.clone() : new int[0];
+            Objects.requireNonNull(sampling, "sampling must not be null");
+            Objects.requireNonNull(stop, "stop must not be null");
+            Objects.requireNonNull(pipeline, "pipeline must not be null");
+        }
+
+        @Override
+        public int[] promptTokens() {
+            return promptTokens.clone();
+        }
+    }
+
+    /** Bridges scheduled sessions to the process or network layer that runs them on workers. */
+    public interface JobDispatcher {
+        void dispatch(JobDispatch dispatch);
+
+        default void cancel(String sessionId) {
+            // Optional hook for dispatchers that can stop in-flight worker work.
+        }
+    }
     private static final class WorkerEntry {
         private volatile WorkerSnapshot snapshot;
         private volatile String computeBackend;
@@ -123,12 +159,64 @@ public final class JobOrchestrator {
     }
 
     private static final class TokenSubscriber {
+        private record PendingEvent(TokenChunkPayload chunk, boolean close) {
+        }
+
         final Consumer<TokenChunkPayload> onChunk;
         final Runnable onClose;
+        private final Deque<PendingEvent> pending = new ArrayDeque<>();
+        private boolean activated;
 
-        TokenSubscriber(Consumer<TokenChunkPayload> onChunk, Runnable onClose) {
+        TokenSubscriber(
+                Consumer<TokenChunkPayload> onChunk,
+                Runnable onClose,
+                List<TokenChunkPayload> replay) {
             this.onChunk = onChunk;
             this.onClose = onClose;
+            for (TokenChunkPayload chunk : replay) {
+                pending.add(new PendingEvent(chunk, false));
+            }
+        }
+
+        /** Delivers a chunk in order, or queues it until {@link #activate()} replays past chunks. */
+        synchronized void deliver(TokenChunkPayload payload) {
+            deliverNowOrQueue(new PendingEvent(payload, false));
+        }
+
+        /** Signals the end of the stream after all earlier chunks. */
+        synchronized void close() {
+            deliverNowOrQueue(new PendingEvent(null, true));
+        }
+
+        /** Replays retained chunks and queued events, then switches to live delivery. */
+        void activate() {
+            synchronized (this) {
+                activated = true;
+                PendingEvent event;
+                while ((event = pending.poll()) != null) {
+                    dispatch(event);
+                }
+            }
+        }
+
+        private void deliverNowOrQueue(PendingEvent event) {
+            if (!activated) {
+                pending.add(event);
+                return;
+            }
+            dispatch(event);
+        }
+
+        private void dispatch(PendingEvent event) {
+            try {
+                if (event.close()) {
+                    onClose.run();
+                } else {
+                    onChunk.accept(event.chunk());
+                }
+            } catch (RuntimeException ignored) {
+                // Best-effort fan-out: one failing listener must not break token ingestion.
+            }
         }
     }
 
@@ -145,6 +233,7 @@ public final class JobOrchestrator {
         final int promptTokenCount;
         final Instant startedAt;
         final CopyOnWriteArrayList<TokenSubscriber> subscribers = new CopyOnWriteArrayList<>();
+        final List<TokenChunkPayload> emittedChunks = new ArrayList<>();
         final StringBuilder generatedText = new StringBuilder();
 
         SessionState state = SessionState.CREATED;
@@ -223,6 +312,11 @@ public final class JobOrchestrator {
     private final TokenizerService tokenizerService;
     private final ConcurrentHashMap<String, WorkerEntry> workers = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, SessionRecord> sessions = new ConcurrentHashMap<>();
+    private volatile JobDispatcher dispatcher;
+    private volatile int defaultTotalLayers = 32;
+    private volatile long defaultWeightsBytes = 1024L * 1024L * 1024L;
+    private volatile long defaultGlobalsBytes = 128L * 1024L * 1024L;
+    private volatile long defaultKvBytes = 256L * 1024L * 1024L;
 
     public JobOrchestrator() {
         this(new PipelineScheduler(), new TelemetryHub(), null);
@@ -252,6 +346,41 @@ public final class JobOrchestrator {
 
     public TokenizerService tokenizerService() {
         return tokenizerService;
+    }
+
+    /** Installs the dispatcher that sends scheduled sessions to workers. */
+    public void setDispatcher(JobDispatcher dispatcher) {
+        this.dispatcher = dispatcher;
+    }
+
+    /** Sets the model size defaults used when a job request omits these fields. */
+    public void setModelDefaults(int totalLayers, long weightsBytes, long globalsBytes, long kvBytes) {
+        if (totalLayers <= 0) {
+            throw new IllegalArgumentException("totalLayers must be > 0");
+        }
+        if (weightsBytes <= 0 || globalsBytes < 0 || kvBytes < 0) {
+            throw new IllegalArgumentException("byte defaults must be valid (weights > 0, others >= 0)");
+        }
+        this.defaultTotalLayers = totalLayers;
+        this.defaultWeightsBytes = weightsBytes;
+        this.defaultGlobalsBytes = globalsBytes;
+        this.defaultKvBytes = kvBytes;
+    }
+
+    public int defaultTotalLayers() {
+        return defaultTotalLayers;
+    }
+
+    public long defaultWeightsBytes() {
+        return defaultWeightsBytes;
+    }
+
+    public long defaultGlobalsBytes() {
+        return defaultGlobalsBytes;
+    }
+
+    public long defaultKvBytes() {
+        return defaultKvBytes;
     }
 
     /** Registers or updates a worker capacity snapshot in the coordinator registry. */
@@ -428,7 +557,65 @@ public final class JobOrchestrator {
             record.transitionTo(SessionState.PREFILLING);
         }
 
+        JobDispatcher activeDispatcher = this.dispatcher;
+        if (activeDispatcher != null) {
+            JobDispatch dispatch = new JobDispatch(
+                    sessionId, jobId, modelId, promptTokens, sampling, stop, pipeline);
+            try {
+                activeDispatcher.dispatch(dispatch);
+            } catch (RuntimeException ex) {
+                failSession(sessionId, FinishReason.ERROR,
+                        "Failed to dispatch session to workers: " + ex.getMessage());
+            }
+        }
+
         return new JobSubmissionResult(sessionId, jobId, SessionState.PREFILLING, pipeline);
+    }
+
+    /**
+     * Moves a non-terminal session to a failure state, pushes a final error chunk
+     * to subscribers, closes them, and records the final summary.
+     */
+    public void failSession(String sessionId, FinishReason reason, String errorMessage) {
+        requireNonBlank(sessionId, "sessionId");
+        Objects.requireNonNull(reason, "reason must not be null");
+        SessionRecord record = sessions.get(sessionId);
+        if (record == null) {
+            return;
+        }
+
+        TokenChunkPayload payload;
+        List<TokenSubscriber> notifyList;
+        synchronized (record) {
+            if (record.isTerminal()) {
+                return;
+            }
+            SessionState failureState;
+            if (record.state == SessionState.PREFILLING || record.state == SessionState.READY) {
+                failureState = SessionState.PREFILL_FAILED;
+            } else {
+                failureState = SessionState.WORKER_LOST;
+            }
+            record.transitionTo(failureState);
+            record.finishReason = reason;
+            record.completedAt = Instant.now();
+            record.finalSummary = record.buildSummary(
+                    record.completedAt, ExecutionStatus.FAILED, reason);
+            payload = new TokenChunkPayload(
+                    sessionId,
+                    Math.max(0, record.generatedTokens),
+                    "",
+                    true,
+                    reason);
+            record.emittedChunks.add(payload);
+            notifyList = new ArrayList<>(record.subscribers);
+            record.subscribers.clear();
+        }
+
+        for (TokenSubscriber sub : notifyList) {
+            sub.deliver(payload);
+            sub.close();
+        }
     }
 
     /**
@@ -458,7 +645,17 @@ public final class JobOrchestrator {
             record.subscribers.clear();
         }
 
-        closeSubscribers(toClose);
+        for (TokenSubscriber sub : toClose) {
+            sub.close();
+        }
+        JobDispatcher activeDispatcher = this.dispatcher;
+        if (activeDispatcher != null) {
+            try {
+                activeDispatcher.cancel(sessionId);
+            } catch (RuntimeException ignored) {
+                // Cancellation of the session already succeeded in the coordinator.
+            }
+        }
         return Optional.of(resultingState);
     }
 
@@ -499,14 +696,6 @@ public final class JobOrchestrator {
             throw new NoSuchElementException("Unknown session: " + sessionId);
         }
 
-        boolean alreadyTerminal;
-        synchronized (record) {
-            alreadyTerminal = record.isTerminal();
-        }
-        if (alreadyTerminal) {
-            return;
-        }
-
         String resolvedChunk = utf8Chunk;
         if ((resolvedChunk == null || resolvedChunk.isEmpty()) && tokenizerService != null) {
             resolvedChunk = tokenizerService.detokenizeSingle(record.modelId, event.tokenId());
@@ -517,7 +706,6 @@ public final class JobOrchestrator {
 
         TokenChunkPayload payload;
         List<TokenSubscriber> notifyList;
-        List<TokenSubscriber> closeList = List.of();
 
         synchronized (record) {
             if (record.isTerminal()) {
@@ -572,6 +760,7 @@ public final class JobOrchestrator {
                     emittedChunk,
                     effectiveFinal,
                     effectiveReason);
+            record.emittedChunks.add(payload);
             notifyList = new ArrayList<>(record.subscribers);
 
             if (effectiveFinal) {
@@ -580,19 +769,16 @@ public final class JobOrchestrator {
                 record.transitionTo(SessionState.COMPLETED);
                 record.finalSummary = record.buildSummary(
                         record.completedAt, ExecutionStatus.COMPLETED, effectiveReason);
-                closeList = new ArrayList<>(record.subscribers);
                 record.subscribers.clear();
             }
         }
 
         for (TokenSubscriber sub : notifyList) {
-            try {
-                sub.onChunk.accept(payload);
-            } catch (RuntimeException ignored) {
-                // Best-effort fan-out: one failing subscriber must not break token ingestion.
+            sub.deliver(payload);
+            if (payload.isFinal()) {
+                sub.close();
             }
         }
-        closeSubscribers(closeList);
     }
 
     /** Returns a deterministic snapshot of all registered workers sorted by workerId. */
@@ -733,16 +919,20 @@ public final class JobOrchestrator {
             throw new NoSuchElementException("Unknown session: " + sessionId);
         }
 
-        TokenSubscriber subscriber = new TokenSubscriber(listener, onClose);
+        TokenSubscriber subscriber;
         boolean alreadyTerminal;
         synchronized (record) {
             alreadyTerminal = record.isTerminal();
-            if (!alreadyTerminal) {
+            subscriber = new TokenSubscriber(listener, onClose, record.emittedChunks);
+            if (alreadyTerminal) {
+                subscriber.close();
+            } else {
                 record.subscribers.add(subscriber);
             }
         }
+        // Replays retained chunks plus any events queued while the lock was held.
+        subscriber.activate();
         if (alreadyTerminal) {
-            onClose.run();
             return () -> {};
         }
         return () -> record.subscribers.remove(subscriber);
@@ -765,16 +955,6 @@ public final class JobOrchestrator {
             }
         }
         return earliest;
-    }
-
-    private static void closeSubscribers(List<TokenSubscriber> subscribers) {
-        for (TokenSubscriber sub : subscribers) {
-            try {
-                sub.onClose.run();
-            } catch (RuntimeException ignored) {
-                // Best-effort close notification.
-            }
-        }
     }
 
     private static double elapsedMs(Instant start, Instant end) {

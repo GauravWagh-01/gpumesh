@@ -22,6 +22,7 @@ internal static class Program
             ("CoordinatorCancelSession", TestCoordinatorCancelSessionAsync),
             ("CoordinatorGetWorkers", TestCoordinatorGetWorkersAsync),
             ("CoordinatorGetWorkersEmpty", TestCoordinatorGetWorkersEmptyAsync),
+            ("CoordinatorStreamTokensConsumesSse", TestCoordinatorStreamTokensConsumesSseAsync),
             ("CoordinatorStreamTokensValidatesSessionId", Sync(TestCoordinatorStreamTokensValidatesSessionId)),
             ("CoordinatorBaseAddressValidation", Sync(TestCoordinatorBaseAddressValidation)),
             ("NoTokenizationClassesInNetworkAssembly", Sync(TestNoTokenizationClassesInNetworkAssembly))
@@ -340,6 +341,39 @@ internal static class Program
         var client = new CoordinatorClient(http, new Uri("http://localhost:8080"));
         var workers = await client.GetWorkersAsync().ConfigureAwait(false);
         AssertEqual(0, workers.Count, "Expected empty worker list");
+    }
+
+    private static async Task TestCoordinatorStreamTokensConsumesSseAsync()
+    {
+        const string sseBody =
+            "data: {\"sessionId\":\"sess-1\",\"sequencePos\":0,\"textChunk\":\"Hello\",\"isFinal\":false,\"finishReason\":null}\n\n" +
+            "data: {\"sessionId\":\"sess-1\",\"sequencePos\":1,\"textChunk\":\"!\",\"isFinal\":true,\"finishReason\":\"EOS_TOKEN\"}\n\n";
+
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            AssertEqual(HttpMethod.Get, req.Method, "Stream HTTP method");
+            AssertEqual("http://localhost:8080/api/v1/sessions/sess-1/stream", req.RequestUri?.ToString(), "Stream URI");
+            AssertTrue(req.Headers.Accept.Any(a => a.MediaType == "text/event-stream"), "Accept text/event-stream");
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(sseBody, Encoding.UTF8, "text/event-stream")
+            });
+        });
+
+        using var http = new HttpClient(handler);
+        var client = new CoordinatorClient(http, new Uri("http://localhost:8080"));
+        var chunks = new List<TokenChunkEvent>();
+        await foreach (var chunk in client.StreamTokensAsync("sess-1").ConfigureAwait(false))
+        {
+            chunks.Add(chunk);
+        }
+
+        AssertEqual(2, chunks.Count, "SSE chunk count");
+        AssertEqual("Hello", chunks[0].TextChunk, "SSE chunk 0 text");
+        AssertFalse(chunks[0].IsFinal, "SSE chunk 0 not final");
+        AssertEqual("!", chunks[1].TextChunk, "SSE chunk 1 text");
+        AssertTrue(chunks[1].IsFinal, "SSE chunk 1 final");
+        AssertEqual("EOS_TOKEN", chunks[1].FinishReason, "SSE chunk 1 finish reason");
     }
 
     private static void TestCoordinatorStreamTokensValidatesSessionId()

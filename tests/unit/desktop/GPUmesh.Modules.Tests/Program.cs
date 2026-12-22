@@ -379,6 +379,9 @@ sealed class FakeCoordinatorClient(
     public Task<IReadOnlyList<WorkerSnapshot>> GetWorkersAsync(CancellationToken ct = default) =>
         Task.FromResult<IReadOnlyList<WorkerSnapshot>>([]);
 
+    public Task<IReadOnlyList<ExecutionSummaryDto>> GetSessionsAsync(CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<ExecutionSummaryDto>>([]);
+
     public async IAsyncEnumerable<TokenChunkEvent> StreamTokensAsync(
         string sessionId,
         [EnumeratorCancellation] CancellationToken ct = default)
@@ -413,6 +416,9 @@ sealed class BlockingCoordinatorClient(TaskCompletionSource firstTokenSeen) : IC
 
     public Task<IReadOnlyList<WorkerSnapshot>> GetWorkersAsync(CancellationToken ct = default) =>
         Task.FromResult<IReadOnlyList<WorkerSnapshot>>([]);
+
+    public Task<IReadOnlyList<ExecutionSummaryDto>> GetSessionsAsync(CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<ExecutionSummaryDto>>([]);
 
     public async IAsyncEnumerable<TokenChunkEvent> StreamTokensAsync(
         string sessionId,

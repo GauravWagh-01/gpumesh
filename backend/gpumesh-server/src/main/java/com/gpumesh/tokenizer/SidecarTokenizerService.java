@@ -22,6 +22,7 @@ import java.util.concurrent.TimeUnit;
 public final class SidecarTokenizerService implements TokenizerService {
 
     private static final int MAX_STDERR_CHARS = 8192;
+    private static final String File_SEPARATOR = java.io.File.pathSeparator;
 
     private final Path executablePath;
     private final Path modelPath;
@@ -49,6 +50,23 @@ public final class SidecarTokenizerService implements TokenizerService {
                 "--model",
                 modelPath.toAbsolutePath().toString());
         pb.redirectErrorStream(false);
+        // On Windows the sidecar needs the MinGW/MSYS2 runtime DLLs (libgomp, libstdc++).
+        // Add the standard UCRT64 bin folder to PATH when it exists so the sidecar starts
+        // even if the caller did not add it.
+        String mingwBin = pb.environment().get("PATH");
+        java.util.List<String> runtimeDirs = java.util.List.of(
+                "C:\\msys64\\ucrt64\\bin",
+                "C:\\msys64\\mingw64\\bin");
+        StringBuilder pathBuilder = new StringBuilder();
+        for (String dir : runtimeDirs) {
+            if (Files.isDirectory(Path.of(dir))) {
+                pathBuilder.append(dir).append(File_SEPARATOR);
+            }
+        }
+        if (pathBuilder.length() > 0) {
+            pathBuilder.append(mingwBin == null ? "" : mingwBin);
+            pb.environment().put("PATH", pathBuilder.toString());
+        }
         this.process = pb.start();
         this.stdinWriter = new BufferedWriter(
                 new OutputStreamWriter(process.getOutputStream(), StandardCharsets.UTF_8));

@@ -99,8 +99,10 @@ public sealed class ClusterMonitorViewModel : ObservableObject, IAsyncDisposable
         try
         {
             var workers = await _coordinatorClient.GetWorkersAsync().ConfigureAwait(false);
+            var sessions = await _coordinatorClient.GetSessionsAsync().ConfigureAwait(false);
             var snapshot = BuildTelemetrySnapshot(workers);
             ApplyTelemetrySnapshot(snapshot);
+            ApplySessions(sessions);
         }
         catch (Exception ex)
         {
@@ -221,7 +223,9 @@ public sealed class ClusterMonitorViewModel : ObservableObject, IAsyncDisposable
             do
             {
                 var workers = await _coordinatorClient.GetWorkersAsync(ct).ConfigureAwait(false);
+                var sessions = await _coordinatorClient.GetSessionsAsync(ct).ConfigureAwait(false);
                 ApplyTelemetrySnapshot(BuildTelemetrySnapshot(workers));
+                ApplySessions(sessions);
             }
             while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false));
         }
@@ -258,6 +262,18 @@ public sealed class ClusterMonitorViewModel : ObservableObject, IAsyncDisposable
             LatestTelemetry = snapshot;
             LastUpdatedText = snapshot.CapturedAtUtc.ToString("HH:mm:ss 'UTC'");
             StatusText = $"{snapshot.TotalWorkers} worker(s), {snapshot.ActiveSessions} active session(s)";
+        });
+    }
+
+    private void ApplySessions(IReadOnlyList<ExecutionSummaryDto> sessions)
+    {
+        _dispatch(() =>
+        {
+            Sessions.Clear();
+            foreach (var session in sessions)
+            {
+                Sessions.Add(session);
+            }
         });
     }
 

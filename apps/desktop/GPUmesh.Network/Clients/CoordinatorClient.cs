@@ -1,4 +1,3 @@
-using System.Net.WebSockets;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
@@ -7,7 +6,7 @@ using GPUmesh.Network.Models;
 namespace GPUmesh.Network.Clients;
 
 /// <summary>
-/// Client contract for communicating with the GPUmesh Coordinator control plane over REST and WebSocket.
+/// Client contract for communicating with the GPUmesh Coordinator control plane over REST and SSE.
 /// Carries raw prompt text and receives already-detokenized UTF-8 chunks (ADR-013).
 /// </summary>
 public interface ICoordinatorClient
@@ -18,17 +17,17 @@ public interface ICoordinatorClient
 
     Task<IReadOnlyList<WorkerSnapshot>> GetWorkersAsync(CancellationToken ct = default);
 
+    Task<IReadOnlyList<ExecutionSummaryDto>> GetSessionsAsync(CancellationToken ct = default);
+
     IAsyncEnumerable<TokenChunkEvent> StreamTokensAsync(string sessionId, CancellationToken ct = default);
 }
 
 /// <summary>
 /// Default BCL-only implementation of <see cref="ICoordinatorClient"/> using
-/// <see cref="HttpClient"/> for REST calls and <see cref="ClientWebSocket"/> for UTF-8 token streaming.
+/// <see cref="HttpClient"/> for REST calls and Server-Sent Events (SSE) for UTF-8 token streaming.
 /// </summary>
 public sealed class CoordinatorClient : ICoordinatorClient
 {
-    private const int ReceiveBufferSize = 4096;
-
     private readonly HttpClient _httpClient;
     private readonly Uri _baseAddress;
 
@@ -101,6 +100,21 @@ public sealed class CoordinatorClient : ICoordinatorClient
         return workers ?? [];
     }
 
+    public async Task<IReadOnlyList<ExecutionSummaryDto>> GetSessionsAsync(CancellationToken ct = default)
+    {
+        var endpoint = BuildRestUri("api/v1/sessions");
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Get, endpoint);
+
+        using var response = await _httpClient.SendAsync(httpRequest, ct).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+
+        await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        var payload = await JsonSerializer.DeserializeAsync<SessionListResponse>(stream, GpumeshJson.Options, ct)
+            .ConfigureAwait(false);
+
+        return payload?.Sessions ?? [];
+    }
+
     public IAsyncEnumerable<TokenChunkEvent> StreamTokensAsync(string sessionId, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
@@ -109,66 +123,44 @@ public sealed class CoordinatorClient : ICoordinatorClient
 
     internal Uri BuildRestUri(string relativePath) => new(_baseAddress, relativePath);
 
-    internal Uri BuildWebSocketUri(string sessionId)
-    {
-        var httpUri = new Uri(_baseAddress, $"ws/sessions/{Uri.EscapeDataString(sessionId)}/tokens");
-        var builder = new UriBuilder(httpUri)
-        {
-            Scheme = _baseAddress.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)
-                ? "wss"
-                : "ws"
-        };
-        return builder.Uri;
-    }
+    internal Uri BuildTokenStreamUri(string sessionId) =>
+        new(_baseAddress, $"api/v1/sessions/{Uri.EscapeDataString(sessionId)}/stream");
 
     private async IAsyncEnumerable<TokenChunkEvent> StreamTokensCoreAsync(
         string sessionId,
         [EnumeratorCancellation] CancellationToken ct)
     {
-        var wsUri = BuildWebSocketUri(sessionId);
-        using var socket = new ClientWebSocket();
-        await socket.ConnectAsync(wsUri, ct).ConfigureAwait(false);
+        using var request = new HttpRequestMessage(HttpMethod.Get, BuildTokenStreamUri(sessionId));
+        request.Headers.Accept.ParseAdd("text/event-stream");
 
-        var buffer = new byte[ReceiveBufferSize];
-        using var messageStream = new MemoryStream();
+        using var response = await _httpClient
+            .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
+            .ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
 
-        while (socket.State == WebSocketState.Open && !ct.IsCancellationRequested)
+        await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var reader = new StreamReader(stream, Encoding.UTF8);
+
+        while (!ct.IsCancellationRequested)
         {
-            messageStream.SetLength(0);
-            WebSocketReceiveResult receiveResult;
-
-            do
+            var line = await reader.ReadLineAsync(ct).ConfigureAwait(false);
+            if (line is null)
             {
-                receiveResult = await socket.ReceiveAsync(new ArraySegment<byte>(buffer), ct).ConfigureAwait(false);
-
-                if (receiveResult.MessageType == WebSocketMessageType.Close)
-                {
-                    if (socket.State == WebSocketState.CloseReceived)
-                    {
-                        await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "Closed", ct)
-                            .ConfigureAwait(false);
-                    }
-                    yield break;
-                }
-
-                if (receiveResult.Count > 0)
-                {
-                    messageStream.Write(buffer, 0, receiveResult.Count);
-                }
+                yield break;
             }
-            while (!receiveResult.EndOfMessage);
 
-            if (receiveResult.MessageType != WebSocketMessageType.Text || messageStream.Length == 0)
+            if (!line.StartsWith("data: ", StringComparison.Ordinal))
             {
                 continue;
             }
 
-            if (!messageStream.TryGetBuffer(out var payload))
+            var json = line[6..].Trim();
+            if (json.Length == 0)
             {
-                payload = new ArraySegment<byte>(messageStream.ToArray());
+                continue;
             }
 
-            var chunk = JsonSerializer.Deserialize<TokenChunkEvent>(payload.AsSpan(), GpumeshJson.Options);
+            var chunk = JsonSerializer.Deserialize<TokenChunkEvent>(json, GpumeshJson.Options);
             if (chunk is null)
             {
                 continue;
@@ -178,27 +170,8 @@ public sealed class CoordinatorClient : ICoordinatorClient
 
             if (chunk.IsFinal)
             {
-                await TryCloseGracefullyAsync(socket, ct).ConfigureAwait(false);
                 yield break;
             }
-        }
-    }
-
-    private static async Task TryCloseGracefullyAsync(ClientWebSocket socket, CancellationToken ct)
-    {
-        if (socket.State != WebSocketState.Open)
-        {
-            return;
-        }
-
-        try
-        {
-            await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Final token received", ct)
-                .ConfigureAwait(false);
-        }
-        catch (Exception ex) when (ex is WebSocketException or OperationCanceledException)
-        {
-            // Ignore close handshake errors once the final token chunk has been yielded.
         }
     }
 
