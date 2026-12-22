@@ -18,13 +18,23 @@ namespace {
 constexpr uint32_t kGgufMagic = 0x46554747u;  // "GGUF" in little-endian
 constexpr uint32_t kGgufVersion3 = 3u;
 constexpr uint64_t kShardAlignment = 32u;
-constexpr uint64_t kMetadataKvCount = 7u;
+constexpr uint64_t kFixedMetadataKvCount = 7u;
 constexpr size_t kStreamChunkBytes = 4u * 1024u * 1024u;  // 4 MiB bounded chunk
 
 enum class GgufValueType : uint32_t {
+    UINT8 = 0u,
+    INT8 = 1u,
+    UINT16 = 2u,
+    INT16 = 3u,
     UINT32 = 4u,
+    INT32 = 5u,
+    FLOAT32 = 6u,
     BOOL = 7u,
     STRING = 8u,
+    ARRAY = 9u,
+    UINT64 = 10u,
+    INT64 = 11u,
+    FLOAT64 = 12u,
 };
 
 bool lookup_ggml_type_id(const std::string& name, uint32_t& id_out) {
@@ -164,6 +174,130 @@ void append_kv_bool(std::vector<uint8_t>& buf, const std::string& k, bool v) {
     append_gguf_string(buf, k);
     append_u32_le(buf, static_cast<uint32_t>(GgufValueType::BOOL));
     append_u8(buf, v ? 1u : 0u);
+}
+
+bool read_exact_stream(std::ifstream& f, void* dst, size_t n) {
+    if (n == 0u) {
+        return true;
+    }
+    f.read(reinterpret_cast<char*>(dst), static_cast<std::streamsize>(n));
+    return f.gcount() == static_cast<std::streamsize>(n);
+}
+
+bool read_u32_stream(std::ifstream& f, uint32_t& out) {
+    std::array<uint8_t, 4> b{};
+    if (!read_exact_stream(f, b.data(), b.size())) {
+        return false;
+    }
+    out = static_cast<uint32_t>(b[0]) |
+          (static_cast<uint32_t>(b[1]) << 8u) |
+          (static_cast<uint32_t>(b[2]) << 16u) |
+          (static_cast<uint32_t>(b[3]) << 24u);
+    return true;
+}
+
+bool read_u64_stream(std::ifstream& f, uint64_t& out) {
+    std::array<uint8_t, 8> b{};
+    if (!read_exact_stream(f, b.data(), b.size())) {
+        return false;
+    }
+    out = 0u;
+    for (uint32_t i = 0; i < 8u; ++i) {
+        out |= (static_cast<uint64_t>(b[i]) << (i * 8u));
+    }
+    return true;
+}
+
+bool read_gguf_string_stream(std::ifstream& f, std::string& out) {
+    uint64_t len = 0u;
+    if (!read_u64_stream(f, len) || len > (1ull << 30u)) {
+        return false;
+    }
+    out.resize(static_cast<size_t>(len));
+    return read_exact_stream(f, out.data(), static_cast<size_t>(len));
+}
+
+bool gguf_scalar_size(uint32_t type, size_t& size) {
+    switch (type) {
+        case 0u:  // UINT8
+        case 1u:  // INT8
+        case 7u:  // BOOL
+            size = 1u;
+            return true;
+        case 2u:  // UINT16
+        case 3u:  // INT16
+            size = 2u;
+            return true;
+        case 4u:  // UINT32
+        case 5u:  // INT32
+        case 6u:  // FLOAT32
+            size = 4u;
+            return true;
+        case 10u:  // UINT64
+        case 11u:  // INT64
+        case 12u:  // FLOAT64
+            size = 8u;
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Captures the raw value bytes of one GGUF metadata value (little-endian wire
+// format) so it can be re-emitted verbatim into the synthetic shard GGUF.
+bool copy_gguf_value_raw(std::ifstream& src, uint32_t type, std::vector<uint8_t>& out) {
+    if (type == static_cast<uint32_t>(GgufValueType::STRING)) {
+        uint64_t len = 0u;
+        if (!read_u64_stream(src, len) || len > (1ull << 30u)) {
+            return false;
+        }
+        append_u64_le(out, len);
+        const size_t base = out.size();
+        out.resize(base + static_cast<size_t>(len));
+        return read_exact_stream(src, out.data() + base, static_cast<size_t>(len));
+    }
+    if (type == static_cast<uint32_t>(GgufValueType::ARRAY)) {
+        uint32_t elem_type = 0u;
+        uint64_t count = 0u;
+        if (!read_u32_stream(src, elem_type) || !read_u64_stream(src, count) || count > (1ull << 30u)) {
+            return false;
+        }
+        append_u32_le(out, elem_type);
+        append_u64_le(out, count);
+        for (uint64_t i = 0; i < count; ++i) {
+            if (!copy_gguf_value_raw(src, elem_type, out)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    size_t sz = 0u;
+    if (!gguf_scalar_size(type, sz)) {
+        return false;
+    }
+    const size_t base = out.size();
+    out.resize(base + sz);
+    return read_exact_stream(src, out.data() + base, sz);
+}
+
+// Re-numbers `blk.<global>.*` to local `blk.<global - start_layer>.*` so the
+// shard loads as a standalone model whose local layer 0 is the shard's first layer.
+std::string local_tensor_name(const std::string& name, uint32_t start_layer) {
+    if (start_layer == 0u || name.rfind("blk.", 0) != 0) {
+        return name;
+    }
+    size_t pos = 4u;
+    uint64_t index = 0u;
+    bool any_digit = false;
+    while (pos < name.size() && std::isdigit(static_cast<unsigned char>(name[pos])) != 0) {
+        any_digit = true;
+        index = index * 10u + static_cast<uint64_t>(name[pos] - '0');
+        ++pos;
+    }
+    if (!any_digit || pos >= name.size() || name[pos] != '.' || index < start_layer) {
+        return name;
+    }
+    return "blk." + std::to_string(index - start_layer) + name.substr(pos);
 }
 
 bool write_zeros(std::ofstream& out, uint64_t count, std::string& err_out) {
@@ -435,27 +569,71 @@ bool SyntheticGgufShardLoader::load_shard(const ShardAssignment& assignment,
     const std::filesystem::path target_path = out_dir_path / filename;
     const std::filesystem::path tmp_path = out_dir_path / (filename + ".tmp");
 
-    // Build GGUF v3 header + metadata + tensor infos in memory (metadata only,
-    // no tensor weights copied into RAM).
+    // Copy the full canonical GGUF metadata (vocabulary, RoPE and attention
+    // hyper-parameters) so the shard is loadable by llama.cpp on its own; drop
+    // alignment/block_count/gpumesh keys, which are written explicitly below.
+    std::vector<uint8_t> copied_kvs;
+    uint64_t copied_kv_count = 0u;
+    {
+        std::ifstream meta_src(source_gguf_path, std::ios::binary);
+        uint32_t magic = 0u;
+        uint32_t version = 0u;
+        uint64_t tensor_count = 0u;
+        uint64_t kv_count = 0u;
+        if (!meta_src.is_open() ||
+            !read_u32_stream(meta_src, magic) ||
+            !read_u32_stream(meta_src, version) ||
+            !read_u64_stream(meta_src, tensor_count) ||
+            !read_u64_stream(meta_src, kv_count) ||
+            magic != kGgufMagic || (version != 2u && version != 3u)) {
+            err_out = "failed to read source GGUF header metadata: " + source_gguf_path;
+            return false;
+        }
+        static_cast<void>(tensor_count);
+        for (uint64_t i = 0; i < kv_count; ++i) {
+            std::string key;
+            uint32_t vtype = 0u;
+            if (!read_gguf_string_stream(meta_src, key) || !read_u32_stream(meta_src, vtype)) {
+                err_out = "failed to read source GGUF metadata key";
+                return false;
+            }
+            std::vector<uint8_t> raw;
+            if (!copy_gguf_value_raw(meta_src, vtype, raw)) {
+                err_out = "failed to read source GGUF metadata value for key " + key;
+                return false;
+            }
+            if (key == "general.alignment" || key == "llama.block_count" ||
+                key.rfind("gpumesh.", 0) == 0) {
+                continue;
+            }
+            append_gguf_string(copied_kvs, key);
+            append_u32_le(copied_kvs, vtype);
+            copied_kvs.insert(copied_kvs.end(), raw.begin(), raw.end());
+            ++copied_kv_count;
+        }
+    }
+
     std::vector<uint8_t> header;
-    header.reserve(1024u + selected.size() * 64u);
+    header.reserve(4096u + copied_kvs.size() + selected.size() * 64u);
 
     append_u32_le(header, kGgufMagic);
     append_u32_le(header, kGgufVersion3);
     append_u64_le(header, static_cast<uint64_t>(selected.size()));
-    append_u64_le(header, kMetadataKvCount);
+    append_u64_le(header, copied_kv_count + kFixedMetadataKvCount);
 
-    append_kv_string(header, "general.architecture", "llama");
+    header.insert(header.end(), copied_kvs.begin(), copied_kvs.end());
+
     append_kv_u32(header, "general.alignment", static_cast<uint32_t>(kShardAlignment));
     append_kv_u32(header, "llama.block_count", block_count);
     append_kv_string(header, "gpumesh.stage_role", stage_role_to_string(assignment.role));
     append_kv_u32(header, "gpumesh.start_layer", assignment.start_layer);
     append_kv_u32(header, "gpumesh.end_layer", assignment.end_layer);
+    append_kv_u32(header, "gpumesh.shard_end_layer", block_count - 1u);
     append_kv_bool(header, "gpumesh.tied_embeddings", manifest.tied_embeddings);
 
     for (const auto& item : selected) {
         const auto& t = *item.entry;
-        append_gguf_string(header, t.name);
+        append_gguf_string(header, local_tensor_name(t.name, assignment.start_layer));
         append_u32_le(header, static_cast<uint32_t>(t.shape.size()));
         for (uint64_t dim : t.shape) {
             append_u64_le(header, dim);

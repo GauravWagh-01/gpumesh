@@ -230,4 +230,23 @@ if(GPUMESH_BUILD_TESTS)
     )
     gpumesh_apply_warnings(gpumesh_test_e2e_recovery_sim)
     add_test(NAME gpumesh_test_e2e_recovery_sim COMMAND gpumesh_test_e2e_recovery_sim)
+
+    if(GPUMESH_ENABLE_LLAMA_CPP)
+        add_executable(gpumesh_test_llama_cpp_live
+            "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_llama_cpp_live.cpp"
+        )
+        target_link_libraries(gpumesh_test_llama_cpp_live PRIVATE gpumesh_llama_cpp_adapter)
+        target_compile_definitions(gpumesh_test_llama_cpp_live PRIVATE
+            GPUMESH_TEST_MODEL_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../models/test-models/Llama-3.2-1B-Instruct-Q4_K_M.gguf"
+        )
+        gpumesh_apply_warnings(gpumesh_test_llama_cpp_live)
+        add_test(NAME gpumesh_test_llama_cpp_live COMMAND gpumesh_test_llama_cpp_live)
+        # Make CTest pick up the MSYS2 UCRT64 runtime DLLs (libgomp/libstdc++) ahead of
+        # other Mingw DLL folders on PATH (needed on Windows hosts).
+        if(WIN32 AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
+            get_filename_component(_gpumesh_mingw_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+            set_tests_properties(gpumesh_test_llama_cpp_live PROPERTIES
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_gpumesh_mingw_bin}")
+        endif()
+    endif()
 endif()

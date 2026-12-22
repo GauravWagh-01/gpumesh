@@ -1,6 +1,6 @@
 # Milestone 4 Design: `llama.cpp` Runtime Integration (ADR-018)
 
-**Status:** Prep Complete — Local `llama.cpp` clone pinned and CPU-built; awaiting Llama 3.x GGUF model file  
+**Status:** Live M4 partial-shard runtime integrated — pinned fork patch applied; real Llama 3.2 1B `SINGLE` and 4-shard `FIRST→MIDDLE→MIDDLE→LAST` inference validated  
 **Baseline:** GPUmesh Architecture Specification `v1.2-frozen`  
 **Related Contracts:** [ARCHITECTURE_v1.2-frozen.md](./ARCHITECTURE_v1.2-frozen.md), [M3_LOADING_DECISION.md](./M3_LOADING_DECISION.md), [MANIFEST_SCHEMA.md](./MANIFEST_SCHEMA.md)  
 **Default Build Flag:** `GPUMESH_ENABLE_LLAMA_CPP=OFF` (safe build and error-returning stub when no local `llama.cpp` clone is present)
@@ -137,10 +137,15 @@ Per `ARCHITECTURE_v1.2-frozen.md` Section 2:
    git clone --depth 1 https://github.com/ggml-org/llama.cpp.git third_party/llama.cpp
    git -C third_party/llama.cpp checkout 892a853fd86852ea26e14c68d1202954b8b4b12d
    ```
-2. **Apply the two Milestone 4 patches** from Section 3:
-   - Explicit `llama_set_causal_attn(ctx, true)` on `FIRST` / `MIDDLE` contexts.
-   - Shard-final `inp_out_ids` check (`il == shard_end_layer`).
-   - Expose hidden-state activation input/output hooks for `FIRST` / `MIDDLE` / `LAST` stages.
+2. **Apply the Milestone 4 fork patch** (tracked at `third_party/patches/llama.cpp/0001-gpumesh-m4-partial-shard.patch`):
+   ```bash
+   git -C third_party/llama.cpp apply "$(pwd)/third_party/patches/llama.cpp/0001-gpumesh-m4-partial-shard.patch"
+   ```
+   The patch implements:
+   - Patch 1 — intermediate (`FIRST`/`MIDDLE`) shards force causal attention (`hparams.shard_intermediate` from `gpumesh.stage_role`), plus the adapter's explicit `llama_set_causal_attn(ctx, true)` on every stage.
+   - Patch 2 — shard-final `inp_out_ids` selection through `hparams.n_layer_shard_end` (from `gpumesh.shard_end_layer`).
+   - Partial-shard tensors: `token_embd.weight`, `output_norm.weight` and `output.weight` are optional; `FIRST`/`MIDDLE` shards skip the final norm and LM head and emit raw hidden states; `MIDDLE`/`LAST` shards accept raw hidden-state rows through the batch embedding input.
+   - Custom `gpumesh.*` metadata keys are readable from the model loader.
 3. **Build `llama.cpp` (CPU baseline first, then GPU backend):**
    ```bash
    cmake -S third_party/llama.cpp -B third_party/llama.cpp/build \
@@ -161,7 +166,8 @@ Per `ARCHITECTURE_v1.2-frozen.md` Section 2:
    ```
    `GPUMESH_LLAMA_CPP_BUILD_DIR` defaults to `${GPUMESH_LLAMA_CPP_DIR}/build`; set it if `llama.cpp` was built into a different directory.
 5. **Run unit tests (works with zero external model):**
-   - `gpumesh_test_synthetic_gguf_loader` verifies GGUF v3 header validity, 32-byte alignment, exact tensor membership for `FIRST`/`MIDDLE`/`LAST`/`SINGLE` (untied and tied), metadata keys, and byte-for-byte SHA-256 payload parity.
+   - `gpumesh_test_synthetic_gguf_loader` verifies GGUF v3 header validity, 32-byte alignment, exact tensor membership for `FIRST`/`MIDDLE`/`LAST`/`SINGLE` (untied and tied), metadata keys, local tensor renumbering (`blk.<global>` → `blk.<local>`), and byte-for-byte SHA-256 payload parity.
+   - `gpumesh_test_llama_cpp_live` (built only with `GPUMESH_ENABLE_LLAMA_CPP=ON`; skips when the model file is absent) runs greedy `SINGLE` generation on the real Llama 3.2 1B model (checking `STOP_MAX_TOKENS` and `evict_session`) and checks that the 4-shard `FIRST 0..3 → MIDDLE 4..7 → MIDDLE 8..11 → LAST 12..15` pipeline picks the same tokens as `SINGLE`.
 6. **Run real-model parity validation (requires Llama 3.x GGUF):**
    - Compare single-node reference `llama.cpp` logits vs. GPUmesh `SINGLE` mode (tolerance check).
    - Compare `SINGLE` logits vs. multi-stage `FIRST -> MIDDLE -> LAST` pipeline across:

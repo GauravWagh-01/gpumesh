@@ -7,8 +7,9 @@
 ## Environment Status
 - Available: `git 2.56.1`, `cmake 4.4.4`, `g++ 15.2.0` (MSYS2 UCRT64), JDK `25.0.5.1`, `mvn 3.10.3`, `.NET SDK 10.0.405` (and `9.0.321`), `python 3.12`
 - Local `llama.cpp` clone: present at `third_party/llama.cpp` (git-ignored) at pinned commit `892a853fd86852ea26e14c68d1202954b8b4b12d`; CPU-only static build at `third_party/llama.cpp/build` (`libllama.a`, `ggml.a`, `ggml-cpu.a`, `ggml-base.a`)
+- Model present: `models/test-models/Llama-3.2-1B-Instruct-Q4_K_M.gguf` (Llama 3.2 1B Instruct, 16 layers, 807,694,464 bytes, git-ignored)
+- Fork patch tracked at `third_party/patches/llama.cpp/0001-gpumesh-m4-partial-shard.patch` (applied to the pinned clone)
 - External dependencies still needed for remaining live integration:
-  - Llama 3.x `llama`-architecture GGUF test model (Milestone 4 real inference); recommended path `models/test-models/Llama-3.2-1B-Instruct-Q4_K_M.gguf` (~0.81 GB)
   - `protoc` (or Maven `protobuf-maven-plugin` once online Spring Boot/gRPC deps are pinned)
   - PostgreSQL (`psql`) instance (Milestone 5 live DB migration/persistence)
   - Second physical PC on LAN (Milestone 6 multi-PC validation)
@@ -51,7 +52,7 @@
 - [x] Unit test (`tests/unit/test_synthetic_gguf_loader.cpp` — `FIRST`, `MIDDLE`, `LAST`, `SINGLE`, tied embeddings)
 - [x] `ArtifactCacheManager` unit test (`tests/unit/test_artifact_cache.cpp`)
 - [x] End-to-end coordinator-to-4-worker orchestration + recovery simulation harness (`tests/simulation/test_e2e_recovery_sim.cpp`, CPU mock backend)
-- [ ] Live `llama.cpp` fork integration & real Llama 3.x closed-loop inference (requires local `llama.cpp` clone + Llama 3.x GGUF)
+- [x] Live `llama.cpp` fork integration & real Llama 3.x closed-loop inference (Llama 3.2 1B: `SINGLE` greedy generation + 4-shard `FIRST→MIDDLE→MIDDLE→LAST` token parity via `gpumesh_test_llama_cpp_live`)
 - [ ] Live end-to-end session-level failure recovery recomputation on real shards
 
 ## Milestone 5: Monitoring and Dashboard — CORE COMPLETE
@@ -75,6 +76,14 @@
 - [ ] Resource-aware scheduling & benchmarks
 
 ## Latest Run Log
+### 2026-12-22 — Live llama.cpp Fork Wiring & Real Llama 3.2 1B Inference
+- Downloaded `models/test-models/Llama-3.2-1B-Instruct-Q4_K_M.gguf` (Q4_K_M, 807,694,464 bytes, 16 layers) from `bartowski/Llama-3.2-1B-Instruct-GGUF`.
+- Applied the M4 fork patch to the pinned `llama.cpp` clone (`third_party/patches/llama.cpp/0001-gpumesh-m4-partial-shard.patch`): forced causal attention on `FIRST`/`MIDDLE` shards, shard-final `inp_out_ids` via `gpumesh.shard_end_layer`, optional `token_embd`/`output_norm`/`output` tensors, hidden-state output on intermediate shards and raw hidden-state input on `MIDDLE`/`LAST` shards, custom `gpumesh.*` metadata loading.
+- Extended `SyntheticGgufShardLoader` to copy the full source GGUF metadata (vocab, RoPE, attention hparams) and renumber tensors to local `blk.0..N-1` layer names; updated its unit test accordingly.
+- Wired `LlamaCppBackend` (`llama_cpp_backend.cpp/.hpp`): live `initialize`, shard materialization + `llama_model_load_from_file`, KV cache + explicit `llama_set_causal_attn(ctx, true)`, `run_prefill`/`run_decode_step` over the new `llama_batch_ext` API (final-token-only logits on `LAST`/`SINGLE`), sampling + EOS/max-token stop checks, `evict_session`, plus `tokenize`/`detokenize` helpers.
+- Added `tests/unit/test_llama_cpp_live.cpp` (built only with `GPUMESH_ENABLE_LLAMA_CPP=ON`): `SINGLE` greedy output on "The capital of France is" produced ` Paris. The capital of France is Paris`; the 4-shard pipeline `FIRST 0..3 → MIDDLE 4..7 → MIDDLE 8..11 → LAST 12..15` produced the same greedy tokens (`12366 13 578 6864`, i.e. ` Paris.`). CTest includes the live test (9 tests); CTest sets the MSYS2 UCRT64 DLL path for it on Windows.
+- Next: live session-level failure recovery recomputation on real shards (item 2).
+
 ### 2026-12-22 — llama.cpp Setup (Pinned CPU Build + CMake Option)
 - Cloned `llama.cpp` into `third_party/llama.cpp` (git-ignored), pinned commit `892a853fd86852ea26e14c68d1202954b8b4b12d` (2026-12-22).
 - CPU-only static build (CMake 4.4.4, `MinGW Makefiles`, g++ 15.2.0, `BUILD_SHARED_LIBS=OFF`, `GGML_NATIVE=ON`, tests/tools/examples/server/common/app off): `libllama.a`, `ggml.a`, `ggml-cpu.a`, `ggml-base.a`.

@@ -282,6 +282,18 @@ bool parse_shard_gguf(const std::filesystem::path& path, ParsedShardGguf& out) {
     return true;
 }
 
+std::string localize_tensor_name(const std::string& name, uint32_t start_layer) {
+    if (start_layer == 0u || name.rfind("blk.", 0) != 0) {
+        return name;
+    }
+    const size_t dot = name.find('.', 4u);
+    if (dot == std::string::npos) {
+        return name;
+    }
+    const uint64_t index = std::stoull(name.substr(4u, dot - 4u));
+    return "blk." + std::to_string(index - start_layer) + name.substr(dot);
+}
+
 void verify_shard(const std::string& shard_path,
                   const gpumesh::ModelManifest& canonical,
                   const std::string& expected_role,
@@ -293,7 +305,7 @@ void verify_shard(const std::string& shard_path,
     CHECK(parse_shard_gguf(shard_path, parsed));
     CHECK(parsed.magic == 0x46554747u);
     CHECK(parsed.version == 3u);
-    CHECK(parsed.kv_count == 7u);
+    CHECK(parsed.kv_count == 8u);
     CHECK(parsed.data_section_offset % 32u == 0u);
 
     CHECK(parsed.str_kvs.at("general.architecture") == "llama");
@@ -302,11 +314,12 @@ void verify_shard(const std::string& shard_path,
     CHECK(parsed.str_kvs.at("gpumesh.stage_role") == expected_role);
     CHECK(parsed.u32_kvs.at("gpumesh.start_layer") == expected_start);
     CHECK(parsed.u32_kvs.at("gpumesh.end_layer") == expected_end);
+    CHECK(parsed.u32_kvs.at("gpumesh.shard_end_layer") == (expected_end - expected_start));
     CHECK(parsed.bool_kvs.at("gpumesh.tied_embeddings") == expected_tied);
 
-    std::map<std::string, const gpumesh::ManifestTensorEntry*> canonical_by_name;
+    std::map<std::string, const gpumesh::ManifestTensorEntry*> canonical_by_local_name;
     for (const auto& entry : canonical.tensors) {
-        canonical_by_name[entry.name] = &entry;
+        canonical_by_local_name[localize_tensor_name(entry.name, expected_start)] = &entry;
     }
 
     CHECK(parsed.tensors.size() == expected_names.size());
@@ -316,9 +329,9 @@ void verify_shard(const std::string& shard_path,
         CHECK(t.rel_offset % 32u == 0u);
         CHECK(t.abs_offset % 32u == 0u);
 
-        const auto it = canonical_by_name.find(t.name);
-        CHECK(it != canonical_by_name.end());
-        if (it != canonical_by_name.end()) {
+        const auto it = canonical_by_local_name.find(t.name);
+        CHECK(it != canonical_by_local_name.end());
+        if (it != canonical_by_local_name.end()) {
             const auto& src_t = *it->second;
             CHECK(t.dims == src_t.shape);
             std::string sha_err;
@@ -328,7 +341,11 @@ void verify_shard(const std::string& shard_path,
             CHECK(shard_sha == src_t.sha256);
         }
     }
-    CHECK(actual_names == expected_names);
+    std::set<std::string> expected_local_names;
+    for (const auto& n : expected_names) {
+        expected_local_names.insert(localize_tensor_name(n, expected_start));
+    }
+    CHECK(actual_names == expected_local_names);
 }
 
 void test_untied_four_layer_sharding() {
