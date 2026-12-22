@@ -1,6 +1,6 @@
 # GPUmesh Development Progress (v1.2-frozen)
 
-**Current Milestone:** Milestone 6 (Physical Network Workers & Security) — CORE COMPLETE; Milestone 7 (Optimization) Next
+**Current Milestone:** Milestones 1–4, 6 (Core), & 7 (Core) — COMPLETE; Remaining work requires external hardware/tooling (`protoc`, `psql`, WindowsAppSDK, 2nd LAN PC)
 **Repository:** `D:/GPU Project/GPUmesh` (`https://github.com/GauravWagh-01/gpumesh`, branch `main`)
 **Schedule:** `CRON_TZ=Asia/Kolkata 0 6,11,16,21 * * *`
 
@@ -72,12 +72,24 @@
 - [x] Multi-PC LAN validation runbook (`docs/security/M6_REMOTE_WORKERS.md`)
 - [ ] Live multi-PC LAN inference validation (requires second physical PC on LAN) & native TLS termination for untrusted networks
 
-## Milestone 7: Optimization
-- [ ] TCP & serialization tuning
-- [ ] VRAM & buffer reuse optimization
-- [ ] Resource-aware scheduling & benchmarks
+## Milestone 7: Optimization — COMPLETE (Local Baseline)
+- [x] TCP & serialization tuning (`TcpSocket::set_socket_buffers`, zero-copy scatter-gather `send_frame_view` via `WSASend`/`sendmsg`, capacity-reusing `recv_frame_into`)
+- [x] Tensor buffer reuse optimization (thread-safe header-only `TensorBufferPool` with best-fit RAII `PooledBuffer` & hit/miss/eviction metrics)
+- [x] Resource-aware scheduling & benchmarks (`PipelineScheduler.planWithMetrics`, `SchedulingWeights`, `WorkerScore`, `rankWorkers`; `SchedulerOptimizationTest` at 125,062 plans/sec; `gpumesh_bench_pipeline` + `run_benchmarks.py` + `docs/architecture/M7_OPTIMIZATION_NOTES.md`)
 
 ## Latest Run Log
+### 2026-12-23 — Milestone 7 Optimization, Buffer Pooling, Resource-Aware Scheduling & Benchmarks
+- **C++20 Transport & Buffer Pool (`compute-engine/`, `tests/performance/bench_pipeline_transport.cpp`)**:
+  - Added `TcpSocket::set_socket_buffers` (`SO_RCVBUF`/`SO_SNDBUF`), zero-copy scatter-gather `send_frame_view` (`WSASend` on Windows, `sendmsg` on POSIX), and capacity-reusing `recv_frame_into` (existing `send_frame`/`recv_frame` delegate cleanly).
+  - Added header-only thread-safe `gpumesh::TensorBufferPool` (`compute-engine/core/include/gpumesh/tensor_buffer_pool.hpp`) with best-fit RAII `PooledBuffer` handles and hit/miss/allocation/eviction counters.
+  - Fast CTest: **10/10 PASSED** (`0.69s`, zero warnings).
+- **Java 25 Resource-Aware Scheduling (`PipelineScheduler.java`, `SchedulerOptimizationTest.java`)**:
+  - Added `SchedulingWeights`, `WorkerScore`, `scoreWorker`, `rankWorkers`, and `planWithMetrics` scoring workers by VRAM headroom, GPU/CPU idle %, session load, and network latency (keeping legacy `plan(...)` unchanged).
+  - Java 25 (`-Xlint:all -Werror`): **40/40 PASSED** across all 5 suites (`14/14`, `9/9`, `3/3`, `7/7`, `7/7`); scheduler micro-benchmark: **125,062 plans/sec** (5,000 plans × 8 workers in 39.98 ms).
+- **Benchmark Runner & Notes (`tests/performance/run_benchmarks.py`, `docs/architecture/M7_OPTIMIZATION_NOTES.md`)**:
+  - `python tests/performance/run_benchmarks.py --include-specs` verified end-to-end: `TOKEN_ID` RTT **p50 41.3 us / p95 55.51 us / p99 65.62 us**; 64 KiB `ACTIVATION_DATA` **842.71 → 1,985.22 MB/s (2.36× speedup)**; `TensorBufferPool` **99.5% hit rate** (398 hits, 2 misses); `validate_specs.py` **5/5 PASS**.
+- **Remaining externally gated items**: Spring Boot/gRPC + PostgreSQL/Flyway (`protoc`, `psql`), WinUI 3 native packaging (`WindowsAppSDK`), and live 2-PC LAN inference validation (second PC on LAN using `docs/security/M6_REMOTE_WORKERS.md`).
+
 ### 2026-12-23 — Milestone 6 Security, Authenticated P2P & Remote Worker Monitoring
 - **C++20 P2P Mutual Auth (`compute-engine/synchronization/`, `compute-engine/worker/`)**:
   - Added zero-dependency RFC 2104 HMAC-SHA256, `constant_time_equal`, CSPRNG `generate_random_nonce()` (`BCryptGenRandom` on Windows), and `GPMA` mutual challenge-response handshake (`peer_auth.hpp/.cpp`).

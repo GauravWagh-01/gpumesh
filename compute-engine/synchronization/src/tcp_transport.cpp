@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <thread>
 
@@ -26,12 +27,15 @@
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/time.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #endif
 
 namespace gpumesh::net {
 
 namespace {
+
+constexpr std::size_t kMaxIoChunkBytes = 16u * 1024u * 1024u;
 
 #ifdef _WIN32
 using NativeSocket = SOCKET;
@@ -86,6 +90,55 @@ inline void close_native(NativeSocket s) noexcept {
 
 [[nodiscard]] inline int raw_recv(NativeSocket s, uint8_t* ptr, std::size_t chunk) noexcept {
     return ::recv(s, reinterpret_cast<char*>(ptr), static_cast<int>(chunk), 0);
+}
+
+[[nodiscard]] bool send_two_buffers(NativeSocket s,
+                                    const uint8_t* p1,
+                                    std::size_t n1,
+                                    const uint8_t* p2,
+                                    std::size_t n2) noexcept {
+    if (s == kNativeInvalid) {
+        return false;
+    }
+    std::size_t off1 = 0;
+    std::size_t off2 = 0;
+    while (off1 < n1 || off2 < n2) {
+        std::array<WSABUF, 2> bufs{};
+        DWORD count = 0;
+        if (off1 < n1) {
+            const std::size_t rem1 = std::min(n1 - off1, kMaxIoChunkBytes);
+            bufs[count].buf = const_cast<CHAR*>(reinterpret_cast<const char*>(p1 + off1));
+            bufs[count].len = static_cast<ULONG>(rem1);
+            ++count;
+        }
+        if (off2 < n2) {
+            const std::size_t rem2 = std::min(n2 - off2, kMaxIoChunkBytes);
+            bufs[count].buf = const_cast<CHAR*>(reinterpret_cast<const char*>(p2 + off2));
+            bufs[count].len = static_cast<ULONG>(rem2);
+            ++count;
+        }
+        DWORD bytes_sent = 0;
+        const int rc = ::WSASend(s, bufs.data(), count, &bytes_sent, 0, nullptr, nullptr);
+        if (rc == SOCKET_ERROR) {
+            if (last_error_interrupted()) {
+                continue;
+            }
+            return false;
+        }
+        if (bytes_sent == 0) {
+            return false;
+        }
+        std::size_t consumed = static_cast<std::size_t>(bytes_sent);
+        if (off1 < n1) {
+            const std::size_t take1 = std::min(consumed, n1 - off1);
+            off1 += take1;
+            consumed -= take1;
+        }
+        if (off2 < n2 && consumed > 0) {
+            off2 += std::min(consumed, n2 - off2);
+        }
+    }
+    return true;
 }
 
 #else
@@ -149,9 +202,55 @@ inline void close_native(NativeSocket s) noexcept {
 [[nodiscard]] inline ssize_t raw_recv(NativeSocket s, uint8_t* ptr, std::size_t chunk) noexcept {
     return ::recv(s, ptr, chunk, 0);
 }
-#endif
 
-constexpr std::size_t kMaxIoChunkBytes = 16u * 1024u * 1024u;
+[[nodiscard]] bool send_two_buffers(NativeSocket s,
+                                    const uint8_t* p1,
+                                    std::size_t n1,
+                                    const uint8_t* p2,
+                                    std::size_t n2) noexcept {
+    if (s == kNativeInvalid) {
+        return false;
+    }
+    std::size_t off1 = 0;
+    std::size_t off2 = 0;
+    while (off1 < n1 || off2 < n2) {
+        std::array<struct iovec, 2> iov{};
+        std::size_t count = 0;
+        if (off1 < n1) {
+            const std::size_t rem1 = std::min(n1 - off1, kMaxIoChunkBytes);
+            iov[count].iov_base = const_cast<uint8_t*>(p1 + off1);
+            iov[count].iov_len = rem1;
+            ++count;
+        }
+        if (off2 < n2) {
+            const std::size_t rem2 = std::min(n2 - off2, kMaxIoChunkBytes);
+            iov[count].iov_base = const_cast<uint8_t*>(p2 + off2);
+            iov[count].iov_len = rem2;
+            ++count;
+        }
+        struct msghdr msg{};
+        msg.msg_iov = iov.data();
+        msg.msg_iovlen = static_cast<decltype(msg.msg_iovlen)>(count);
+        const ssize_t n = ::sendmsg(s, &msg, kSendFlags);
+        if (n > 0) {
+            std::size_t consumed = static_cast<std::size_t>(n);
+            if (off1 < n1) {
+                const std::size_t take1 = std::min(consumed, n1 - off1);
+                off1 += take1;
+                consumed -= take1;
+            }
+            if (off2 < n2 && consumed > 0) {
+                off2 += std::min(consumed, n2 - off2);
+            }
+        } else if (n < 0 && last_error_interrupted()) {
+            continue;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+#endif
 
 std::mutex g_runtime_mutex;
 int g_runtime_refcount = 0;
@@ -213,6 +312,22 @@ void release_runtime() noexcept {
     tv.tv_usec = static_cast<suseconds_t>((ms % 1000u) * 1000u);
     return ::setsockopt(s, SOL_SOCKET, optname,
                         &tv, static_cast<socklen_t>(sizeof(tv))) == 0;
+#endif
+}
+
+[[nodiscard]] bool apply_buffer_size_option(NativeSocket s, int optname, uint32_t bytes) noexcept {
+    if (s == kNativeInvalid || bytes == 0u) {
+        return false;
+    }
+    const int clamped = static_cast<int>(
+        std::min<uint32_t>(bytes, static_cast<uint32_t>(std::numeric_limits<int>::max())));
+#ifdef _WIN32
+    return ::setsockopt(s, SOL_SOCKET, optname,
+                        reinterpret_cast<const char*>(&clamped),
+                        static_cast<int>(sizeof(clamped))) == 0;
+#else
+    return ::setsockopt(s, SOL_SOCKET, optname,
+                        &clamped, static_cast<socklen_t>(sizeof(clamped))) == 0;
 #endif
 }
 
@@ -301,6 +416,17 @@ bool TcpSocket::set_timeouts(uint32_t recv_ms, uint32_t send_ms) noexcept {
     return r_ok && s_ok;
 }
 
+bool TcpSocket::set_socket_buffers(uint32_t recv_buf_bytes, uint32_t send_buf_bytes) noexcept {
+    const SocketHandle h = handle_.load(std::memory_order_acquire);
+    if (h == kInvalidSocket) {
+        return false;
+    }
+    const NativeSocket s = to_native(h);
+    const bool r_ok = apply_buffer_size_option(s, SO_RCVBUF, recv_buf_bytes);
+    const bool s_ok = apply_buffer_size_option(s, SO_SNDBUF, send_buf_bytes);
+    return r_ok && s_ok;
+}
+
 bool TcpSocket::send_all(const uint8_t* data, std::size_t size) noexcept {
     if (size == 0) {
         return valid();
@@ -357,19 +483,24 @@ bool TcpSocket::recv_all(uint8_t* data, std::size_t size) noexcept {
     return true;
 }
 
-bool TcpSocket::send_frame(const FrameHeader& header,
-                           const std::vector<uint8_t>& payload) noexcept {
-    if (!valid()) {
+bool TcpSocket::send_frame_view(const FrameHeader& header,
+                                const uint8_t* payload,
+                                std::size_t payload_size) noexcept {
+    const SocketHandle h = handle_.load(std::memory_order_acquire);
+    if (h == kInvalidSocket) {
         return false;
     }
-    if (static_cast<uint64_t>(payload.size()) > kMaxPayloadBytes) {
+    if (payload_size > 0u && payload == nullptr) {
+        return false;
+    }
+    if (static_cast<uint64_t>(payload_size) > kMaxPayloadBytes) {
         return false;
     }
 
     FrameHeader checked = header;
     checked.magic = kWireMagic;
     checked.version = kWireVersion;
-    checked.payload_length = static_cast<uint64_t>(payload.size());
+    checked.payload_length = static_cast<uint64_t>(payload_size);
 
     ValidationError err = ValidationError::NONE;
     if (!validate_header(checked, err)) {
@@ -379,18 +510,16 @@ bool TcpSocket::send_frame(const FrameHeader& header,
     std::array<uint8_t, kWireHeaderSize> raw_header{};
     encode_header(checked, raw_header);
 
-    if (!send_all(raw_header.data(), raw_header.size())) {
-        return false;
-    }
-    if (!payload.empty() && !send_all(payload.data(), payload.size())) {
-        return false;
-    }
-    return true;
+    return send_two_buffers(to_native(h),
+                            raw_header.data(),
+                            raw_header.size(),
+                            payload,
+                            payload_size);
 }
 
-bool TcpSocket::recv_frame(FrameHeader& out_header,
-                           std::vector<uint8_t>& out_payload,
-                           ValidationError& out_error) noexcept {
+bool TcpSocket::recv_frame_into(FrameHeader& out_header,
+                                std::vector<uint8_t>& out_payload,
+                                ValidationError& out_error) noexcept {
     out_error = ValidationError::NONE;
     out_payload.clear();
 
@@ -415,6 +544,9 @@ bool TcpSocket::recv_frame(FrameHeader& out_header,
     if (out_header.payload_length > 0u) {
         const auto len = static_cast<std::size_t>(out_header.payload_length);
         try {
+            if (len > out_payload.capacity()) {
+                out_payload.reserve(len);
+            }
             out_payload.resize(len);
         } catch (...) {
             out_error = ValidationError::PAYLOAD_TOO_LARGE;
@@ -428,6 +560,17 @@ bool TcpSocket::recv_frame(FrameHeader& out_header,
     }
 
     return true;
+}
+
+bool TcpSocket::send_frame(const FrameHeader& header,
+                           const std::vector<uint8_t>& payload) noexcept {
+    return send_frame_view(header, payload.data(), payload.size());
+}
+
+bool TcpSocket::recv_frame(FrameHeader& out_header,
+                           std::vector<uint8_t>& out_payload,
+                           ValidationError& out_error) noexcept {
+    return recv_frame_into(out_header, out_payload, out_error);
 }
 
 // ---------------------------------------------------------------------------

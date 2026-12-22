@@ -47,9 +47,17 @@ public:
 
     bool set_nodelay(bool enabled) noexcept;
     bool set_timeouts(uint32_t recv_ms, uint32_t send_ms) noexcept;
+    bool set_socket_buffers(uint32_t recv_buf_bytes, uint32_t send_buf_bytes) noexcept;
 
     bool send_all(const uint8_t* data, std::size_t size) noexcept;
     bool recv_all(uint8_t* data, std::size_t size) noexcept;
+
+    bool send_frame_view(const FrameHeader& header,
+                         const uint8_t* payload,
+                         std::size_t payload_size) noexcept;
+    bool recv_frame_into(FrameHeader& out_header,
+                         std::vector<uint8_t>& out_payload,
+                         ValidationError& out_error) noexcept;
 
     bool send_frame(const FrameHeader& header,
                     const std::vector<uint8_t>& payload) noexcept;

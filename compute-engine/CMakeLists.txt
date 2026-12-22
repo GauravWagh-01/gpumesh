@@ -251,6 +251,18 @@ if(GPUMESH_BUILD_TESTS)
     gpumesh_apply_warnings(gpumesh_test_peer_auth)
     add_test(NAME gpumesh_test_peer_auth COMMAND gpumesh_test_peer_auth)
 
+    add_executable(gpumesh_bench_pipeline
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/performance/bench_pipeline_transport.cpp"
+    )
+    target_link_libraries(gpumesh_bench_pipeline
+        PRIVATE
+            gpumesh_core
+            gpumesh_transport
+            Threads::Threads
+    )
+    gpumesh_apply_warnings(gpumesh_bench_pipeline)
+    add_test(NAME gpumesh_bench_pipeline COMMAND gpumesh_bench_pipeline)
+
     if(GPUMESH_ENABLE_LLAMA_CPP)
         add_executable(gpumesh_test_llama_cpp_live
             "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_llama_cpp_live.cpp"
