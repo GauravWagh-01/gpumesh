@@ -1,0 +1,244 @@
+# GPUmesh User Manual (v1.2-frozen)
+
+This guide explains how to build, test, run, and troubleshoot every component of **GPUmesh** on Windows (PowerShell).
+
+---
+
+## 1. Overview
+
+GPUmesh splits Large Language Model (LLM) inference across multiple GPUs/workers using **layer-wise pipeline parallelism** (`FIRST → MIDDLE* → LAST`, or `SINGLE` on one worker):
+
+```text
+┌──────────────────────┐    REST / SSE / WS     ┌─────────────────────────┐
+│  Desktop Client      │ ◄────────────────────► │  Java 25 Control Plane  │
+│  (GPUmesh.App.WinUI) │  (raw prompt / UTF-8)  │  (gpumesh-server)       │
+└──────────────────────┘                        │  + C++ Tokenizer Sidecar│
+                                                └────────────┬────────────┘
+                                                             │ Control only
+                                                ┌────────────▼────────────┐
+                                                │  C++20 P2P Data Plane   │
+                                                │  FIRST → MID → LAST     │
+                                                │    ▲──────────────┘     │
+                                                │    INT32 token / STOP   │
+                                                └────────────┬────────────┘
+                                                             │ HTTP Range
+                                                ┌────────────▼────────────┐
+                                                │  Artifact Server        │
+                                                │  (GGUF + manifest.json) │
+                                                └─────────────────────────┘
+```
+
+**Key rule (ADR-013):** The desktop app never tokenizes prompts or formats chat templates. The Coordinator owns tokenization/detokenization via `gpumesh_tokenizer_sidecar.exe`.
+
+---
+
+## 2. Requirements & Directory Map
+
+### Verified Tools on This Machine
+- `git 2.56.1`, `cmake 4.4.4`, `g++ 15.2.0` (MSYS2 UCRT64)
+- JDK `25.0.5.1` (`C:\Program Files\Java\jdk-25.0.5.1`), Maven `3.10.3`
+- `.NET SDK 10.0.405` (and cached `Microsoft.WindowsAppSDK 2.7.2`)
+- `python 3.12`
+
+### Repository Layout
+| Folder | Purpose |
+|---|---|
+| `compute-engine/` | C++20 pipeline runtime, P2P TCP transport, `peer_auth`, `TensorBufferPool`, `MockComputeBackend`, `LlamaCppBackend` |
+| `backend/gpumesh-server/` | Java 25 control plane (`JobOrchestrator`, `PipelineScheduler`, `TelemetryHub`, `CoordinatorHttpServer`, `ControlPlaneAuth`) + `native-tokenizer/` |
+| `apps/desktop/GPUmesh.App.WinUI/` | Unpackaged WinUI 3 Windows desktop app (`GPUmesh.App.WinUI.exe`) |
+| `apps/desktop/GPUmesh.{App,Agent,Hardware,Network,Runtime,Security}/` | Portable `.NET 10` ViewModels, worker supervisor, hardware probe, HTTP/WS client, settings store, HMAC/token helpers |
+| `infrastructure/scripts/artifact_server.py` | HTTP/1.1 Range server for canonical GGUF + `manifest.json` |
+| `infrastructure/database/schema.sql` | PostgreSQL DDL for all 13 entities |
+| `tests/` | Unit, integration, simulation, and performance benchmark suites |
+| `docs/` | Frozen architecture (`ARCHITECTURE_v1.2-frozen.md`), protocols, security runbook (`security/M6_REMOTE_WORKERS.md`), M7 notes |
+| `models/test-models/` | Local GGUF models (git-ignored; contains `Llama-3.2-1B-Instruct-Q4_K_M.gguf`) |
+| `third_party/llama.cpp/` | Pinned `llama.cpp` clone with M4 shard patch (git-ignored) |
+
+> Do **not** edit `apps/web/gpumesh-web` (deferred per ADR-009).
+
+---
+
+## 3. Running the WinUI 3 Desktop App
+
+### Build (Offline, Using Cached Windows App SDK 2.7.2)
+```powershell
+Set-Location "D:\GPU Project\GPUmesh"
+dotnet restore apps\desktop\GPUmesh.App.WinUI\GPUmesh.App.WinUI.csproj --source "$env:USERPROFILE\.nuget\packages"
+dotnet build apps\desktop\GPUmesh.App.WinUI\GPUmesh.App.WinUI.csproj --no-restore -c Debug
+```
+
+### Launch
+```powershell
+.\apps\desktop\GPUmesh.App.WinUI\bin\Debug\net10.0-windows10.0.19041.0\win-x64\GPUmesh.App.WinUI.exe
+```
+
+### Tabs in the App
+1. **Prompt Workspace** — Set `Model ID`, `Max Tokens`, `Temperature`, `Top P`, `Top K`, optional `Stop Sequences` (one per line), enter a **Raw Prompt**, and click **Submit Prompt** or **Cancel Session**.
+2. **Cluster Monitor** — Click **Refresh Workers** or start/stop the live **Telemetry Stream** to view workers, sessions, and cluster telemetry events.
+3. **Settings & Worker Agent** — Configure `Coordinator Base URL`, `Default Model ID`, default sampling settings, save/load settings, and start/stop the local **Worker Agent**.
+
+### Settings File Location
+```text
+%LOCALAPPDATA%\GPUmesh\settings.json
+```
+
+> **Note:** Saving a new `Coordinator Base URL` persists to `settings.json` and takes effect on the next app launch.
+
+---
+
+## 4. Building & Running Tests (Every Stack)
+
+### A. C++20 Compute Engine (CMake + CTest)
+```powershell
+Set-Location "D:\GPU Project\GPUmesh"
+
+# Configure (with live llama.cpp enabled)
+cmake -S compute-engine -B compute-engine\build -G "MinGW Makefiles" -DGPUMESH_ENABLE_LLAMA_CPP=ON
+
+# Build
+cmake --build compute-engine\build -j 4
+
+# Fast tests (10/10, < 1 second)
+ctest --test-dir compute-engine\build -E "gpumesh_test_llama_cpp_" --output-on-failure
+
+# Full suite including live Llama 3.2 1B inference & recovery (~7.5 min on CPU)
+ctest --test-dir compute-engine\build --output-on-failure
+```
+
+### B. Java 25 Control Plane (Zero External JARs)
+```powershell
+$JDK = "C:\Program Files\Java\jdk-25.0.5.1\bin"
+$ROOT = "D:\GPU Project\GPUmesh\backend\gpumesh-server"
+$OUT = "$ROOT\target\local-classes"
+
+New-Item -ItemType Directory -Force -Path $OUT | Out-Null
+$SRCS = Get-ChildItem "$ROOT\src\main\java","$ROOT\src\test\java" -Recurse -Filter *.java | ForEach-Object FullName
+
+& "$JDK\javac.exe" --release 25 -Xlint:all -Werror -d $OUT $SRCS
+& "$JDK\java.exe" -cp $OUT com.gpumesh.ControlPlaneSelfTest
+& "$JDK\java.exe" -cp $OUT com.gpumesh.HttpControlPlaneSelfTest
+& "$JDK\java.exe" -cp $OUT com.gpumesh.TokenizerControlPlaneTest
+& "$JDK\java.exe" -cp $OUT com.gpumesh.RemoteWorkerSecurityTest
+& "$JDK\java.exe" -cp $OUT com.gpumesh.SchedulerOptimizationTest
+```
+
+### C. `.NET 10` Desktop Unit Tests
+```powershell
+Set-Location "D:\GPU Project\GPUmesh"
+dotnet run --project tests\unit\desktop\GPUmesh.Contracts.Tests\GPUmesh.Contracts.Tests.csproj
+dotnet run --project tests\unit\desktop\GPUmesh.Modules.Tests\GPUmesh.Modules.Tests.csproj
+dotnet run --project tests\unit\desktop\GPUmesh.App.Tests\GPUmesh.App.Tests.csproj
+```
+
+### D. Python Integration & Spec Checks
+```powershell
+Set-Location "D:\GPU Project\GPUmesh"
+python infrastructure\scripts\validate_specs.py
+python tests\integration\test_artifact_range_cache.py
+python tests\integration\test_artifact_auth.py
+```
+
+---
+
+## 5. Running Individual Services
+
+### A. HTTP Range Artifact Server
+Serves `<root>\<model_id>\manifest.json` and `.gguf` files using byte-range (`206`) requests:
+```powershell
+python infrastructure\scripts\artifact_server.py `
+  --root "D:\GPU Project\GPUmesh\models\test-models" `
+  --host 127.0.0.1 `
+  --port 8081
+```
+Optional security flags:
+```powershell
+python infrastructure\scripts\artifact_server.py `
+  --root "D:\GPU Project\GPUmesh\models\test-models" `
+  --host 0.0.0.0 `
+  --port 8081 `
+  --auth-token "replace-with-strong-token" `
+  --manifest-hmac-key "replace-with-hmac-secret"
+```
+All CLI flags: `--root` (required), `--host` (default `127.0.0.1`), `--port` (default `8080`), `--quiet`, `--auth-token`, `--manifest-hmac-key`.
+
+### B. Native `llama.cpp` Tokenizer Sidecar
+Build once:
+```powershell
+cmake -S "backend\gpumesh-server\native-tokenizer" -B "backend\gpumesh-server\native-tokenizer\build" -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release
+cmake --build "backend\gpumesh-server\native-tokenizer\build" -j 4
+```
+Run interactively (newline-delimited JSON on stdin/stdout; loads vocab only in milliseconds):
+```powershell
+.\backend\gpumesh-server\native-tokenizer\build\gpumesh_tokenizer_sidecar.exe `
+  --model "models\test-models\Llama-3.2-1B-Instruct-Q4_K_M.gguf"
+```
+Example requests:
+```json
+{"op":"ping"}
+{"op":"tokenize","text":"The capital of France is","add_special":true}
+{"op":"detokenize","tokens":[12366,13]}
+```
+
+### C. Standalone Mock Worker (`gpumesh_mock_worker.exe`)
+Common flags: `--id`, `--role` (`FIRST|MIDDLE|LAST|SINGLE`), `--host`, `--port`, `--next-host`, `--next-port`, `--start-layer`, `--end-layer`, `--hidden-size`, `--latency-ms`, `--max-tokens`, `--eos-token`, `--fixed-tokens` (CSV), `--prompt-tokens` (CSV), `--session-id`, `--fail-on-step`, `--auto-exit-after-session`.
+
+Example single-worker smoke run:
+```powershell
+.\compute-engine\build\gpumesh_mock_worker.exe `
+  --id w1 --role SINGLE --start-layer 0 --end-layer 3 `
+  --prompt-tokens 1,2,3 --fixed-tokens 10,11,12,13 --max-tokens 4 `
+  --auto-exit-after-session
+```
+For a full 4-worker ring, run `python infrastructure\scripts\run_4worker_sim.py` (or `ctest -R four_worker_sim`).
+
+### D. Running Performance Benchmarks
+```powershell
+python tests\performance\run_benchmarks.py --include-specs --out benchmark_report.json
+```
+Prints a Markdown table with `TOKEN_ID` round-trip latency (`p50/p95/p99`), 64 KiB `ACTIVATION_DATA` throughput (baseline vs tuned scatter-gather), and `TensorBufferPool` hit rate.
+
+---
+
+## 6. Opening Projects in Visual Studio / VS Code
+
+- **WinUI 3 Desktop App (Visual Studio):** Open `D:\GPU Project\GPUmesh\apps\desktop\GPUmesh.App.WinUI\GPUmesh.App.WinUI.csproj` (or open folder `D:\GPU Project\GPUmesh\apps\desktop`).
+  - *Heads-up:* Standard Visual Studio 2022 only supports up to `.NET 8`/`.NET 9` natively; these projects target **`.NET 10`**. Use the `dotnet` CLI, VS 2022 Preview, or VS 2026 if VS 2022 flags `.NET 10` as unsupported.
+- **Full Repo (VS Code):** Open `D:\GPU Project\GPUmesh`.
+
+---
+
+## 7. Optional External Setup (Spring Boot, PostgreSQL, Multi-PC LAN)
+
+- **Install CLI tools (optional):**
+  ```powershell
+  winget install Google.Protobuf
+  winget install PostgreSQL.PostgreSQL.17
+  ```
+- **Docker is optional.** Install Docker Desktop only if you want PostgreSQL in a container instead of natively:
+  ```powershell
+  docker compose -f backend\gpumesh-server\docker-compose.postgres.yml up -d
+  ```
+- **Apply database schema natively (if using `psql`):**
+  ```powershell
+  psql "$env:DATABASE_URL" -f "infrastructure\database\schema.sql"
+  ```
+- **Compile Spring Boot / gRPC / Protobuf profile (requires internet):**
+  ```powershell
+  Set-Location "D:\GPU Project\GPUmesh\backend\gpumesh-server"
+  mvn -Pspring-boot compile
+  ```
+  (Uses pinned Spring Boot `3.5.16`, gRPC `1.86.0`, Protobuf `4.37.0`, and Flyway `V1__init_schema.sql`. Environment variables: `GPUMESH_SERVER_PORT=8080`, `GPUMESH_GRPC_PORT=9090`, `GPUMESH_DB_URL`, `GPUMESH_DB_USER`, `GPUMESH_DB_PASSWORD`.)
+- **Two-PC LAN Testing:** Follow `docs/security/M6_REMOTE_WORKERS.md` for default ports (`8080`, `8081`, `5000–5004`), Private-profile Windows Firewall rules, bearer tokens, manifest HMACs, and mutual P2P HMAC secrets.
+
+---
+
+## 8. Troubleshooting
+
+| Issue | Fix |
+|---|---|
+| `GPUmesh.App.WinUI.exe` won't launch | Install the **.NET 10 Windows Desktop Runtime** and **Windows App SDK 2.7 Runtime** (app is built framework-dependent). |
+| Visual Studio 2022 warns `.NET 10` is unsupported | Build/run via `dotnet` CLI or open in VS 2022 Preview / VS 2026. |
+| Missing DLL error running `gpumesh_test_llama_cpp_*.exe` directly | Run via `ctest` (which prepends the MSYS2 UCRT64 bin folder to `PATH`), or add your MSYS2 `ucrt64\bin` folder to `PATH`. |
+| `401 Unauthorized` from `artifact_server.py` or `CoordinatorHttpServer` | Pass matching `Authorization: Bearer <token>` header (omit `--auth-token` / `AuthConfig.bearerToken` for open local testing). |
+| `git push origin main` blocked inside agent sandbox | Run `git push origin main` directly in your PowerShell terminal from `D:\GPU Project\GPUmesh`. |
+| `PROGRESS.md` / current status check | Open `PROGRESS.md` at the repo root for milestone completion status and recent test logs. |
