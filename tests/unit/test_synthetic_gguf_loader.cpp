@@ -478,11 +478,58 @@ void test_tied_last_shard_includes_token_embd() {
     verify_shard(shard_path, manifest, "LAST", 1u, 1u, true, expected);
 }
 
+void test_rope_freqs_included_in_all_stages() {
+    const auto tmp_dir =
+        std::filesystem::temp_directory_path() / "gpumesh_test_synthetic_gguf_loader_rope";
+    TempDirGuard guard(tmp_dir);
+
+    const auto source_path = tmp_dir / "canonical_3layer_rope.gguf";
+    const auto out_dir = tmp_dir / "shards";
+
+    std::vector<SyntheticTensorSpec> specs = {
+        {"token_embd.weight", {32, 2}, 1u, 32u * 2u * 2u, 1u},
+        {"rope_freqs.weight", {16}, 0u, 16u * 4u, 2u},
+    };
+    uint8_t seed = 20u;
+    for (uint32_t l = 0; l < 3u; ++l) {
+        const std::string p = "blk." + std::to_string(l) + ".";
+        specs.push_back({p + "attn_q.weight", {32, 1}, 2u, 18u, seed++});
+    }
+    specs.push_back({"output_norm.weight", {16}, 0u, 16u * 4u, 50u});
+    specs.push_back({"output.weight", {32, 2}, 1u, 32u * 2u * 2u, 51u});
+
+    write_bytes(source_path, build_synthetic_gguf(3u, 32u, specs));
+
+    gpumesh::ModelManifest manifest;
+    std::string err;
+    CHECK(gpumesh::generate_gguf_manifest(source_path.string(), "llama3-3l-rope", manifest, err));
+    CHECK(err.empty());
+
+    gpumesh::SyntheticGgufShardLoader loader;
+    std::string shard_path;
+
+    CHECK(loader.load_shard({"llama3-3l-rope", "1", 0u, 0u, gpumesh::StageRole::FIRST, ""},
+                            manifest, source_path.string(), out_dir.string(), shard_path, err));
+    verify_shard(shard_path, manifest, "FIRST", 0u, 0u, false,
+                 {"token_embd.weight", "rope_freqs.weight", "blk.0.attn_q.weight"});
+
+    CHECK(loader.load_shard({"llama3-3l-rope", "1", 1u, 1u, gpumesh::StageRole::MIDDLE, ""},
+                            manifest, source_path.string(), out_dir.string(), shard_path, err));
+    verify_shard(shard_path, manifest, "MIDDLE", 1u, 1u, false,
+                 {"rope_freqs.weight", "blk.1.attn_q.weight"});
+
+    CHECK(loader.load_shard({"llama3-3l-rope", "1", 2u, 2u, gpumesh::StageRole::LAST, ""},
+                            manifest, source_path.string(), out_dir.string(), shard_path, err));
+    verify_shard(shard_path, manifest, "LAST", 2u, 2u, false,
+                 {"rope_freqs.weight", "blk.2.attn_q.weight", "output_norm.weight", "output.weight"});
+}
+
 }  // namespace
 
 int main() {
     test_untied_four_layer_sharding();
     test_tied_last_shard_includes_token_embd();
+    test_rope_freqs_included_in_all_stages();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " test check(s) failed.\n";

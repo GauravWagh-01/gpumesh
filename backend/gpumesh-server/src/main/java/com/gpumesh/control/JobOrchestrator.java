@@ -17,6 +17,7 @@ import com.gpumesh.scheduler.PipelineScheduler;
 import com.gpumesh.scheduler.PipelineScheduler.InsufficientVramException;
 import com.gpumesh.scheduler.PipelineScheduler.ModelRequirements;
 import com.gpumesh.telemetry.TelemetryHub;
+import com.gpumesh.tokenizer.TokenizerService;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -139,10 +140,12 @@ public final class JobOrchestrator {
         final String rawPrompt;
         @SuppressWarnings("unused")
         final SamplingConfig sampling;
-        @SuppressWarnings("unused")
         final StopConfig stop;
+        final int[] promptTokens;
+        final int promptTokenCount;
         final Instant startedAt;
         final CopyOnWriteArrayList<TokenSubscriber> subscribers = new CopyOnWriteArrayList<>();
+        final StringBuilder generatedText = new StringBuilder();
 
         SessionState state = SessionState.CREATED;
         PipelineAssignment pipeline;
@@ -159,6 +162,7 @@ public final class JobOrchestrator {
                 String rawPrompt,
                 SamplingConfig sampling,
                 StopConfig stop,
+                int[] promptTokens,
                 Instant startedAt
         ) {
             this.sessionId = sessionId;
@@ -167,6 +171,8 @@ public final class JobOrchestrator {
             this.rawPrompt = rawPrompt;
             this.sampling = sampling;
             this.stop = stop;
+            this.promptTokens = promptTokens != null ? promptTokens.clone() : new int[0];
+            this.promptTokenCount = this.promptTokens.length;
             this.startedAt = startedAt;
         }
 
@@ -201,7 +207,7 @@ public final class JobOrchestrator {
                     modelId,
                     status,
                     reason,
-                    0, // Raw prompt is never tokenized in Coordinator (ADR-013).
+                    promptTokenCount,
                     generatedTokens,
                     prefillMs,
                     decodeMs,
@@ -214,16 +220,26 @@ public final class JobOrchestrator {
 
     private final PipelineScheduler scheduler;
     private final TelemetryHub telemetryHub;
+    private final TokenizerService tokenizerService;
     private final ConcurrentHashMap<String, WorkerEntry> workers = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, SessionRecord> sessions = new ConcurrentHashMap<>();
 
     public JobOrchestrator() {
-        this(new PipelineScheduler(), new TelemetryHub());
+        this(new PipelineScheduler(), new TelemetryHub(), null);
     }
 
     public JobOrchestrator(PipelineScheduler scheduler, TelemetryHub telemetryHub) {
+        this(scheduler, telemetryHub, null);
+    }
+
+    public JobOrchestrator(
+            PipelineScheduler scheduler,
+            TelemetryHub telemetryHub,
+            TokenizerService tokenizerService
+    ) {
         this.scheduler = Objects.requireNonNull(scheduler, "scheduler must not be null");
         this.telemetryHub = Objects.requireNonNull(telemetryHub, "telemetryHub must not be null");
+        this.tokenizerService = tokenizerService;
     }
 
     public PipelineScheduler scheduler() {
@@ -232,6 +248,10 @@ public final class JobOrchestrator {
 
     public TelemetryHub telemetryHub() {
         return telemetryHub;
+    }
+
+    public TokenizerService tokenizerService() {
+        return tokenizerService;
     }
 
     /** Registers or updates a worker capacity snapshot in the coordinator registry. */
@@ -373,7 +393,12 @@ public final class JobOrchestrator {
         String jobId = "job-" + UUID.randomUUID();
         Instant now = Instant.now();
 
-        SessionRecord record = new SessionRecord(sessionId, jobId, modelId, rawPrompt, sampling, stop, now);
+        int[] promptTokens = tokenizerService != null
+                ? tokenizerService.tokenize(modelId, rawPrompt, true)
+                : new int[0];
+
+        SessionRecord record = new SessionRecord(
+                sessionId, jobId, modelId, rawPrompt, sampling, stop, promptTokens, now);
         PipelineAssignment pipeline;
 
         synchronized (record) {
@@ -428,17 +453,56 @@ public final class JobOrchestrator {
     }
 
     /**
+     * Ingests a generated token event, detokenizing via the configured {@link TokenizerService}
+     * and enforcing Coordinator-side {@link StopConfig#stopSequences()}.
+     */
+    public void ingestTokenEvent(String sessionId, TokenEvent event) {
+        recordTokenEvent(sessionId, event, null);
+    }
+
+    /**
+     * Ingests a generated token event with an optional pre-decoded UTF-8 chunk.
+     */
+    public void ingestTokenEvent(String sessionId, TokenEvent event, String utf8Chunk) {
+        recordTokenEvent(sessionId, event, utf8Chunk);
+    }
+
+    /**
+     * Records a generated token event using the configured {@link TokenizerService}
+     * to detokenize {@code event.tokenId()} into UTF-8.
+     */
+    public void recordTokenEvent(String sessionId, TokenEvent event) {
+        recordTokenEvent(sessionId, event, null);
+    }
+
+    /**
      * Records a generated token event and pushes the detokenized UTF-8 chunk to subscribers.
-     * Tracks TTFT, generated token count, and completes the session when {@code event.isFinal()}.
+     * Tracks TTFT, generated token count, enforces {@link StopConfig#stopSequences()},
+     * and completes the session on final token or stop-sequence match.
      */
     public void recordTokenEvent(String sessionId, TokenEvent event, String utf8Chunk) {
         requireNonBlank(sessionId, "sessionId");
         Objects.requireNonNull(event, "event must not be null");
-        Objects.requireNonNull(utf8Chunk, "utf8Chunk must not be null");
 
         SessionRecord record = sessions.get(sessionId);
         if (record == null) {
             throw new NoSuchElementException("Unknown session: " + sessionId);
+        }
+
+        boolean alreadyTerminal;
+        synchronized (record) {
+            alreadyTerminal = record.isTerminal();
+        }
+        if (alreadyTerminal) {
+            return;
+        }
+
+        String resolvedChunk = utf8Chunk;
+        if ((resolvedChunk == null || resolvedChunk.isEmpty()) && tokenizerService != null) {
+            resolvedChunk = tokenizerService.detokenizeSingle(record.modelId, event.tokenId());
+        }
+        if (resolvedChunk == null) {
+            resolvedChunk = "";
         }
 
         TokenChunkPayload payload;
@@ -464,23 +528,48 @@ public final class JobOrchestrator {
             }
 
             record.generatedTokens++;
+
+            int prevLen = record.generatedText.length();
+            record.generatedText.append(resolvedChunk);
+            String fullText = record.generatedText.toString();
+
+            int earliestStopIdx = findEarliestStopSequenceIndex(fullText, prevLen, record.stop.stopSequences());
+            boolean stopMatched = earliestStopIdx >= 0;
+
+            String emittedChunk;
+            boolean effectiveFinal;
+            FinishReason effectiveReason;
+            if (stopMatched) {
+                emittedChunk = earliestStopIdx > prevLen ? fullText.substring(prevLen, earliestStopIdx) : "";
+                record.generatedText.setLength(earliestStopIdx);
+                effectiveFinal = true;
+                effectiveReason = FinishReason.STOP_SEQUENCE;
+            } else {
+                emittedChunk = resolvedChunk;
+                effectiveFinal = event.isFinal();
+                if (effectiveFinal) {
+                    effectiveReason = event.finishReason() == FinishReason.UNSPECIFIED
+                            ? FinishReason.EOS_TOKEN
+                            : event.finishReason();
+                } else {
+                    effectiveReason = event.finishReason();
+                }
+            }
+
             payload = new TokenChunkPayload(
                     sessionId,
                     event.sequencePos(),
-                    utf8Chunk,
-                    event.isFinal(),
-                    event.finishReason());
+                    emittedChunk,
+                    effectiveFinal,
+                    effectiveReason);
             notifyList = new ArrayList<>(record.subscribers);
 
-            if (event.isFinal()) {
-                FinishReason reason = event.finishReason() == FinishReason.UNSPECIFIED
-                        ? FinishReason.EOS_TOKEN
-                        : event.finishReason();
-                record.finishReason = reason;
+            if (effectiveFinal) {
+                record.finishReason = effectiveReason;
                 record.completedAt = effectiveTs;
                 record.transitionTo(SessionState.COMPLETED);
                 record.finalSummary = record.buildSummary(
-                        record.completedAt, ExecutionStatus.COMPLETED, reason);
+                        record.completedAt, ExecutionStatus.COMPLETED, effectiveReason);
                 closeList = new ArrayList<>(record.subscribers);
                 record.subscribers.clear();
             }
@@ -542,6 +631,24 @@ public final class JobOrchestrator {
             }
         }
         return count;
+    }
+
+    public Optional<Integer> getPromptTokenCount(String sessionId) {
+        requireNonBlank(sessionId, "sessionId");
+        SessionRecord record = sessions.get(sessionId);
+        if (record == null) {
+            return Optional.empty();
+        }
+        return Optional.of(record.promptTokenCount);
+    }
+
+    public Optional<int[]> getPromptTokens(String sessionId) {
+        requireNonBlank(sessionId, "sessionId");
+        SessionRecord record = sessions.get(sessionId);
+        if (record == null) {
+            return Optional.empty();
+        }
+        return Optional.of(record.promptTokens.clone());
     }
 
     public Optional<SessionState> getSessionState(String sessionId) {
@@ -615,6 +722,25 @@ public final class JobOrchestrator {
             return () -> {};
         }
         return () -> record.subscribers.remove(subscriber);
+    }
+
+    private static int findEarliestStopSequenceIndex(
+            String text,
+            int prevLen,
+            List<String> stopSequences
+    ) {
+        if (stopSequences == null || stopSequences.isEmpty()) {
+            return -1;
+        }
+        int earliest = -1;
+        for (String seq : stopSequences) {
+            int startSearch = Math.max(0, prevLen - seq.length() + 1);
+            int idx = text.indexOf(seq, startSearch);
+            if (idx >= 0 && (earliest < 0 || idx < earliest)) {
+                earliest = idx;
+            }
+        }
+        return earliest;
     }
 
     private static void closeSubscribers(List<TokenSubscriber> subscribers) {

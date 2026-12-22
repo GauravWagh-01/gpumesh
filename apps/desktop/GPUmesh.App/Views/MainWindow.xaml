@@ -1,0 +1,253 @@
+<Window
+    x:Class="GPUmesh.App.Views.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    Title="GPUmesh Desktop"
+    mc:Ignorable="d">
+
+    <NavigationView
+        x:Name="RootNavigationView"
+        IsBackButtonVisible="Collapsed"
+        IsSettingsVisible="False"
+        PaneDisplayMode="Left"
+        SelectionChanged="OnNavigationSelectionChanged">
+        <NavigationView.MenuItems>
+            <NavigationViewItem Content="Prompt Workspace" Tag="prompt" IsSelected="True">
+                <NavigationViewItem.Icon>
+                    <SymbolIcon Symbol="Message" />
+                </NavigationViewItem.Icon>
+            </NavigationViewItem>
+            <NavigationViewItem Content="Cluster Monitor" Tag="cluster">
+                <NavigationViewItem.Icon>
+                    <SymbolIcon Symbol="AllApps" />
+                </NavigationViewItem.Icon>
+            </NavigationViewItem>
+            <NavigationViewItem Content="Settings &amp; Worker Agent" Tag="settings">
+                <NavigationViewItem.Icon>
+                    <SymbolIcon Symbol="Setting" />
+                </NavigationViewItem.Icon>
+            </NavigationViewItem>
+        </NavigationView.MenuItems>
+
+        <Grid Padding="24">
+            <!-- Prompt Workspace Tab -->
+            <ScrollViewer x:Name="PromptWorkspacePanel" Visibility="Visible">
+                <StackPanel Spacing="16">
+                    <TextBlock Text="Prompt Workspace" Style="{ThemeResource TitleTextBlockStyle}" />
+
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="2*" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <TextBox
+                            Grid.Column="0"
+                            Header="Model ID"
+                            Text="{x:Bind PromptViewModel.ModelId, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+
+                        <NumberBox
+                            Grid.Column="1"
+                            Header="Max Tokens"
+                            Minimum="1"
+                            Maximum="32768"
+                            Value="{x:Bind PromptViewModel.MaxTokens, Mode=TwoWay}" />
+
+                        <NumberBox
+                            Grid.Column="2"
+                            Header="Temperature"
+                            Minimum="0"
+                            Maximum="2"
+                            SmallChange="0.1"
+                            Value="{x:Bind PromptViewModel.Temperature, Mode=TwoWay}" />
+
+                        <NumberBox
+                            Grid.Column="3"
+                            Header="Top P"
+                            Minimum="0.01"
+                            Maximum="1"
+                            SmallChange="0.05"
+                            Value="{x:Bind PromptViewModel.TopP, Mode=TwoWay}" />
+
+                        <NumberBox
+                            Grid.Column="4"
+                            Header="Top K"
+                            Minimum="0"
+                            Maximum="1000"
+                            Value="{x:Bind PromptViewModel.TopK, Mode=TwoWay}" />
+                    </Grid>
+
+                    <TextBox
+                        Header="Raw Prompt (sent verbatim to Coordinator; no client-side tokenization)"
+                        AcceptsReturn="True"
+                        TextWrapping="Wrap"
+                        MinHeight="140"
+                        Text="{x:Bind PromptViewModel.RawPrompt, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+
+                    <TextBox
+                        Header="Stop Sequences (one per line)"
+                        AcceptsReturn="True"
+                        MinHeight="64"
+                        Text="{x:Bind PromptViewModel.StopSequencesText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+
+                    <StackPanel Orientation="Horizontal" Spacing="12">
+                        <Button
+                            Content="Submit Prompt"
+                            Style="{ThemeResource AccentButtonStyle}"
+                            Command="{x:Bind PromptViewModel.SubmitCommand}" />
+                        <Button
+                            Content="Cancel Session"
+                            Command="{x:Bind PromptViewModel.CancelCommand}" />
+                        <TextBlock
+                            VerticalAlignment="Center"
+                            Text="{x:Bind PromptViewModel.SessionStatusText, Mode=OneWay}" />
+                    </StackPanel>
+
+                    <TextBox
+                        Header="Streamed UTF-8 Response"
+                        IsReadOnly="True"
+                        AcceptsReturn="True"
+                        TextWrapping="Wrap"
+                        MinHeight="220"
+                        Text="{x:Bind PromptViewModel.StreamedResponse, Mode=OneWay}" />
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- Cluster Monitor Tab -->
+            <ScrollViewer x:Name="ClusterMonitorPanel" Visibility="Collapsed">
+                <StackPanel Spacing="16">
+                    <TextBlock Text="Cluster Monitor" Style="{ThemeResource TitleTextBlockStyle}" />
+
+                    <StackPanel Orientation="Horizontal" Spacing="12">
+                        <Button
+                            Content="Refresh Workers"
+                            Style="{ThemeResource AccentButtonStyle}"
+                            Command="{x:Bind ClusterViewModel.RefreshCommand}" />
+                        <Button
+                            Content="Start Telemetry Stream"
+                            Command="{x:Bind ClusterViewModel.StartTelemetryStreamCommand}" />
+                        <Button
+                            Content="Stop Telemetry Stream"
+                            Command="{x:Bind ClusterViewModel.StopTelemetryStreamCommand}" />
+                        <TextBlock
+                            VerticalAlignment="Center"
+                            Text="{x:Bind ClusterViewModel.StatusText, Mode=OneWay}" />
+                    </StackPanel>
+
+                    <TextBlock Text="Workers" Style="{ThemeResource SubtitleTextBlockStyle}" />
+                    <ListView ItemsSource="{x:Bind ClusterViewModel.Workers, Mode=OneWay}">
+                        <ListView.ItemTemplate>
+                            <DataTemplate>
+                                <StackPanel Orientation="Horizontal" Spacing="16" Padding="4">
+                                    <TextBlock Text="{Binding WorkerId}" FontWeight="SemiBold" />
+                                    <TextBlock Text="{Binding Hostname}" />
+                                    <TextBlock Text="{Binding State}" />
+                                    <TextBlock Text="{Binding ComputeBackend}" />
+                                </StackPanel>
+                            </DataTemplate>
+                        </ListView.ItemTemplate>
+                    </ListView>
+
+                    <TextBlock Text="Sessions" Style="{ThemeResource SubtitleTextBlockStyle}" />
+                    <ListView ItemsSource="{x:Bind ClusterViewModel.Sessions, Mode=OneWay}">
+                        <ListView.ItemTemplate>
+                            <DataTemplate>
+                                <StackPanel Orientation="Horizontal" Spacing="16" Padding="4">
+                                    <TextBlock Text="{Binding SessionId}" FontWeight="SemiBold" />
+                                    <TextBlock Text="{Binding ModelId}" />
+                                    <TextBlock Text="{Binding Status}" />
+                                    <TextBlock Text="{Binding TokensPerSecond}" />
+                                </StackPanel>
+                            </DataTemplate>
+                        </ListView.ItemTemplate>
+                    </ListView>
+
+                    <TextBlock Text="Telemetry Events" Style="{ThemeResource SubtitleTextBlockStyle}" />
+                    <ListView ItemsSource="{x:Bind ClusterViewModel.TelemetryEvents, Mode=OneWay}">
+                        <ListView.ItemTemplate>
+                            <DataTemplate>
+                                <StackPanel Orientation="Horizontal" Spacing="16" Padding="4">
+                                    <TextBlock Text="{Binding CapturedAtUtc}" />
+                                    <TextBlock Text="{Binding TotalWorkers}" />
+                                    <TextBlock Text="{Binding ActiveSessions}" />
+                                    <TextBlock Text="{Binding AverageGpuUtilizationPct}" />
+                                </StackPanel>
+                            </DataTemplate>
+                        </ListView.ItemTemplate>
+                    </ListView>
+                </StackPanel>
+            </ScrollViewer>
+
+            <!-- Settings & Local Worker Tab -->
+            <ScrollViewer x:Name="SettingsPanel" Visibility="Collapsed">
+                <StackPanel Spacing="16">
+                    <TextBlock Text="Settings &amp; Local Worker Agent" Style="{ThemeResource TitleTextBlockStyle}" />
+
+                    <TextBox
+                        Header="Coordinator Base URL"
+                        Text="{x:Bind SettingsViewModel.CoordinatorUrl, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+
+                    <TextBox
+                        Header="Default Model ID"
+                        Text="{x:Bind SettingsViewModel.DefaultModelId, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+
+                    <Grid ColumnSpacing="12">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+
+                        <NumberBox
+                            Grid.Column="0"
+                            Header="Default Max Tokens"
+                            Minimum="1"
+                            Maximum="32768"
+                            Value="{x:Bind SettingsViewModel.DefaultMaxTokens, Mode=TwoWay}" />
+
+                        <NumberBox
+                            Grid.Column="1"
+                            Header="Default Temperature"
+                            Minimum="0"
+                            Maximum="2"
+                            SmallChange="0.1"
+                            Value="{x:Bind SettingsViewModel.DefaultTemperature, Mode=TwoWay}" />
+                    </Grid>
+
+                    <StackPanel Orientation="Horizontal" Spacing="12">
+                        <Button
+                            Content="Save Settings"
+                            Style="{ThemeResource AccentButtonStyle}"
+                            Command="{x:Bind SettingsViewModel.SaveCommand}" />
+                        <Button
+                            Content="Load Settings"
+                            Command="{x:Bind SettingsViewModel.LoadCommand}" />
+                        <TextBlock
+                            VerticalAlignment="Center"
+                            Text="{x:Bind SettingsViewModel.StatusMessage, Mode=OneWay}" />
+                    </StackPanel>
+
+                    <TextBlock Text="Local Worker Agent" Style="{ThemeResource SubtitleTextBlockStyle}" />
+                    <StackPanel Orientation="Horizontal" Spacing="12">
+                        <Button
+                            Content="Start Worker Agent"
+                            Command="{x:Bind SettingsViewModel.StartAgentCommand}" />
+                        <Button
+                            Content="Stop Worker Agent"
+                            Command="{x:Bind SettingsViewModel.StopAgentCommand}" />
+                        <TextBlock
+                            VerticalAlignment="Center"
+                            Text="{x:Bind SettingsViewModel.AgentStatusText, Mode=OneWay}" />
+                        <TextBlock
+                            VerticalAlignment="Center"
+                            Text="{x:Bind SettingsViewModel.AgentHeartbeatCount, Mode=OneWay}" />
+                    </StackPanel>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+    </NavigationView>
+</Window>

@@ -248,5 +248,26 @@ if(GPUMESH_BUILD_TESTS)
             set_tests_properties(gpumesh_test_llama_cpp_live PROPERTIES
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_gpumesh_mingw_bin}")
         endif()
+
+        add_executable(gpumesh_test_llama_cpp_recovery
+            "${CMAKE_CURRENT_SOURCE_DIR}/../tests/simulation/test_llama_cpp_recovery.cpp"
+        )
+        target_link_libraries(gpumesh_test_llama_cpp_recovery
+            PRIVATE
+                gpumesh_llama_cpp_adapter
+                gpumesh_worker_lib
+                gpumesh_scheduler_lib
+                Threads::Threads
+        )
+        target_compile_definitions(gpumesh_test_llama_cpp_recovery PRIVATE
+            GPUMESH_TEST_MODEL_PATH="${CMAKE_CURRENT_SOURCE_DIR}/../models/test-models/Llama-3.2-1B-Instruct-Q4_K_M.gguf"
+        )
+        gpumesh_apply_warnings(gpumesh_test_llama_cpp_recovery)
+        add_test(NAME gpumesh_test_llama_cpp_recovery COMMAND gpumesh_test_llama_cpp_recovery)
+        if(WIN32 AND CMAKE_VERSION VERSION_GREATER_EQUAL 3.22)
+            get_filename_component(_gpumesh_mingw_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+            set_tests_properties(gpumesh_test_llama_cpp_recovery PROPERTIES
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:${_gpumesh_mingw_bin}")
+        endif()
     endif()
 endif()

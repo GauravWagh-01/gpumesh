@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <RootNamespace>GPUmesh.App</RootNamespace>
+    <AssemblyName>GPUmesh.App</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="Views\**\*.xaml" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\GPUmesh.Agent\GPUmesh.Agent.csproj" />
+    <ProjectReference Include="..\GPUmesh.Hardware\GPUmesh.Hardware.csproj" />
+    <ProjectReference Include="..\GPUmesh.Network\GPUmesh.Network.csproj" />
+    <ProjectReference Include="..\GPUmesh.Runtime\GPUmesh.Runtime.csproj" />
+    <ProjectReference Include="..\GPUmesh.Security\GPUmesh.Security.csproj" />
+  </ItemGroup>
+
+</Project>

@@ -1,6 +1,6 @@
 # GPUmesh Development Progress (v1.2-frozen)
 
-**Current Milestone:** Milestone 4 (Live `llama.cpp` Integration) & Milestone 5 (UI/HTTP/DB Wiring)
+**Current Milestone:** Milestone 4 — COMPLETE; Milestone 5 (Spring Boot / PostgreSQL / WinUI 3 Packaging) & Milestone 6 Prep
 **Repository:** `D:/GPU Project/GPUmesh` (`https://github.com/GauravWagh-01/gpumesh`, branch `main`)
 **Schedule:** `CRON_TZ=Asia/Kolkata 0 6,11,16,21 * * *`
 
@@ -45,7 +45,7 @@
 - [x] Session lifecycle ops & ADR-010 recovery coordinator (`SessionCoordinator`)
 - [x] Integration & unit tests (`test_artifact_range_cache.py`, `test_gguf_manifest.cpp`, `test_session_coordinator.cpp`)
 
-## Milestone 4: Custom C++ Pipeline Runtime — PREP COMPLETE
+## Milestone 4: Custom C++ Pipeline Runtime — COMPLETE
 - [x] `IShardLoader` + streaming `SyntheticGgufShardLoader` (`compute-engine/adapters/llama-cpp/`)
 - [x] `LlamaCppBackend` `IComputeBackend` adapter skeleton with explicit `GPUMESH_ENABLE_LLAMA_CPP` guard
 - [x] ADR-018 evaluation & patch spec (`docs/architecture/M4_LLAMA_CPP_DESIGN.md` — `llama_set_causal_attn(ctx, true)` + `inp_out_ids` shard-final `end_layer`)
@@ -53,17 +53,18 @@
 - [x] `ArtifactCacheManager` unit test (`tests/unit/test_artifact_cache.cpp`)
 - [x] End-to-end coordinator-to-4-worker orchestration + recovery simulation harness (`tests/simulation/test_e2e_recovery_sim.cpp`, CPU mock backend)
 - [x] Live `llama.cpp` fork integration & real Llama 3.x closed-loop inference (Llama 3.2 1B: `SINGLE` greedy generation + 4-shard `FIRST→MIDDLE→MIDDLE→LAST` token parity via `gpumesh_test_llama_cpp_live`)
-- [ ] Live end-to-end session-level failure recovery recomputation on real shards
+- [x] Live end-to-end session-level failure recovery recomputation on real shards (`tests/simulation/test_llama_cpp_recovery.cpp`, `rope_freqs.weight` shard propagation fix in `synthetic_gguf_loader.cpp`)
 
-## Milestone 5: Monitoring and Dashboard — CORE COMPLETE
+## Milestone 5: Monitoring and Dashboard — IN PROGRESS
 - [x] PostgreSQL DDL schema for all 13 v1.2-frozen entities (`infrastructure/database/schema.sql`)
 - [x] Java 25 control-plane core (`DomainTypes`, `TelemetryHub`, `PipelineScheduler`, `ControlPlaneSelfTest`)
 - [x] Java 25 HTTP/SSE control-plane server fallback (`CoordinatorHttpServer`) + `JobOrchestrator` wiring (`HttpControlPlaneSelfTest`)
 - [x] `.NET 10` desktop client contract & HTTP/WebSocket client library (`apps/desktop/GPUmesh.Network/`, `tests/unit/desktop/GPUmesh.Contracts.Tests/`)
 - [x] `.NET 10` desktop modules `GPUmesh.Hardware`, `GPUmesh.Runtime`, `GPUmesh.Security` + `GPUmesh.Modules.Tests`
+- [x] Coordinator-side `llama.cpp` C++ `vocab_only` tokenization sidecar (`backend/gpumesh-server/native-tokenizer/`) + `TokenizerService` / `SidecarTokenizerService` + `JobOrchestrator` prompt tokenization, UTF-8 detokenization, & `stopSequences` enforcement (`TokenizerControlPlaneTest`)
+- [x] Desktop `GPUmesh.Agent` worker supervisor (`WorkerAgentSupervisor`) + `GPUmesh.App` MVVM ViewModels & WinUI 3 XAML shell (`MainWindow.xaml` / `#if GPUMESH_WINUI`) + `GPUmesh.App.Tests`
 - [ ] Spring Boot REST/WebSocket/gRPC server wiring & Flyway/PostgreSQL integration (requires pinned deps + `psql`)
-- [ ] WinUI 3 GUI views (`apps/desktop/GPUmesh.App/`) + JSON/SQLite settings UI storage (JSON file store in `GPUmesh.Runtime`)
-- [ ] Coordinator-side `llama.cpp` C++/JNI tokenization sidecar (ADR-013)
+- [ ] WinUI 3 Windows App SDK native packaging (`GPUMESH_WINUI` build; requires WindowsAppSDK NuGet restore)
 
 ## Milestone 6: Physical Network Workers
 - [ ] Remote worker registration & health monitoring
@@ -76,6 +77,21 @@
 - [ ] Resource-aware scheduling & benchmarks
 
 ## Latest Run Log
+### 2026-12-22 — Milestone 4 Complete & Milestone 5 Tokenizer Sidecar + Desktop Agent/App
+- **C++20 / Live `llama.cpp` Recovery (`tests/simulation/test_llama_cpp_recovery.cpp`)**:
+  - Validated live ADR-010 session recovery across real `WorkerNode` P2P TCP pipelines on `Llama-3.2-1B-Instruct-Q4_K_M.gguf`: `pipe-v1` (`FIRST 0..3 → MIDDLE 4..7 → MIDDLE 8..11 → LAST 12..15`) emitted 2 tokens (`12366 13`) before simulated mid-decode failure on `w3`; `SessionCoordinator` transitioned `RECOVERY_REQUIRED` → `ALLOCATING` (`begin_recovery`) onto `pipe-v2` with different layer boundaries (`FIRST 0..4 → MIDDLE 5..10 → LAST 11..15`), replayed `prompt + committed_tokens`, and resumed decode to exact token-for-token parity (`12366 13 578 6864 315 9822`, `" Paris. The capital of France"`) with `SINGLE`.
+  - Fixed `SyntheticGgufShardLoader::should_select_tensor()` (`compute-engine/adapters/llama-cpp/src/synthetic_gguf_loader.cpp`) to include global RoPE scaling tensor `rope_freqs.weight` (`layer == -1`) in all shard roles (`FIRST`/`MIDDLE`/`LAST`/`SINGLE`), eliminating `pos >= 1` logit divergence; added regression check in `tests/unit/test_synthetic_gguf_loader.cpp`.
+  - CTest: **10/10 PASSED** (`gpumesh_test_llama_cpp_live` 165.30s, `gpumesh_test_llama_cpp_recovery` 288.63s; 8/8 fast suite 0.81s).
+- **Control Plane & Tokenizer Sidecar (`backend/gpumesh-server/`)**:
+  - Built C++20 `gpumesh_tokenizer_sidecar.exe` (`backend/gpumesh-server/native-tokenizer/`) linking `llama.cpp` (`vocab_only = true`) with newline-delimited JSON ops (`ping`, `tokenize`, `detokenize`).
+  - Added `TokenizerService` + `SidecarTokenizerService` (`com.gpumesh.tokenizer`) and wired optional `TokenizerService` into `JobOrchestrator` for prompt token counting, `tokenId → UTF-8` detokenization, and Coordinator-side `StopConfig.stopSequences` trimming/completion (ADR-013/022).
+  - Java 25 (`-Xlint:all -Werror`): `ControlPlaneSelfTest` **14/14**, `HttpControlPlaneSelfTest` **9/9**, `TokenizerControlPlaneTest` **3/3 PASSED**.
+- **Desktop (`apps/desktop/GPUmesh.Agent/`, `apps/desktop/GPUmesh.App/`)**:
+  - Implemented `WorkerAgentSupervisor` (hardware probe, bearer token auth, registration/heartbeat loop, manifest HMAC verification) and MVVM ViewModels (`PromptWorkspaceViewModel`, `ClusterMonitorViewModel`, `SettingsViewModel`) + WinUI 3 `MainWindow.xaml` shell (`#if GPUMESH_WINUI` guarded for offline `.NET 10` builds).
+  - `.NET 10` (`TreatWarningsAsErrors`): `GPUmesh.Contracts.Tests` **12/12**, `GPUmesh.Modules.Tests` **15/15**, `GPUmesh.App.Tests` **11/11 PASSED**.
+- **Spec Validator** (`validate_specs.py`): **5/5 PASS**.
+- Next slice: Milestone 5 Spring Boot/PostgreSQL/WinUI packaging (when `protoc`/`psql`/WindowsAppSDK are available) or Milestone 6 remote worker TLS/HMAC P2P authentication & remote HTTP Range artifact sync.
+
 ### 2026-12-22 — Live llama.cpp Fork Wiring & Real Llama 3.2 1B Inference
 - Downloaded `models/test-models/Llama-3.2-1B-Instruct-Q4_K_M.gguf` (Q4_K_M, 807,694,464 bytes, 16 layers) from `bartowski/Llama-3.2-1B-Instruct-GGUF`.
 - Applied the M4 fork patch to the pinned `llama.cpp` clone (`third_party/patches/llama.cpp/0001-gpumesh-m4-partial-shard.patch`): forced causal attention on `FIRST`/`MIDDLE` shards, shard-final `inp_out_ids` via `gpumesh.shard_end_layer`, optional `token_embd`/`output_norm`/`output` tensors, hidden-state output on intermediate shards and raw hidden-state input on `MIDDLE`/`LAST` shards, custom `gpumesh.*` metadata loading.

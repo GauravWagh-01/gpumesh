@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <RootNamespace>GPUmesh.App.Tests</RootNamespace>
+    <AssemblyName>GPUmesh.App.Tests</AssemblyName>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\..\..\apps\desktop\GPUmesh.Agent\GPUmesh.Agent.csproj" />
+    <ProjectReference Include="..\..\..\..\apps\desktop\GPUmesh.App\GPUmesh.App.csproj" />
+    <ProjectReference Include="..\..\..\..\apps\desktop\GPUmesh.Hardware\GPUmesh.Hardware.csproj" />
+    <ProjectReference Include="..\..\..\..\apps\desktop\GPUmesh.Network\GPUmesh.Network.csproj" />
+    <ProjectReference Include="..\..\..\..\apps\desktop\GPUmesh.Runtime\GPUmesh.Runtime.csproj" />
+    <ProjectReference Include="..\..\..\..\apps\desktop\GPUmesh.Security\GPUmesh.Security.csproj" />
+  </ItemGroup>
+
+</Project>

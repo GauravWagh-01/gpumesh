@@ -364,6 +364,12 @@ bool should_select_tensor(const ManifestTensorEntry& entry,
         return layer_idx >= start_layer && layer_idx <= end_layer;
     }
 
+    // Llama 3.x frequency scaling tensor is global (layer == -1) and required
+    // by RoPE in every transformer layer across FIRST, MIDDLE, LAST, and SINGLE.
+    if (entry.name == "rope_freqs.weight") {
+        return true;
+    }
+
     switch (role) {
         case StageRole::FIRST:
             return entry.name == "token_embd.weight";
