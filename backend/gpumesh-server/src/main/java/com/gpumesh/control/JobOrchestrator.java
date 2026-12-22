@@ -324,12 +324,21 @@ public final class JobOrchestrator {
 
     /** Marks workers whose last heartbeat is older than {@code maxAge} as {@link WorkerState#DISCONNECTED}. */
     public List<String> evictStaleWorkers(Duration maxAge) {
+        return sweepStaleWorkers(maxAge, Instant.now());
+    }
+
+    /**
+     * Marks workers whose last heartbeat is older than {@code maxAge} relative to {@code now}
+     * as {@link WorkerState#DISCONNECTED}, returning the newly disconnected worker IDs.
+     */
+    public List<String> sweepStaleWorkers(Duration maxAge, Instant now) {
         Objects.requireNonNull(maxAge, "maxAge must not be null");
+        Objects.requireNonNull(now, "now must not be null");
         if (maxAge.isNegative()) {
             throw new IllegalArgumentException("maxAge must not be negative");
         }
-        Instant cutoff = Instant.now().minus(maxAge);
-        List<String> evicted = new ArrayList<>();
+        Instant cutoff = now.minus(maxAge);
+        List<String> stale = new ArrayList<>();
 
         for (Map.Entry<String, WorkerEntry> mapEntry : workers.entrySet()) {
             WorkerEntry entry = mapEntry.getValue();
@@ -354,10 +363,11 @@ public final class JobOrchestrator {
             }
             if (changed) {
                 telemetryHub.updateWorkerState(mapEntry.getKey(), WorkerState.DISCONNECTED);
-                evicted.add(mapEntry.getKey());
+                stale.add(mapEntry.getKey());
             }
         }
-        return List.copyOf(evicted);
+        stale.sort(String::compareTo);
+        return List.copyOf(stale);
     }
 
     /**
@@ -666,15 +676,29 @@ public final class JobOrchestrator {
         return getSessionSummaryView(sessionId).map(SessionSummaryView::summary);
     }
 
+    /** Returns summaries for all known sessions sorted by sessionId. */
+    public List<SessionSummaryView> listSessions() {
+        List<SessionSummaryView> result = new ArrayList<>(sessions.size());
+        for (SessionRecord record : sessions.values()) {
+            result.add(buildSessionSummaryView(record));
+        }
+        result.sort(Comparator.comparing(view -> view.summary().sessionId()));
+        return List.copyOf(result);
+    }
+
     public Optional<SessionSummaryView> getSessionSummaryView(String sessionId) {
         requireNonBlank(sessionId, "sessionId");
         SessionRecord record = sessions.get(sessionId);
         if (record == null) {
             return Optional.empty();
         }
+        return Optional.of(buildSessionSummaryView(record));
+    }
+
+    private SessionSummaryView buildSessionSummaryView(SessionRecord record) {
         synchronized (record) {
             if (record.finalSummary != null) {
-                return Optional.of(new SessionSummaryView(record.finalSummary, record.state, true));
+                return new SessionSummaryView(record.finalSummary, record.state, true);
             }
             ExecutionStatus status = switch (record.state) {
                 case CREATED, ALLOCATING -> ExecutionStatus.ACCEPTED;
@@ -685,7 +709,7 @@ public final class JobOrchestrator {
                 default -> ExecutionStatus.FAILED;
             };
             ExecutionSummary live = record.buildSummary(Instant.now(), status, record.finishReason);
-            return Optional.of(new SessionSummaryView(live, record.state, record.isTerminal()));
+            return new SessionSummaryView(live, record.state, record.isTerminal());
         }
     }
 

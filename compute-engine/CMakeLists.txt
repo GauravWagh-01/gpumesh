@@ -36,14 +36,21 @@ gpumesh_apply_warnings(gpumesh_mock_backend)
 # P2P TCP binary transport (Winsock2 on Windows, POSIX sockets elsewhere)
 add_library(gpumesh_transport STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/synchronization/src/tcp_transport.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/synchronization/src/peer_auth.cpp"
 )
 target_include_directories(gpumesh_transport
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/synchronization/include"
 )
-target_link_libraries(gpumesh_transport PUBLIC gpumesh_core Threads::Threads)
+target_link_libraries(gpumesh_transport
+    PUBLIC
+        gpumesh_core
+        Threads::Threads
+    PRIVATE
+        gpumesh_model_loader
+)
 if(WIN32)
-    target_link_libraries(gpumesh_transport PUBLIC ws2_32)
+    target_link_libraries(gpumesh_transport PUBLIC ws2_32 PRIVATE bcrypt)
 endif()
 target_compile_features(gpumesh_transport PUBLIC cxx_std_20)
 gpumesh_apply_warnings(gpumesh_transport)
@@ -230,6 +237,19 @@ if(GPUMESH_BUILD_TESTS)
     )
     gpumesh_apply_warnings(gpumesh_test_e2e_recovery_sim)
     add_test(NAME gpumesh_test_e2e_recovery_sim COMMAND gpumesh_test_e2e_recovery_sim)
+
+    add_executable(gpumesh_test_peer_auth
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_peer_auth.cpp"
+    )
+    target_link_libraries(gpumesh_test_peer_auth
+        PRIVATE
+            gpumesh_transport
+            gpumesh_worker_lib
+            gpumesh_mock_backend
+            Threads::Threads
+    )
+    gpumesh_apply_warnings(gpumesh_test_peer_auth)
+    add_test(NAME gpumesh_test_peer_auth COMMAND gpumesh_test_peer_auth)
 
     if(GPUMESH_ENABLE_LLAMA_CPP)
         add_executable(gpumesh_test_llama_cpp_live

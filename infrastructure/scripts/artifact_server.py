@@ -12,12 +12,16 @@ Supports:
     - 206 Partial Content with exact Content-Range and Content-Length
     - 416 Range Not Satisfiable with Content-Range: bytes */total
     - Strict path-traversal protection
+    - Optional Bearer token authentication (--auth-token)
+    - Optional HMAC-SHA256 manifest header (--manifest-hmac-key)
 """
 
 from __future__ import annotations
 
 import argparse
 import email.utils
+import hashlib
+import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -113,6 +117,29 @@ def content_type_for(filename: str) -> str:
     return "application/octet-stream"
 
 
+def extract_bearer_token(header_value: Optional[str]) -> Optional[str]:
+    """Extract token from an Authorization: Bearer <token> header."""
+    if not header_value:
+        return None
+    parts = header_value.strip().split(None, 1)
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        return None
+    token = parts[1].strip()
+    return token if token else None
+
+
+def compute_file_hmac_sha256_hex(path: Path, key: bytes) -> str:
+    """Compute lowercase hex HMAC-SHA256 over the full contents of path."""
+    mac = hmac.new(key, digestmod=hashlib.sha256)
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(COPY_CHUNK_SIZE)
+            if not chunk:
+                break
+            mac.update(chunk)
+    return mac.hexdigest().lower()
+
+
 def resolve_artifact_path(root: Path, raw_path: str) -> Tuple[Optional[Path], Optional[HTTPStatus]]:
     """Validate and resolve /artifacts/<model_id>/<filename> inside root."""
     parsed = urlsplit(raw_path)
@@ -178,10 +205,19 @@ class ArtifactHTTPServer(ThreadingHTTPServer):
         root_dir: Path,
         quiet: bool = False,
         request_hook: Optional[Callable[[str, str, Optional[str]], None]] = None,
+        auth_token: Optional[str] = None,
+        manifest_hmac_key: Optional[str | bytes] = None,
     ) -> None:
         self.root_dir = root_dir.resolve()
         self.quiet = quiet
         self.request_hook = request_hook
+        self.auth_token: Optional[str] = auth_token if auth_token else None
+        if manifest_hmac_key is None or manifest_hmac_key == "" or manifest_hmac_key == b"":
+            self.manifest_hmac_key: Optional[bytes] = None
+        elif isinstance(manifest_hmac_key, bytes):
+            self.manifest_hmac_key = manifest_hmac_key
+        else:
+            self.manifest_hmac_key = manifest_hmac_key.encode("utf-8")
         super().__init__(server_address, handler_cls)
 
 
@@ -207,10 +243,26 @@ class ArtifactRangeHandler(BaseHTTPRequestHandler):
                 self.send_header(key, val)
         self.end_headers()
 
+    def _is_authorized(self) -> bool:
+        expected = self.server.auth_token
+        if expected is None:
+            return True
+        provided = extract_bearer_token(self.headers.get("Authorization"))
+        if provided is None:
+            return False
+        return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
     def _serve(self, *, send_body: bool) -> None:
         range_header = self.headers.get("Range")
         if self.server.request_hook is not None:
             self.server.request_hook(self.command, self.path, range_header)
+
+        if not self._is_authorized():
+            self._send_error_empty(
+                HTTPStatus.UNAUTHORIZED,
+                extra_headers={"WWW-Authenticate": 'Bearer realm="gpumesh-artifacts"'},
+            )
+            return
 
         target, err_status = resolve_artifact_path(self.server.root_dir, self.path)
         if err_status is not None or target is None:
@@ -255,12 +307,22 @@ class ArtifactRangeHandler(BaseHTTPRequestHandler):
 
         content_length = (end - start + 1) if total_size > 0 else 0
 
+        manifest_hmac: Optional[str] = None
+        if self.server.manifest_hmac_key is not None and target.name == "manifest.json":
+            try:
+                manifest_hmac = compute_file_hmac_sha256_hex(target, self.server.manifest_hmac_key)
+            except OSError:
+                self._send_error_empty(HTTPStatus.NOT_FOUND)
+                return
+
         self.send_response(status.value, status.phrase)
         self.send_header("Content-Type", ctype)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("ETag", etag)
         self.send_header("Last-Modified", last_modified)
         self.send_header("Content-Length", str(content_length))
+        if manifest_hmac is not None:
+            self.send_header("X-GPUmesh-Manifest-HMAC", manifest_hmac)
         if status == HTTPStatus.PARTIAL_CONTENT:
             self.send_header("Content-Range", f"bytes {start}-{end}/{total_size}")
         self.end_headers()
@@ -289,6 +351,8 @@ def create_server(
     *,
     quiet: bool = False,
     request_hook: Optional[Callable[[str, str, Optional[str]], None]] = None,
+    auth_token: Optional[str] = None,
+    manifest_hmac_key: Optional[str | bytes] = None,
 ) -> ArtifactHTTPServer:
     return ArtifactHTTPServer(
         (host, port),
@@ -296,6 +360,8 @@ def create_server(
         root_dir=Path(root_dir),
         quiet=quiet,
         request_hook=request_hook,
+        auth_token=auth_token,
+        manifest_hmac_key=manifest_hmac_key,
     )
 
 
@@ -305,6 +371,16 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8080, help="Bind port (default: 8080)")
     parser.add_argument("--quiet", action="store_true", help="Suppress per-request access logs")
+    parser.add_argument(
+        "--auth-token",
+        default=None,
+        help="Optional Bearer token required on all GET/HEAD requests",
+    )
+    parser.add_argument(
+        "--manifest-hmac-key",
+        default=None,
+        help="Optional HMAC-SHA256 secret key used to sign manifest.json responses via X-GPUmesh-Manifest-HMAC",
+    )
     args = parser.parse_args(argv)
 
     root_path = Path(args.root)
@@ -312,9 +388,22 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"error: artifact root directory does not exist: {root_path}", file=sys.stderr)
         return 1
 
-    server = create_server(root_path, host=args.host, port=args.port, quiet=args.quiet)
+    server = create_server(
+        root_path,
+        host=args.host,
+        port=args.port,
+        quiet=args.quiet,
+        auth_token=args.auth_token,
+        manifest_hmac_key=args.manifest_hmac_key,
+    )
     bound_host, bound_port = server.server_address[:2]
-    print(f"GPUmesh artifact server listening on http://{bound_host}:{bound_port} (root={root_path.resolve()})", flush=True)
+    auth_mode = "bearer" if server.auth_token is not None else "open"
+    hmac_mode = "enabled" if server.manifest_hmac_key is not None else "disabled"
+    print(
+        f"GPUmesh artifact server listening on http://{bound_host}:{bound_port} "
+        f"(root={root_path.resolve()}, auth={auth_mode}, manifest_hmac={hmac_mode})",
+        flush=True,
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <utility>
 
+#include "gpumesh/peer_auth.hpp"
 #include "gpumesh/wire_protocol.hpp"
 
 namespace gpumesh {
@@ -301,6 +302,14 @@ void WorkerNode::accept_loop() {
 }
 
 void WorkerNode::handle_connection(std::shared_ptr<net::TcpSocket> socket) {
+    if (!config_.peer_auth_secret.empty()) {
+        std::string auth_err;
+        if (!net::perform_server_auth_handshake(*socket, config_.peer_auth_secret, auth_err)) {
+            socket->close();
+            return;
+        }
+    }
+
     while (running_.load(std::memory_order_acquire) && socket->valid()) {
         FrameHeader header{};
         std::vector<uint8_t> payload;
@@ -641,6 +650,13 @@ bool WorkerNode::ensure_next_hop_connected_locked() {
                                                       /*max_retries=*/0,
                                                       /*retry_delay_ms=*/0u);
         if (sock.valid()) {
+            if (!config_.peer_auth_secret.empty()) {
+                std::string auth_err;
+                if (!net::perform_client_auth_handshake(sock, config_.peer_auth_secret, auth_err)) {
+                    sock.close();
+                    return false;
+                }
+            }
             next_hop_socket_ = std::move(sock);
             return true;
         }

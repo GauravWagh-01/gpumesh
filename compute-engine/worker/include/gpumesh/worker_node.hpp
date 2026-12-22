@@ -36,6 +36,7 @@ struct WorkerNodeConfig {
     ShardAssignment shard{};
     SessionConfig default_session_config{};
     uint32_t socket_timeout_ms = 5000;
+    std::string peer_auth_secret{};
     TokenEventCallback on_token_event{};
     SessionFinishedCallback on_session_finished{};
 };

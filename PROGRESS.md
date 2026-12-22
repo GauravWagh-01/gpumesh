@@ -1,6 +1,6 @@
 # GPUmesh Development Progress (v1.2-frozen)
 
-**Current Milestone:** Milestone 4 — COMPLETE; Milestone 5 (Spring Boot / PostgreSQL / WinUI 3 Packaging) & Milestone 6 Prep
+**Current Milestone:** Milestone 6 (Physical Network Workers & Security) — CORE COMPLETE; Milestone 7 (Optimization) Next
 **Repository:** `D:/GPU Project/GPUmesh` (`https://github.com/GauravWagh-01/gpumesh`, branch `main`)
 **Schedule:** `CRON_TZ=Asia/Kolkata 0 6,11,16,21 * * *`
 
@@ -66,10 +66,11 @@
 - [ ] Spring Boot REST/WebSocket/gRPC server wiring & Flyway/PostgreSQL integration (requires pinned deps + `psql`)
 - [ ] WinUI 3 Windows App SDK native packaging (`GPUMESH_WINUI` build; requires WindowsAppSDK NuGet restore)
 
-## Milestone 6: Physical Network Workers
-- [ ] Remote worker registration & health monitoring
-- [ ] Authenticated / TLS P2P communication & manifest authentication
-- [ ] Multi-PC LAN inference validation
+## Milestone 6: Physical Network Workers — CORE COMPLETE
+- [x] Remote worker registration, bearer auth & stale-heartbeat health monitoring (`ControlPlaneAuth`, `POST /api/v1/workers/sweep-stale`, `GET /api/v1/sessions`, `POST /api/v1/manifests/sign`, `RemoteWorkerSecurityTest`)
+- [x] Authenticated P2P communication & manifest authentication (`peer_auth.hpp/.cpp` HMAC-SHA256 mutual challenge-response handshake, optional `WorkerNodeConfig::peer_auth_secret`, `test_peer_auth.cpp`; `artifact_server.py` `--auth-token` / `--manifest-hmac-key` + `test_artifact_auth.py`)
+- [x] Multi-PC LAN validation runbook (`docs/security/M6_REMOTE_WORKERS.md`)
+- [ ] Live multi-PC LAN inference validation (requires second physical PC on LAN) & native TLS termination for untrusted networks
 
 ## Milestone 7: Optimization
 - [ ] TCP & serialization tuning
@@ -77,6 +78,20 @@
 - [ ] Resource-aware scheduling & benchmarks
 
 ## Latest Run Log
+### 2026-12-23 — Milestone 6 Security, Authenticated P2P & Remote Worker Monitoring
+- **C++20 P2P Mutual Auth (`compute-engine/synchronization/`, `compute-engine/worker/`)**:
+  - Added zero-dependency RFC 2104 HMAC-SHA256, `constant_time_equal`, CSPRNG `generate_random_nonce()` (`BCryptGenRandom` on Windows), and `GPMA` mutual challenge-response handshake (`peer_auth.hpp/.cpp`).
+  - Wired optional `WorkerNodeConfig::peer_auth_secret` into `WorkerNode` (100% backward compatible when empty).
+  - Added `tests/unit/test_peer_auth.cpp` (RFC 4231 vectors, wrong/forged secret rejection, authenticated 4-worker P2P ring). Fast CTest: **9/9 PASSED** (0.61s).
+- **Java 25 Control Plane Security (`backend/gpumesh-server/`)**:
+  - Added `ControlPlaneAuth` (HMAC-SHA256 manifest sign/verify, constant-time bearer check, `AuthConfig`), optional bearer auth on `CoordinatorHttpServer` (keeping `GET /api/v1/health` open), `JobOrchestrator.sweepStaleWorkers` & `listSessions`, plus `POST /api/v1/workers/sweep-stale`, `GET /api/v1/sessions`, and `POST /api/v1/manifests/sign`.
+  - Java 25 (`-Xlint:all -Werror`): `ControlPlaneSelfTest` **14/14**, `HttpControlPlaneSelfTest` **9/9**, `TokenizerControlPlaneTest` **3/3**, `RemoteWorkerSecurityTest` **7/7 PASSED**.
+- **Artifact Auth & LAN Runbook (`infrastructure/scripts/`, `docs/security/`)**:
+  - Added optional `--auth-token` (`401` + `WWW-Authenticate`) and `--manifest-hmac-key` (`X-GPUmesh-Manifest-HMAC` on `GET`/`HEAD`/`206`) to `artifact_server.py`.
+  - Added `tests/integration/test_artifact_auth.py` (**4/4 PASSED**); `test_artifact_range_cache.py` (**7/7 PASSED**); `validate_specs.py` (**5/5 PASSED**).
+  - Added 2-PC LAN validation & firewall runbook (`docs/security/M6_REMOTE_WORKERS.md`).
+- Next slice: Milestone 7 (TCP & buffer-reuse tuning, resource-aware scheduling, and performance benchmarks) — or live 2-PC LAN validation when a second PC is available.
+
 ### 2026-12-22 — Milestone 4 Complete & Milestone 5 Tokenizer Sidecar + Desktop Agent/App
 - **C++20 / Live `llama.cpp` Recovery (`tests/simulation/test_llama_cpp_recovery.cpp`)**:
   - Validated live ADR-010 session recovery across real `WorkerNode` P2P TCP pipelines on `Llama-3.2-1B-Instruct-Q4_K_M.gguf`: `pipe-v1` (`FIRST 0..3 → MIDDLE 4..7 → MIDDLE 8..11 → LAST 12..15`) emitted 2 tokens (`12366 13`) before simulated mid-decode failure on `w3`; `SessionCoordinator` transitioned `RECOVERY_REQUIRED` → `ALLOCATING` (`begin_recovery`) onto `pipe-v2` with different layer boundaries (`FIRST 0..4 → MIDDLE 5..10 → LAST 11..15`), replayed `prompt + committed_tokens`, and resumed decode to exact token-for-token parity (`12366 13 578 6864 315 9822`, `" Paris. The capital of France"`) with `SINGLE`.

@@ -14,6 +14,8 @@ import com.gpumesh.model.DomainTypes.WorkerMetrics;
 import com.gpumesh.model.DomainTypes.WorkerSnapshot;
 import com.gpumesh.model.DomainTypes.WorkerState;
 import com.gpumesh.scheduler.PipelineScheduler.InsufficientVramException;
+import com.gpumesh.security.ControlPlaneAuth;
+import com.gpumesh.security.ControlPlaneAuth.AuthConfig;
 import com.gpumesh.telemetry.TelemetryHub.ClusterSummary;
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
@@ -26,6 +28,7 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
@@ -64,16 +67,27 @@ public final class CoordinatorHttpServer {
     private static final long DEFAULT_KV_BYTES = 256L * 1024L * 1024L;
     private static final int DEFAULT_MAX_TOKENS = 256;
     private static final int DEFAULT_P2P_PORT = 5000;
+    private static final long DEFAULT_SWEEP_MAX_AGE_MS = 15_000L;
 
     private final JobOrchestrator orchestrator;
     private final String bindHost;
     private final int requestedPort;
+    private final AuthConfig authConfig;
     private final AtomicBoolean running = new AtomicBoolean(false);
 
     private volatile HttpServer server;
     private volatile ExecutorService executor;
 
     public CoordinatorHttpServer(JobOrchestrator orchestrator, String bindHost, int port) {
+        this(orchestrator, bindHost, port, null);
+    }
+
+    public CoordinatorHttpServer(
+            JobOrchestrator orchestrator,
+            String bindHost,
+            int port,
+            AuthConfig authConfig
+    ) {
         this.orchestrator = Objects.requireNonNull(orchestrator, "orchestrator must not be null");
         if (bindHost == null || bindHost.isBlank()) {
             throw new IllegalArgumentException("bindHost must not be null or blank");
@@ -83,6 +97,7 @@ public final class CoordinatorHttpServer {
         }
         this.bindHost = bindHost;
         this.requestedPort = port;
+        this.authConfig = authConfig != null ? authConfig : AuthConfig.disabled();
     }
 
     public JobOrchestrator orchestrator() {
@@ -147,6 +162,15 @@ public final class CoordinatorHttpServer {
                 return;
             }
 
+            if (path.startsWith("/api/v1/") && authConfig.isBearerAuthEnabled()) {
+                String authHeader = exchange.getRequestHeaders().getFirst("Authorization");
+                String token = ControlPlaneAuth.extractBearerToken(authHeader);
+                if (token == null || !ControlPlaneAuth.constantTimeEquals(token, authConfig.bearerToken())) {
+                    sendJson(exchange, 401, "{\"error\":\"unauthorized\"}");
+                    return;
+                }
+            }
+
             if ("/api/v1/workers".equals(path)) {
                 if (!"GET".equals(method)) {
                     sendMethodNotAllowed(exchange, "GET");
@@ -162,6 +186,33 @@ public final class CoordinatorHttpServer {
                     return;
                 }
                 handleRegisterWorker(exchange);
+                return;
+            }
+
+            if ("/api/v1/workers/sweep-stale".equals(path)) {
+                if (!"POST".equals(method)) {
+                    sendMethodNotAllowed(exchange, "POST");
+                    return;
+                }
+                handleSweepStaleWorkers(exchange);
+                return;
+            }
+
+            if ("/api/v1/sessions".equals(path)) {
+                if (!"GET".equals(method)) {
+                    sendMethodNotAllowed(exchange, "GET");
+                    return;
+                }
+                handleListSessions(exchange);
+                return;
+            }
+
+            if ("/api/v1/manifests/sign".equals(path)) {
+                if (!"POST".equals(method)) {
+                    sendMethodNotAllowed(exchange, "POST");
+                    return;
+                }
+                handleSignManifest(exchange);
                 return;
             }
 
@@ -399,17 +450,83 @@ public final class CoordinatorHttpServer {
         sendJson(exchange, 200, w.toString());
     }
 
+    private void handleSweepStaleWorkers(HttpExchange exchange) throws IOException {
+        String raw = readBodyUtf8(exchange);
+        Map<String, Object> body = raw.isBlank() ? Map.of() : requireJsonObject(raw);
+        long maxAgeMs = optionalLong(body, "maxAgeMs", DEFAULT_SWEEP_MAX_AGE_MS);
+        if (maxAgeMs < 0L) {
+            throw new IllegalArgumentException("Field 'maxAgeMs' must be >= 0");
+        }
+        List<String> staleWorkers = orchestrator.sweepStaleWorkers(Duration.ofMillis(maxAgeMs), Instant.now());
+
+        JsonWriter w = new JsonWriter();
+        w.beginObject();
+        w.fieldRaw("staleWorkers", serializeStringArray(staleWorkers));
+        w.field("count", staleWorkers.size());
+        w.endObject();
+        sendJson(exchange, 200, w.toString());
+    }
+
+    private void handleListSessions(HttpExchange exchange) throws IOException {
+        List<SessionSummaryView> sessions = orchestrator.listSessions();
+        JsonWriter w = new JsonWriter();
+        w.beginObject();
+        w.fieldRaw("sessions", serializeSessionsArray(sessions));
+        w.endObject();
+        sendJson(exchange, 200, w.toString());
+    }
+
+    private void handleSignManifest(HttpExchange exchange) throws IOException {
+        if (!authConfig.isManifestSigningEnabled()) {
+            sendError(exchange, 503, "SIGNING_DISABLED", "Manifest HMAC key is not configured");
+            return;
+        }
+        String raw = readBodyUtf8(exchange);
+        if (raw.isBlank()) {
+            throw new IllegalArgumentException("Request body must not be blank");
+        }
+        byte[] payloadBytes;
+        Object parsed = tryParseJson(raw);
+        if (parsed instanceof Map<?, ?> map && map.get("manifest") instanceof String manifestStr) {
+            payloadBytes = manifestStr.getBytes(StandardCharsets.UTF_8);
+        } else {
+            payloadBytes = raw.getBytes(StandardCharsets.UTF_8);
+        }
+        byte[] keyBytes = authConfig.manifestHmacKey().getBytes(StandardCharsets.UTF_8);
+        String hmacHex = ControlPlaneAuth.signManifest(keyBytes, payloadBytes);
+
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .field("hmacSha256", hmacHex)
+                .field("algorithm", "HMAC-SHA256")
+                .endObject();
+        sendJson(exchange, 200, w.toString());
+    }
+
     private void handleSessionSummary(HttpExchange exchange, String sessionId) throws IOException {
         Optional<SessionSummaryView> summaryOpt = orchestrator.getSessionSummaryView(sessionId);
         if (summaryOpt.isEmpty()) {
             sendError(exchange, 404, "NOT_FOUND", "Unknown session: " + sessionId);
             return;
         }
-        SessionSummaryView view = summaryOpt.get();
+        JsonWriter w = new JsonWriter();
+        writeSessionSummaryJson(w, summaryOpt.get());
+        sendJson(exchange, 200, w.toString());
+    }
+
+    private static String serializeSessionsArray(List<SessionSummaryView> sessions) {
+        JsonWriter w = new JsonWriter();
+        w.beginArray();
+        for (SessionSummaryView view : sessions) {
+            writeSessionSummaryJson(w, view);
+        }
+        w.endArray();
+        return w.toString();
+    }
+
+    private static void writeSessionSummaryJson(JsonWriter w, SessionSummaryView view) {
         ExecutionSummary s = view.summary();
         String finishReason = s.finishReason() == FinishReason.UNSPECIFIED ? null : s.finishReason().name();
-
-        JsonWriter w = new JsonWriter();
         w.beginObject()
                 .field("sessionId", s.sessionId())
                 .field("jobId", s.jobId())
@@ -427,7 +544,24 @@ public final class CoordinatorHttpServer {
                 .field("startedAtUtc", s.startedAt().toString())
                 .fieldNullable("completedAtUtc", view.terminal() ? s.completedAt().toString() : null)
                 .endObject();
-        sendJson(exchange, 200, w.toString());
+    }
+
+    private static String serializeStringArray(List<String> values) {
+        JsonWriter w = new JsonWriter();
+        w.beginArray();
+        for (String value : values) {
+            w.stringValue(value);
+        }
+        w.endArray();
+        return w.toString();
+    }
+
+    private static Object tryParseJson(String raw) {
+        try {
+            return new JsonParser(raw).parse();
+        } catch (JsonParseException ex) {
+            return null;
+        }
     }
 
     private void handleTelemetryStream(HttpExchange exchange) throws IOException {
@@ -962,6 +1096,13 @@ public final class CoordinatorHttpServer {
 
         JsonWriter endArray() {
             sb.append(']');
+            needsComma = true;
+            return this;
+        }
+
+        JsonWriter stringValue(String value) {
+            commaIfNeeded();
+            writeString(value);
             needsComma = true;
             return this;
         }
