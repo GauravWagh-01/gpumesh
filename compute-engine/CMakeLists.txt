@@ -183,6 +183,7 @@ add_library(gpumesh_daemon_lib STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/daemon/src/process_supervisor.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/daemon/src/node_identity.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/daemon/src/worker_daemon.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/daemon/src/daemon_control.cpp"
 )
 target_include_directories(gpumesh_daemon_lib
     PUBLIC
@@ -257,6 +258,13 @@ if(GPUMESH_BUILD_TESTS)
     target_link_libraries(gpumesh_test_worker_daemon PRIVATE gpumesh_daemon_lib Threads::Threads)
     gpumesh_apply_warnings(gpumesh_test_worker_daemon)
     add_test(NAME gpumesh_test_worker_daemon COMMAND gpumesh_test_worker_daemon)
+
+    add_executable(gpumesh_test_daemon_control
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_daemon_control.cpp"
+    )
+    target_link_libraries(gpumesh_test_daemon_control PRIVATE gpumesh_daemon_lib Threads::Threads)
+    gpumesh_apply_warnings(gpumesh_test_daemon_control)
+    add_test(NAME gpumesh_test_daemon_control COMMAND gpumesh_test_daemon_control)
 
     add_executable(gpumesh_test_mock_backend
         "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_mock_backend.cpp"

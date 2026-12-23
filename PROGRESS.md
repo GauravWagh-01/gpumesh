@@ -85,6 +85,17 @@
 - [ ] **v2-M4 — Continuous Batching & Desktop v2:** `FIRST`-owned `BatchScheduler`, chunked prefill, batched decode, preemption, paged KV, Desktop SQLite history + model selector + live topology
 
 ## Latest Run Log
+### 2026-12-23 — v2-M1 Slice 4: Pipeline Generation Lifecycle & Fencing + C++ Daemon Enroll/Control
+- **Java 25 Pipeline Lifecycle & Generation Fencing (`PipelineLifecycleManager.java`, `V2PipelineLifecycleTest.java`)**:
+  - Implemented `PLANNING -> LOADING -> ACTIVE -> DRAINING -> RELEASED` and `FAILED -> (generation + 1) -> LOADING` (§7.3) with `commandId` idempotency on `beginLoading`, exact-match generation fencing (`staleGenerationDrops()`), atomic two-phase `AllocateSession` (`PREPARE` across all stages -> `COMMIT` within 30s deadline, or `ABORT`), and `(sessionId, turnId, generation)` / `(sessionId, generation)` tombstones (§6.3 rule 3).
+  - `V2PipelineLifecycleTest`: **5/5 PASSED**.
+- **C++20 Daemon Enrollment & Control State (`daemon_control.hpp/.cpp`, `test_daemon_control.cpp`, `CMakeLists.txt`)**:
+  - Implemented `parse_join_json`, `prepare_enrollment` (SPIFFE SAN URI + ECDSA P-256 CSR via `node_identity.hpp`), and `GenerationFencedControlState` (monotonic generation enforcement, `stale_generation_drops()`, bounded FIFO `command_id` idempotency).
+  - `gpumesh_test_daemon_control`: **PASS** (`0` warnings under `-Wall -Wextra -Wpedantic`). C++20 fast CTest (`-E "gpumesh_test_llama_cpp_|gpumesh_test_win_uds"`): **13/13 PASSED** (`1.14s`).
+- **Full Verification**:
+  - Java 25 (`-Xlint:all -Werror`): **10/10 suites, 66/66 PASSED** (incl. `V2PipelineLifecycleTest` **5/5**).
+  - Python: `validate_specs.py` **5/5 PASS**, `test_artifact_range_cache.py` **7/7 PASS**, `test_artifact_auth.py` **4/4 PASS**.
+
 ### 2026-12-23 — v2-M1 Slice 3: HTTP Enrollment/Commit/SSE Replay Wiring & Desktop v2 Catalog + Chat History
 - **Control-Plane v2 HTTP Integration (`CoordinatorHttpServer.java`, `V2ControlPlaneSelfTest.java`)**:
   - Wired `ClusterCertificateAuthority`, `NodeEnrollmentService`, and `TokenCommitManager` into `CoordinatorHttpServer`:
