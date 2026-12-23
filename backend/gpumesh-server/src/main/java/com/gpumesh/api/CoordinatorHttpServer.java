@@ -15,6 +15,10 @@ import com.gpumesh.control.NodeManager.NodeView;
 import com.gpumesh.control.NodeManager.ProtocolVersions;
 import com.gpumesh.control.NodeManager.ResourceSnapshot;
 import com.gpumesh.control.NodeManager.WorkerStatus;
+import com.gpumesh.control.TokenCommitManager;
+import com.gpumesh.control.TokenCommitManager.PublishedTokenEvent;
+import com.gpumesh.control.TokenCommitManager.ReconnectOutcome;
+import com.gpumesh.control.TokenCommitManager.ReconnectPlan;
 import com.gpumesh.model.DomainTypes.ExecutionSummary;
 import com.gpumesh.model.DomainTypes.FinishReason;
 import com.gpumesh.model.DomainTypes.SamplingConfig;
@@ -26,8 +30,13 @@ import com.gpumesh.model.DomainTypes.WorkerState;
 import com.gpumesh.model.ModelCatalogRegistry;
 import com.gpumesh.model.ModelCatalogRegistry.ModelCatalogEntry;
 import com.gpumesh.scheduler.PipelineScheduler.InsufficientVramException;
+import com.gpumesh.security.ClusterCertificateAuthority;
 import com.gpumesh.security.ControlPlaneAuth;
 import com.gpumesh.security.ControlPlaneAuth.AuthConfig;
+import com.gpumesh.security.NodeEnrollmentService;
+import com.gpumesh.security.NodeEnrollmentService.EnrollResult;
+import com.gpumesh.security.NodeEnrollmentService.EnrollmentException;
+import com.gpumesh.security.NodeEnrollmentService.JoinCode;
 import com.gpumesh.telemetry.TelemetryHub.ClusterSummary;
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
@@ -50,7 +59,9 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
@@ -76,6 +87,7 @@ public final class CoordinatorHttpServer {
     private static final int DEFAULT_MAX_TOKENS = 256;
     private static final int DEFAULT_P2P_PORT = 5000;
     private static final long DEFAULT_SWEEP_MAX_AGE_MS = 15_000L;
+    private static final String DEFAULT_CLUSTER_ID = "gpumesh-local";
 
     /** Callback used by {@code POST /api/v1/nodes/enrollment-tokens} to mint one-time join codes. */
     @FunctionalInterface
@@ -114,7 +126,11 @@ public final class CoordinatorHttpServer {
     private volatile NodeManager nodeManager;
     private volatile EnrollmentTokenIssuer enrollmentTokenIssuer;
     private volatile boolean useNodeManagerEnrollmentFallback;
-    private final java.util.concurrent.ConcurrentHashMap<String, String> modelManifests = new java.util.concurrent.ConcurrentHashMap<>();
+    private volatile ClusterCertificateAuthority clusterCa;
+    private volatile NodeEnrollmentService nodeEnrollmentService;
+    private volatile TokenCommitManager tokenCommitManager;
+    private final ConcurrentHashMap<String, String> modelManifests = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, String> messageIdempotencyResponses = new ConcurrentHashMap<>();
 
     private volatile HttpServer server;
     private volatile ExecutorService executor;
@@ -143,6 +159,21 @@ public final class CoordinatorHttpServer {
         this(orchestrator, bindHost, port, authConfig, modelCatalog, nodeManager, null, true);
     }
 
+    public CoordinatorHttpServer(
+            JobOrchestrator orchestrator,
+            String bindHost,
+            int port,
+            AuthConfig authConfig,
+            ModelCatalogRegistry modelCatalog,
+            NodeManager nodeManager,
+            ClusterCertificateAuthority clusterCa,
+            NodeEnrollmentService nodeEnrollmentService,
+            TokenCommitManager tokenCommitManager
+    ) {
+        this(orchestrator, bindHost, port, authConfig, modelCatalog, nodeManager, null, true,
+                clusterCa, nodeEnrollmentService, tokenCommitManager);
+    }
+
     private CoordinatorHttpServer(
             JobOrchestrator orchestrator,
             String bindHost,
@@ -152,6 +183,23 @@ public final class CoordinatorHttpServer {
             NodeManager nodeManager,
             EnrollmentTokenIssuer enrollmentTokenIssuer,
             boolean useNodeManagerEnrollmentFallback
+    ) {
+        this(orchestrator, bindHost, port, authConfig, modelCatalog, nodeManager,
+                enrollmentTokenIssuer, useNodeManagerEnrollmentFallback, null, null, null);
+    }
+
+    private CoordinatorHttpServer(
+            JobOrchestrator orchestrator,
+            String bindHost,
+            int port,
+            AuthConfig authConfig,
+            ModelCatalogRegistry modelCatalog,
+            NodeManager nodeManager,
+            EnrollmentTokenIssuer enrollmentTokenIssuer,
+            boolean useNodeManagerEnrollmentFallback,
+            ClusterCertificateAuthority clusterCa,
+            NodeEnrollmentService nodeEnrollmentService,
+            TokenCommitManager tokenCommitManager
     ) {
         this.orchestrator = Objects.requireNonNull(orchestrator, "orchestrator must not be null");
         if (bindHost == null || bindHost.isBlank()) {
@@ -167,6 +215,15 @@ public final class CoordinatorHttpServer {
         this.nodeManager = nodeManager != null ? nodeManager : new NodeManager();
         this.enrollmentTokenIssuer = enrollmentTokenIssuer;
         this.useNodeManagerEnrollmentFallback = useNodeManagerEnrollmentFallback;
+        this.clusterCa = clusterCa != null ? clusterCa : ClusterCertificateAuthority.createSelfSigned("gpumesh-ca");
+        this.nodeEnrollmentService = nodeEnrollmentService != null
+                ? nodeEnrollmentService
+                : new NodeEnrollmentService(this.clusterCa, DEFAULT_CLUSTER_ID, bindHost + ":" + requestedPort);
+        this.tokenCommitManager = tokenCommitManager != null
+                ? tokenCommitManager
+                : new TokenCommitManager(
+                        (_, _) -> {},
+                        (_, _, _, _, _) -> {});
     }
 
     public JobOrchestrator orchestrator() {
@@ -179,6 +236,30 @@ public final class CoordinatorHttpServer {
 
     public NodeManager nodeManager() {
         return nodeManager;
+    }
+
+    public ClusterCertificateAuthority clusterCa() {
+        return clusterCa;
+    }
+
+    public NodeEnrollmentService nodeEnrollmentService() {
+        return nodeEnrollmentService;
+    }
+
+    public TokenCommitManager tokenCommitManager() {
+        return tokenCommitManager;
+    }
+
+    public void setTokenCommitManager(TokenCommitManager tokenCommitManager) {
+        this.tokenCommitManager = Objects.requireNonNull(tokenCommitManager, "tokenCommitManager must not be null");
+    }
+
+    public void setNodeEnrollmentService(
+            ClusterCertificateAuthority clusterCa,
+            NodeEnrollmentService nodeEnrollmentService
+    ) {
+        this.clusterCa = Objects.requireNonNull(clusterCa, "clusterCa must not be null");
+        this.nodeEnrollmentService = Objects.requireNonNull(nodeEnrollmentService, "nodeEnrollmentService must not be null");
     }
 
     public synchronized void start() throws IOException {
@@ -361,6 +442,16 @@ public final class CoordinatorHttpServer {
                 return;
             }
 
+            String messagesSessionId = matchSingleSegment(path, "/api/v1/sessions/", "/messages");
+            if (messagesSessionId != null) {
+                if (!"POST".equals(method)) {
+                    sendMethodNotAllowed(exchange, "POST");
+                    return;
+                }
+                handleSessionMessage(exchange, messagesSessionId);
+                return;
+            }
+
             String sessionId = matchSingleSegment(path, "/api/v1/sessions/", "");
             if (sessionId != null) {
                 if (!"GET".equals(method)) {
@@ -422,6 +513,15 @@ public final class CoordinatorHttpServer {
                 return;
             }
 
+            if ("/api/v1/nodes/enroll".equals(path)) {
+                if (!"POST".equals(method)) {
+                    sendMethodNotAllowed(exchange, "POST");
+                    return;
+                }
+                handleEnrollNode(exchange);
+                return;
+            }
+
             String drainNodeId = matchSingleSegment(path, "/api/v1/nodes/", "/drain");
             if (drainNodeId != null) {
                 if (!"POST".equals(method)) {
@@ -463,6 +563,15 @@ public final class CoordinatorHttpServer {
             }
 
             sendError(exchange, 404, "NOT_FOUND", "Unknown path: " + path);
+        } catch (EnrollmentException ex) {
+            int status = switch (ex.errorCode()) {
+                case INVALID_TOKEN, TOKEN_EXPIRED, INVALID_CA_FINGERPRINT -> 401;
+                case TOKEN_ALREADY_USED, PERMISSION_DENIED -> 403;
+                case INVALID_CSR -> 400;
+                case RATE_LIMITED -> 429;
+                case NOT_FOUND -> 404;
+            };
+            sendError(exchange, status, ex.errorCode().name(), ex.getMessage());
         } catch (InsufficientVramException ex) {
             sendError(exchange, 503, "INSUFFICIENT_VRAM", ex.getMessage());
         } catch (NoSuchElementException ex) {
@@ -824,30 +933,64 @@ public final class CoordinatorHttpServer {
             w.beginObject()
                     .field("coordinatorAddress", payload.coordinatorAddress())
                     .field("token", payload.token())
+                    .field("joinToken", payload.token())
                     .field("caFingerprintSha256", payload.caFingerprintSha256())
+                    .field("clusterId", DEFAULT_CLUSTER_ID)
                     .field("expiresAt", payload.expiresAt().toString())
+                    .field("expiresAtUtc", payload.expiresAt().toString())
                     .endObject();
             sendJson(exchange, 201, w.toString());
             return;
         }
+        String raw = readBodyUtf8(exchange);
+        Map<String, Object> body = raw.isBlank() ? Map.of() : requireJsonObject(raw);
+        String createdBy = optionalString(body, "createdBy");
+        if (createdBy == null || createdBy.isBlank()) {
+            createdBy = "coordinator";
+        }
+        long ttlSeconds = optionalLong(body, "ttlSeconds", NodeEnrollmentService.DEFAULT_TOKEN_TTL.toSeconds());
+        JoinCode joinCode = nodeEnrollmentService.mintEnrollmentToken(createdBy, Duration.ofSeconds(ttlSeconds));
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .field("coordinatorAddress", joinCode.coordinatorAddress())
+                .field("token", joinCode.token())
+                .field("joinToken", joinCode.token())
+                .field("caFingerprintSha256", joinCode.caFingerprintSha256())
+                .field("clusterId", DEFAULT_CLUSTER_ID)
+                .field("expiresAt", joinCode.expiresAt().toString())
+                .field("expiresAtUtc", joinCode.expiresAt().toString());
         if (useNodeManagerEnrollmentFallback) {
-            String raw = readBodyUtf8(exchange);
-            Map<String, Object> body = raw.isBlank() ? Map.of() : requireJsonObject(raw);
-            String createdBy = optionalString(body, "createdBy");
-            long ttlSeconds = optionalLong(body, "ttlSeconds", NodeManager.DEFAULT_ENROLLMENT_TTL.toSeconds());
             EnrollmentTokenResult issued = nodeManager.createEnrollmentToken(createdBy, Duration.ofSeconds(ttlSeconds));
-            JsonWriter w = new JsonWriter();
-            w.beginObject()
-                    .field("tokenId", issued.tokenId())
-                    .field("secret", issued.rawSecret())
+            w.field("tokenId", issued.tokenId())
+                    .field("secret", joinCode.token())
                     .field("createdBy", issued.createdBy())
-                    .field("createdAtUtc", issued.createdAt().toString())
-                    .field("expiresAtUtc", issued.expiresAt().toString())
-                    .endObject();
-            sendJson(exchange, 201, w.toString());
-            return;
+                    .field("createdAtUtc", issued.createdAt().toString());
         }
-        sendError(exchange, 501, "NOT_IMPLEMENTED", "Enrollment token issuer is not configured");
+        w.endObject();
+        sendJson(exchange, 201, w.toString());
+    }
+
+    private void handleEnrollNode(HttpExchange exchange) throws IOException {
+        Map<String, Object> body = requireJsonObject(readBodyUtf8(exchange));
+        String token = requireString(body, "token");
+        String csrPem = requireString(body, "csrPem");
+        String nodeName = requireString(body, "nodeName");
+        String platform = requireString(body, "platform");
+        String caFingerprint = optionalString(body, "caFingerprintSha256");
+        if (caFingerprint == null || caFingerprint.isBlank()) {
+            caFingerprint = clusterCa.caFingerprintSha256();
+        }
+        EnrollResult result = nodeEnrollmentService.enroll(token, nodeName, platform, csrPem, caFingerprint);
+        nodeManager.enrollNode(result.nodeId(), nodeName, platform);
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .field("nodeId", result.nodeId())
+                .field("certificatePem", result.clientCertPem())
+                .field("caCertificatePem", result.caCertPem())
+                .field("serial", result.serial())
+                .field("expiresAtUtc", result.notAfter().toString())
+                .endObject();
+        sendJson(exchange, 200, w.toString());
     }
 
     private void handleDrainNode(HttpExchange exchange, String nodeId) throws IOException {
@@ -870,6 +1013,7 @@ public final class CoordinatorHttpServer {
 
     private void handleRevokeNode(HttpExchange exchange, String nodeId) throws IOException {
         NodeView updated = nodeManager.revokeNode(nodeId);
+        nodeEnrollmentService.revokeNode(nodeId);
         JsonWriter w = new JsonWriter();
         writeNodeJson(w, updated, null);
         sendJson(exchange, 200, w.toString());
@@ -1206,9 +1350,129 @@ public final class CoordinatorHttpServer {
         }
     }
 
+    private void handleSessionMessage(HttpExchange exchange, String sessionId) throws IOException {
+        String idempotencyKey = exchange.getRequestHeaders().getFirst("Idempotency-Key");
+        if (idempotencyKey == null || idempotencyKey.isBlank()) {
+            throw new IllegalArgumentException("Idempotency-Key header is required");
+        }
+        Map<String, Object> body = requireJsonObject(readBodyUtf8(exchange));
+        String prompt = requireString(body, "prompt");
+        String requestedTurnId = optionalString(body, "turnId");
+
+        String dedupKey = sessionId + "\0" + idempotencyKey.trim();
+        String existingJson = messageIdempotencyResponses.get(dedupKey);
+        if (existingJson != null) {
+            sendJson(exchange, 202, existingJson);
+            return;
+        }
+
+        String turnId = (requestedTurnId != null && !requestedTurnId.isBlank())
+                ? requestedTurnId
+                : "turn-" + UUID.randomUUID();
+        ensureTokenCommitSession(sessionId);
+        long nextTokenIndex = tokenCommitManager.startTurn(sessionId, turnId);
+
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .field("sessionId", sessionId)
+                .field("turnId", turnId)
+                .field("status", "ACCEPTED")
+                .field("nextTokenIndex", nextTokenIndex)
+                .field("promptLength", prompt.length())
+                .endObject();
+        String responseJson = w.toString();
+        String raced = messageIdempotencyResponses.putIfAbsent(dedupKey, responseJson);
+        sendJson(exchange, 202, raced != null ? raced : responseJson);
+    }
+
+    private boolean isTrackedByTokenCommitManager(String sessionId) {
+        try {
+            tokenCommitManager.snapshot(sessionId);
+            return true;
+        } catch (IllegalArgumentException ex) {
+            return false;
+        }
+    }
+
+    private void ensureTokenCommitSession(String sessionId) {
+        if (!isTrackedByTokenCommitManager(sessionId)) {
+            try {
+                tokenCommitManager.createSession(sessionId, 1L);
+            } catch (IllegalStateException ignored) {
+                // Created concurrently.
+            }
+        }
+    }
+
     private void handleSessionStream(HttpExchange exchange, String sessionId) throws IOException {
-        if (orchestrator.getSessionState(sessionId).isEmpty()) {
+        boolean trackedByOrchestrator = orchestrator.getSessionState(sessionId).isPresent();
+        boolean trackedByTokenCommit = isTrackedByTokenCommitManager(sessionId);
+        if (!trackedByOrchestrator && !trackedByTokenCommit) {
             sendError(exchange, 404, "NOT_FOUND", "Unknown session: " + sessionId);
+            return;
+        }
+
+        String lastEventId = exchange.getRequestHeaders().getFirst("Last-Event-ID");
+        if (trackedByTokenCommit && lastEventId != null && !lastEventId.isBlank()) {
+            ReconnectPlan plan = tokenCommitManager.resolveReconnect(sessionId, lastEventId);
+            Headers headers = exchange.getResponseHeaders();
+            headers.set("Content-Type", SSE_CONTENT_TYPE);
+            headers.set("Cache-Control", "no-cache");
+            headers.set("Connection", "keep-alive");
+            exchange.sendResponseHeaders(200, 0);
+
+            try (OutputStream out = exchange.getResponseBody()) {
+                if (plan.outcome() == ReconnectOutcome.RESUME_GAP) {
+                    JsonWriter resetJson = new JsonWriter();
+                    resetJson.beginObject()
+                            .field("turnId", plan.currentTurnId() == null ? "" : plan.currentTurnId())
+                            .field("reason", "RESUME_GAP")
+                            .endObject();
+                    writeSseEvent(out, "reset", null, resetJson.toString());
+                    return;
+                }
+                for (PublishedTokenEvent ev : plan.replayEvents()) {
+                    JsonWriter evJson = new JsonWriter();
+                    evJson.beginObject()
+                            .field("sessionId", ev.sessionId())
+                            .field("turnId", ev.turnId())
+                            .field("tokenIndex", ev.tokenIndex())
+                            .field("text", ev.text())
+                            .field("token", ev.text())
+                            .endObject();
+                    writeSseEvent(out, null, ev.sessionId() + ":" + ev.tokenIndex(), evJson.toString());
+                }
+                if (trackedByOrchestrator && !plan.turnFinished()) {
+                    streamLiveOrchestratorTokens(out, sessionId);
+                }
+            } catch (IOException | InterruptedException ex) {
+                if (ex instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            return;
+        }
+
+        if (!trackedByOrchestrator) {
+            ReconnectPlan plan = tokenCommitManager.resolveReconnect(sessionId, sessionId + ":0");
+            Headers headers = exchange.getResponseHeaders();
+            headers.set("Content-Type", SSE_CONTENT_TYPE);
+            headers.set("Cache-Control", "no-cache");
+            headers.set("Connection", "keep-alive");
+            exchange.sendResponseHeaders(200, 0);
+            try (OutputStream out = exchange.getResponseBody()) {
+                for (PublishedTokenEvent ev : plan.replayEvents()) {
+                    JsonWriter evJson = new JsonWriter();
+                    evJson.beginObject()
+                            .field("sessionId", ev.sessionId())
+                            .field("turnId", ev.turnId())
+                            .field("tokenIndex", ev.tokenIndex())
+                            .field("text", ev.text())
+                            .field("token", ev.text())
+                            .endObject();
+                    writeSseEvent(out, null, ev.sessionId() + ":" + ev.tokenIndex(), evJson.toString());
+                }
+            }
             return;
         }
 
@@ -1218,13 +1482,24 @@ public final class CoordinatorHttpServer {
         headers.set("Connection", "keep-alive");
         exchange.sendResponseHeaders(200, 0);
 
+        try (OutputStream out = exchange.getResponseBody()) {
+            streamLiveOrchestratorTokens(out, sessionId);
+        } catch (IOException | InterruptedException ex) {
+            if (ex instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private void streamLiveOrchestratorTokens(OutputStream out, String sessionId)
+            throws IOException, InterruptedException {
         BlockingQueue<String> queue = new LinkedBlockingQueue<>(SSE_QUEUE_CAPACITY);
         AutoCloseable sub = orchestrator.subscribeTokens(
                 sessionId,
                 chunk -> enqueueBounded(queue, serializeTokenChunk(chunk)),
                 () -> enqueueBounded(queue, SSE_CLOSE_SENTINEL));
 
-        try (OutputStream out = exchange.getResponseBody()) {
+        try {
             while (running.get() && !Thread.currentThread().isInterrupted()) {
                 String item = queue.poll(500, TimeUnit.MILLISECONDS);
                 if (item == null) {
@@ -1234,10 +1509,6 @@ public final class CoordinatorHttpServer {
                     break;
                 }
                 writeSseFrame(out, item);
-            }
-        } catch (IOException | InterruptedException ex) {
-            if (ex instanceof InterruptedException) {
-                Thread.currentThread().interrupt();
             }
         } finally {
             closeQuietly(sub);
@@ -1456,6 +1727,19 @@ public final class CoordinatorHttpServer {
     private static void writeSseFrame(OutputStream out, String jsonPayload) throws IOException {
         byte[] bytes = ("data: " + jsonPayload + "\n\n").getBytes(StandardCharsets.UTF_8);
         out.write(bytes);
+        out.flush();
+    }
+
+    private static void writeSseEvent(OutputStream out, String eventName, String id, String jsonPayload) throws IOException {
+        StringBuilder sb = new StringBuilder();
+        if (eventName != null && !eventName.isBlank()) {
+            sb.append("event: ").append(eventName).append('\n');
+        }
+        if (id != null && !id.isBlank()) {
+            sb.append("id: ").append(id).append('\n');
+        }
+        sb.append("data: ").append(jsonPayload).append("\n\n");
+        out.write(sb.toString().getBytes(StandardCharsets.UTF_8));
         out.flush();
     }
 

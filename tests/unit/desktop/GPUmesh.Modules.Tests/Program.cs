@@ -19,6 +19,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("JsonFileSettingsStore_RoundTripSaveAndLoad", TestSettingsRoundTrip),
     ("JsonFileSettingsStore_MissingFile_ReturnsDefaults", TestSettingsMissingFileDefaults),
     ("JsonFileSettingsStore_AtomicSave_LeavesNoTmpFiles", TestSettingsAtomicNoTmp),
+    ("JsonChatHistoryStore_RoundTripSortAndDelete", TestChatHistoryStoreRoundTripSortAndDelete),
     ("ArtifactIntegrity_FipsAbcVector_MatchesExpected", () => Task.Run(TestArtifactIntegrityFipsVector)),
     ("ArtifactIntegrity_Verify_CaseInsensitiveAndRejectsTamperAndBadHex", () => Task.Run(TestArtifactIntegrityVerifyCases)),
     ("HmacManifestVerifier_ValidTamperedAndWrongKey", () => Task.Run(TestHmacManifestVerifier)),
@@ -293,6 +294,101 @@ static async Task TestSettingsAtomicNoTmp()
             Directory.Delete(tempDir, recursive: true);
         }
     }
+}
+
+static async Task TestChatHistoryStoreRoundTripSortAndDelete()
+{
+    var tempDir = Path.Combine(Path.GetTempPath(), $"gpumesh-chathistory-{Guid.NewGuid():N}");
+    try
+    {
+        var store = new JsonChatHistoryStore(tempDir);
+
+        // Missing directory returns empty list without creating it
+        var initial = await store.ListThreadsAsync();
+        AssertEqual(0, initial.Count, "Initial empty thread list");
+        Assert(!Directory.Exists(tempDir), "ListThreadsAsync must not create missing directory");
+
+        var t0 = new DateTimeOffset(2026, 12, 23, 8, 0, 0, TimeSpan.Zero);
+        var older = new ChatThreadRecord(
+            ThreadId: "thread-older",
+            Title: "Older Chat",
+            ModelId: "llama-3.2-3b",
+            CreatedAtUtc: t0,
+            UpdatedAtUtc: t0.AddMinutes(5),
+            Messages: [new ChatMessageRecord("user", "hi", t0)]);
+
+        var newer = new ChatThreadRecord(
+            ThreadId: "thread-newer",
+            Title: "Newer Chat",
+            ModelId: "qwen2.5-7b",
+            CreatedAtUtc: t0.AddMinutes(10),
+            UpdatedAtUtc: t0.AddMinutes(20),
+            Messages:
+            [
+                new ChatMessageRecord("user", "hello", t0.AddMinutes(10)),
+                new ChatMessageRecord("assistant", "world", t0.AddMinutes(11), FinishReason: "EOS_TOKEN")
+            ]);
+
+        await store.SaveThreadAsync(older);
+        await store.SaveThreadAsync(newer);
+
+        // No .tmp files left behind
+        var files = Directory.GetFiles(tempDir);
+        AssertEqual(2, files.Length, "Two thread json files expected");
+        Assert(!files.Any(f => f.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase)), "No leftover .tmp files");
+
+        // ListThreadsAsync sorted newest-first by UpdatedAtUtc
+        var listed = await store.ListThreadsAsync();
+        AssertEqual(2, listed.Count, "Listed thread count");
+        AssertEqual("thread-newer", listed[0].ThreadId, "Newest thread should be first");
+        AssertEqual("thread-older", listed[1].ThreadId, "Older thread should be second");
+
+        // LoadThreadAsync round-trip
+        var loaded = await store.LoadThreadAsync("thread-newer");
+        Assert(loaded is not null, "Loaded thread should not be null");
+        AssertEqual(newer.Title, loaded!.Title, "Loaded title");
+        AssertEqual(newer.ModelId, loaded.ModelId, "Loaded modelId");
+        AssertEqual(2, loaded.Messages.Count, "Loaded message count");
+        AssertEqual("EOS_TOKEN", loaded.Messages[1].FinishReason, "Loaded finishReason");
+
+        var missing = await store.LoadThreadAsync("does-not-exist");
+        Assert(missing is null, "Missing thread should return null");
+
+        // DeleteThreadAsync removes thread
+        await store.DeleteThreadAsync("thread-older");
+        var afterDelete = await store.ListThreadsAsync();
+        AssertEqual(1, afterDelete.Count, "Remaining thread count after delete");
+        AssertEqual("thread-newer", afterDelete[0].ThreadId, "Remaining thread ID");
+
+        // Path traversal rejection across Load, Save, Delete
+        foreach (var badId in new[] { "../escape", "..\\escape", "sub/thread", "sub\\thread", "..", ".", "a..b", " " })
+        {
+            await AssertThrowsArgumentAsync(() => store.LoadThreadAsync(badId), $"LoadThreadAsync({badId})");
+            await AssertThrowsArgumentAsync(() => store.DeleteThreadAsync(badId), $"DeleteThreadAsync({badId})");
+            await AssertThrowsArgumentAsync(() => store.SaveThreadAsync(newer with { ThreadId = badId }), $"SaveThreadAsync({badId})");
+        }
+    }
+    finally
+    {
+        if (Directory.Exists(tempDir))
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+}
+
+static async Task AssertThrowsArgumentAsync(Func<Task> action, string label)
+{
+    try
+    {
+        await action();
+    }
+    catch (ArgumentException)
+    {
+        return;
+    }
+
+    throw new InvalidOperationException($"{label}: expected ArgumentException, but none was thrown.");
 }
 
 static void TestArtifactIntegrityFipsVector()

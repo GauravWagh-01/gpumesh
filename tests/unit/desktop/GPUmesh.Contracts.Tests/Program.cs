@@ -27,6 +27,7 @@ internal static class Program
             ("CoordinatorBaseAddressValidation", Sync(TestCoordinatorBaseAddressValidation)),
             ("CoordinatorUpdateBaseAddress", TestCoordinatorUpdateBaseAddressAsync),
             ("CoordinatorGetSession", TestCoordinatorGetSessionAsync),
+            ("CoordinatorGetModels", TestCoordinatorGetModelsAsync),
             ("NoTokenizationClassesInNetworkAssembly", Sync(TestNoTokenizationClassesInNetworkAssembly))
         };
 
@@ -470,6 +471,55 @@ internal static class Program
         AssertTrue(missing is null, "GetSession 404 must return null");
 
         await AssertThrowsAsync<ArgumentException>(() => client.GetSessionAsync("   ")).ConfigureAwait(false);
+    }
+
+    private static async Task TestCoordinatorGetModelsAsync()
+    {
+        var registeredAt = new DateTimeOffset(2026, 12, 23, 8, 0, 0, TimeSpan.Zero);
+        var expected = new[]
+        {
+            new ModelCatalogDto(
+                ModelId: "llama-3.2-3b-instruct",
+                ModelVersion: "1.0.0",
+                Architecture: "llama",
+                NumLayers: 28,
+                TiedEmbeddings: true,
+                SizeBytes: 2_147_483_648L,
+                ManifestSha256: "abc123def456",
+                RuntimeMode: "pipeline",
+                RegisteredAtUtc: registeredAt),
+            new ModelCatalogDto(
+                ModelId: "qwen2.5-7b",
+                ModelVersion: "2.1.0",
+                Architecture: "qwen2",
+                NumLayers: 28,
+                TiedEmbeddings: false,
+                SizeBytes: 4_800_000_000L,
+                ManifestSha256: "7890fedcba",
+                RuntimeMode: "single",
+                RegisteredAtUtc: registeredAt.AddMinutes(5))
+        };
+
+        string? seenScheme = null;
+        string? seenToken = null;
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            AssertEqual(HttpMethod.Get, req.Method, "GetModels HTTP method");
+            AssertEqual("http://localhost:8080/api/v1/models", req.RequestUri?.ToString(), "GetModels URI");
+            seenScheme = req.Headers.Authorization?.Scheme;
+            seenToken = req.Headers.Authorization?.Parameter;
+            return Task.FromResult(JsonResponse(HttpStatusCode.OK, new ModelListResponse(expected)));
+        });
+
+        using var http = new HttpClient(handler);
+        var client = new CoordinatorClient(http, new Uri("http://localhost:8080"), bearerToken: "secret-token-123");
+
+        var models = await client.GetModelsAsync().ConfigureAwait(false);
+        AssertEqual("Bearer", seenScheme, "Bearer auth scheme");
+        AssertEqual("secret-token-123", seenToken, "Bearer auth token");
+        AssertEqual(2, models.Count, "Model count");
+        AssertEqual(expected[0], models[0], "Model 0");
+        AssertEqual(expected[1], models[1], "Model 1");
     }
 
     private static void TestNoTokenizationClassesInNetworkAssembly()

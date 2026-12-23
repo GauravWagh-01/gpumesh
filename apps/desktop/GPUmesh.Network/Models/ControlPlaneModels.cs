@@ -219,6 +219,25 @@ public sealed record ExecutionSummaryDto(
 public sealed record SessionListResponse(IReadOnlyList<ExecutionSummaryDto> Sessions);
 
 /// <summary>
+/// Registered model metadata returned by <c>GET /api/v1/models</c>.
+/// </summary>
+public sealed record ModelCatalogDto(
+    string ModelId,
+    string ModelVersion,
+    string Architecture,
+    int NumLayers,
+    bool TiedEmbeddings,
+    long SizeBytes,
+    string ManifestSha256,
+    string RuntimeMode,
+    DateTimeOffset RegisteredAtUtc);
+
+/// <summary>
+/// Wrapper returned by <c>GET /api/v1/models</c>.
+/// </summary>
+public sealed record ModelListResponse(IReadOnlyList<ModelCatalogDto> Models);
+
+/// <summary>
 /// Shared System.Text.Json serialization preset for GPUmesh control-plane REST and WebSocket contracts.
 /// </summary>
 public static class GpumeshJson

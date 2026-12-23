@@ -85,6 +85,18 @@
 - [ ] **v2-M4 — Continuous Batching & Desktop v2:** `FIRST`-owned `BatchScheduler`, chunked prefill, batched decode, preemption, paged KV, Desktop SQLite history + model selector + live topology
 
 ## Latest Run Log
+### 2026-12-23 — v2-M1 Slice 3: HTTP Enrollment/Commit/SSE Replay Wiring & Desktop v2 Catalog + Chat History
+- **Control-Plane v2 HTTP Integration (`CoordinatorHttpServer.java`, `V2ControlPlaneSelfTest.java`)**:
+  - Wired `ClusterCertificateAuthority`, `NodeEnrollmentService`, and `TokenCommitManager` into `CoordinatorHttpServer`:
+    - `POST /api/v1/nodes/enrollment-tokens` mints single-use tokens + `caFingerprintSha256` via `NodeEnrollmentService`; `POST /api/v1/nodes/enroll` verifies token/CSR, registers node in `NodeManager`, and returns `{nodeId, certificatePem, caCertificatePem, serial, expiresAtUtc}`; `POST /api/v1/nodes/{id}/revoke` revokes in both `NodeManager` and `NodeEnrollmentService`.
+    - `POST /api/v1/sessions/{id}/messages` enforces `Idempotency-Key` (`400` missing, `202 {turnId}` + idempotent replay) and `GET /api/v1/sessions/{id}/stream` supports `Last-Event-ID: <sessionId>:N` replay / `RESUME_GAP` `event: reset`.
+  - Java 25 (`-Xlint:all -Werror`): **10/10 suites, 64/64 PASSED** (`V2ControlPlaneSelfTest` **6/6**).
+- **Desktop v2 Model Catalog & Chat History (`ControlPlaneModels.cs`, `CoordinatorClient.cs`, `ChatHistoryStore.cs`, `GPUmesh.Contracts.Tests`, `GPUmesh.Modules.Tests`)**:
+  - Added `ModelCatalogDto`, `ModelListResponse`, and `CoordinatorClient.GetModelsAsync` (`GET api/v1/models` with Bearer auth).
+  - Added `IChatHistoryStore` + atomic `JsonChatHistoryStore` (ADR-029 persistent multi-turn thread history with path-traversal protection and newest-first sorting).
+  - `.NET 10`: `GPUmesh.Contracts.Tests` **16/16**, `GPUmesh.Modules.Tests` **16/16**, `GPUmesh.App.Tests` **14/14 PASSED** (**46/46 PASS**).
+- **C++20 & Python**: Fast CTest (`-E "gpumesh_test_llama_cpp_|gpumesh_test_win_uds"`) **12/12 PASS** (`0.93s`); `validate_specs.py` **5/5 PASS**, `test_artifact_range_cache.py` **7/7 PASS**, `test_artifact_auth.py` **4/4 PASS**.
+
 ### 2026-12-23 — v2-M1 Slice 2: Cluster CA, TLS 1.3 mTLS Identity & Three-Stage Token Commit Lifecycle
 - **Cluster CA, Enrollment & TLS 1.3 mTLS (`ClusterCertificateAuthority.java`, `NodeEnrollmentService.java`, `ClusterIdentityTest.java`)**:
   - Pure JDK 25 ECDSA P-256 (`SHA256withECDSA`) Root CA + minimal DER/ASN.1 PKCS#10 CSR parser/verifier (proof-of-possession) + X.509 v3 certificate signer issuing 7-day node certs (`spiffe://gpumesh/<clusterId>/node/<nodeId>` SAN URI, `KeyUsage`, `ExtendedKeyUsage`).

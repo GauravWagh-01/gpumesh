@@ -121,6 +121,22 @@ public sealed class CoordinatorClient : ICoordinatorClient
         return payload?.Sessions ?? [];
     }
 
+    public async Task<IReadOnlyList<ModelCatalogDto>> GetModelsAsync(CancellationToken ct = default)
+    {
+        var endpoint = BuildRestUri("api/v1/models");
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Get, endpoint);
+        ApplyBearerAuth(httpRequest);
+
+        using var response = await _httpClient.SendAsync(httpRequest, ct).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+
+        await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        var payload = await JsonSerializer.DeserializeAsync<ModelListResponse>(stream, GpumeshJson.Options, ct)
+            .ConfigureAwait(false);
+
+        return payload?.Models ?? [];
+    }
+
     public async Task<ExecutionSummaryDto?> GetSessionAsync(string sessionId, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);

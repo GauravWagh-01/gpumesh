@@ -7,7 +7,10 @@ import com.gpumesh.control.NodeManager.EnrollmentTokenResult;
 import com.gpumesh.control.NodeManager.EnrollmentTokenView;
 import com.gpumesh.control.NodeManager.NodeState;
 import com.gpumesh.control.NodeManager.NodeView;
+import com.gpumesh.control.TokenCommitManager;
+import com.gpumesh.model.DomainTypes.FinishReason;
 import com.gpumesh.model.ModelCatalogRegistry;
+import com.gpumesh.security.ClusterCertificateAuthority;
 
 import java.io.IOException;
 import java.net.URI;
@@ -15,6 +18,8 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
@@ -59,6 +64,10 @@ public final class V2ControlPlaneSelfTest {
                     () -> testNodeStateMachine(nodeManager));
             run("Node admin HTTP endpoints: list, get, 404, drain (202), resume, revoke",
                     () -> testNodeAdminHttp(client, baseUrl, nodeManager));
+            run("Node enrollment-tokens -> enroll with CSR -> revoke lifecycle",
+                    () -> testNodeEnrollmentAndRevokeHttp(client, baseUrl, server));
+            run("Session messages Idempotency-Key (400, 202, replay) and Last-Event-ID SSE resume",
+                    () -> testSessionMessagesAndStreamResume(client, baseUrl, server));
         } finally {
             server.stop();
         }
@@ -253,6 +262,163 @@ public final class V2ControlPlaneSelfTest {
 
         HttpResponse<String> resumeRevokedResp = post(client, baseUrl + "/api/v1/nodes/node-http-1/resume", "{}");
         assertEquals(409, resumeRevokedResp.statusCode(), "resume on revoked node returns 409");
+    }
+
+    private static void testNodeEnrollmentAndRevokeHttp(
+            HttpClient client,
+            String baseUrl,
+            CoordinatorHttpServer server
+    ) throws Exception {
+        HttpResponse<String> tokenResp = post(
+                client,
+                baseUrl + "/api/v1/nodes/enrollment-tokens",
+                "{\"createdBy\":\"admin-cert\",\"ttlSeconds\":900}");
+        assertEquals(201, tokenResp.statusCode(), "POST /api/v1/nodes/enrollment-tokens");
+        String joinToken = extractJsonString(tokenResp.body(), "token");
+        String caFingerprint = extractJsonString(tokenResp.body(), "caFingerprintSha256");
+        assertTrue(joinToken != null && !joinToken.isBlank(), "join token present");
+        assertEquals(server.clusterCa().caFingerprintSha256(), caFingerprint, "caFingerprintSha256 matches server CA");
+
+        KeyPair nodeKeys = ClusterCertificateAuthority.generateEcP256KeyPair();
+        String csrPem = ClusterCertificateAuthority.createPkcs10Csr(nodeKeys, "gpu-enrolled-1", null);
+        String enrollBody = "{"
+                + "\"token\":\"" + escapeJson(joinToken) + "\","
+                + "\"csrPem\":\"" + escapeJson(csrPem) + "\","
+                + "\"nodeName\":\"gpu-enrolled-1\","
+                + "\"platform\":\"windows-x86_64\""
+                + "}";
+
+        HttpResponse<String> enrollResp = post(client, baseUrl + "/api/v1/nodes/enroll", enrollBody);
+        assertEquals(200, enrollResp.statusCode(), "POST /api/v1/nodes/enroll");
+        String nodeId = extractJsonString(enrollResp.body(), "nodeId");
+        String certPem = extractJsonString(enrollResp.body(), "certificatePem");
+        String caCertPem = extractJsonString(enrollResp.body(), "caCertificatePem");
+        assertTrue(nodeId != null && !nodeId.isBlank(), "enrolled nodeId present");
+        assertContains(enrollResp.body(), "\"expiresAtUtc\":\"", "expiresAtUtc present");
+        X509Certificate parsedCert = ClusterCertificateAuthority.parseCertificatePem(certPem);
+        parsedCert.verify(server.clusterCa().caCertificate().getPublicKey());
+        assertEquals(server.clusterCa().caCertificatePem().trim(), caCertPem.trim(), "caCertificatePem matches");
+        assertTrue(server.nodeManager().getNode(nodeId).isPresent(), "enrolled node registered in NodeManager");
+
+        // Reusing single-use token returns 403
+        HttpResponse<String> reuseResp = post(client, baseUrl + "/api/v1/nodes/enroll", enrollBody);
+        assertEquals(403, reuseResp.statusCode(), "reused enrollment token returns 403");
+
+        // Unknown token returns 401
+        String badTokenBody = "{"
+                + "\"token\":\"bogus-token-value\","
+                + "\"csrPem\":\"" + escapeJson(csrPem) + "\","
+                + "\"nodeName\":\"gpu-enrolled-bad\","
+                + "\"platform\":\"linux-x86_64\""
+                + "}";
+        HttpResponse<String> badResp = post(client, baseUrl + "/api/v1/nodes/enroll", badTokenBody);
+        assertEquals(401, badResp.statusCode(), "invalid enrollment token returns 401");
+
+        // Revoke via HTTP revokes in both NodeManager and NodeEnrollmentService
+        HttpResponse<String> revokeResp = post(client, baseUrl + "/api/v1/nodes/" + nodeId + "/revoke", "{}");
+        assertEquals(200, revokeResp.statusCode(), "POST /api/v1/nodes/{id}/revoke");
+        assertContains(revokeResp.body(), "\"certificateRevoked\":true", "NodeManager certificateRevoked");
+        assertTrue(server.nodeEnrollmentService().isNodeRevoked(nodeId), "NodeEnrollmentService node revoked");
+    }
+
+    private static void testSessionMessagesAndStreamResume(
+            HttpClient client,
+            String baseUrl,
+            CoordinatorHttpServer server
+    ) throws Exception {
+        String sessionId = "sess-v2-msg-1";
+        String msgUrl = baseUrl + "/api/v1/sessions/" + sessionId + "/messages";
+
+        // Missing Idempotency-Key -> 400
+        HttpResponse<String> missingKeyResp = post(client, msgUrl, "{\"prompt\":\"hello\"}");
+        assertEquals(400, missingKeyResp.statusCode(), "missing Idempotency-Key returns 400");
+
+        // Valid request -> 202 ACCEPTED
+        HttpRequest req1 = HttpRequest.newBuilder(URI.create(msgUrl))
+                .header("Content-Type", "application/json")
+                .header("Idempotency-Key", "idem-key-1")
+                .POST(HttpRequest.BodyPublishers.ofString("{\"prompt\":\"hello world\"}", StandardCharsets.UTF_8))
+                .timeout(Duration.ofSeconds(5))
+                .build();
+        HttpResponse<String> resp1 = client.send(req1, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(202, resp1.statusCode(), "POST /messages returns 202");
+        assertContains(resp1.body(), "\"status\":\"ACCEPTED\"", "status ACCEPTED");
+        assertContains(resp1.body(), "\"sessionId\":\"" + sessionId + "\"", "sessionId matches");
+        String turnId1 = extractJsonString(resp1.body(), "turnId");
+        assertTrue(turnId1 != null && !turnId1.isBlank(), "turnId present");
+
+        // Idempotent replay with same Idempotency-Key returns identical turnId and 202
+        HttpResponse<String> resp2 = client.send(req1, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(202, resp2.statusCode(), "idempotent replay returns 202");
+        assertEquals(turnId1, extractJsonString(resp2.body(), "turnId"), "idempotent replay returns same turnId");
+
+        // Publish tokens via TokenCommitManager and verify Last-Event-ID SSE replay & RESUME_GAP
+        TokenCommitManager tcm = server.tokenCommitManager();
+        tcm.onTokenEvent(sessionId, turnId1, 1L, 1L, 10, FinishReason.UNSPECIFIED);
+        tcm.releaseToken(sessionId, 1L, "Hello");
+        tcm.onTokenEvent(sessionId, turnId1, 1L, 2L, 11, FinishReason.EOS_TOKEN);
+        tcm.releaseToken(sessionId, 2L, "!");
+
+        HttpRequest replayReq = HttpRequest.newBuilder(URI.create(baseUrl + "/api/v1/sessions/" + sessionId + "/stream"))
+                .header("Last-Event-ID", sessionId + ":1")
+                .GET()
+                .timeout(Duration.ofSeconds(5))
+                .build();
+        HttpResponse<String> replayResp = client.send(replayReq, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(200, replayResp.statusCode(), "SSE replay returns 200");
+        assertContains(replayResp.body(), "id: " + sessionId + ":2", "replays event > 1");
+        assertContains(replayResp.body(), "\"text\":\"!\"", "replays token 2 text");
+        assertTrue(!replayResp.body().contains("id: " + sessionId + ":1"), "does not replay already-seen event 1");
+
+        // Last-Event-ID ahead of lastReleased triggers event: reset (RESUME_GAP)
+        HttpRequest gapReq = HttpRequest.newBuilder(URI.create(baseUrl + "/api/v1/sessions/" + sessionId + "/stream"))
+                .header("Last-Event-ID", sessionId + ":99")
+                .GET()
+                .timeout(Duration.ofSeconds(5))
+                .build();
+        HttpResponse<String> gapResp = client.send(gapReq, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+        assertEquals(200, gapResp.statusCode(), "SSE gap returns 200");
+        assertContains(gapResp.body(), "event: reset", "emits event: reset");
+        assertContains(gapResp.body(), "\"reason\":\"RESUME_GAP\"", "emits RESUME_GAP reason");
+    }
+
+    private static String extractJsonString(String json, String key) {
+        String marker = "\"" + key + "\":\"";
+        int start = json.indexOf(marker);
+        if (start < 0) {
+            return null;
+        }
+        start += marker.length();
+        StringBuilder sb = new StringBuilder();
+        boolean escaped = false;
+        for (int i = start; i < json.length(); i++) {
+            char c = json.charAt(i);
+            if (escaped) {
+                switch (c) {
+                    case 'n' -> sb.append('\n');
+                    case 'r' -> sb.append('\r');
+                    case 't' -> sb.append('\t');
+                    case '"' -> sb.append('"');
+                    case '\\' -> sb.append('\\');
+                    default -> sb.append(c);
+                }
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                return sb.toString();
+            } else {
+                sb.append(c);
+            }
+        }
+        return null;
+    }
+
+    private static String escapeJson(String s) {
+        return s.replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+                .replace("\r", "\\r")
+                .replace("\n", "\\n");
     }
 
     private static HttpResponse<String> get(HttpClient client, String url) throws Exception {
