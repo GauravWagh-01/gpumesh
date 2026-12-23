@@ -173,6 +173,34 @@ public final class NodeManager {
         }
     }
 
+    /** Directed peer link probe telemetry between two nodes (v2-M2). */
+    public record LinkProbeMetric(
+            String sourceNodeId,
+            String targetNodeId,
+            double rttMs,
+            double bandwidthMbps,
+            double packetLossPct,
+            Instant measuredAtUtc
+    ) {
+        public LinkProbeMetric {
+            requireNonBlank(sourceNodeId, "sourceNodeId");
+            requireNonBlank(targetNodeId, "targetNodeId");
+            if (!Double.isFinite(rttMs) || rttMs < 0.0) {
+                throw new IllegalArgumentException("rttMs must be finite and >= 0");
+            }
+            if (!Double.isFinite(bandwidthMbps) || bandwidthMbps < 0.0) {
+                throw new IllegalArgumentException("bandwidthMbps must be finite and >= 0");
+            }
+            if (!Double.isFinite(packetLossPct) || packetLossPct < 0.0 || packetLossPct > 100.0) {
+                throw new IllegalArgumentException("packetLossPct must be finite and in [0, 100]");
+            }
+            Objects.requireNonNull(measuredAtUtc, "measuredAtUtc must not be null");
+        }
+    }
+
+    private record LinkProbeKey(String sourceNodeId, String targetNodeId) {
+    }
+
     /** Audit record for every persisted node state transition (§17). */
     public record NodeStateTransition(
             long id,
@@ -204,12 +232,57 @@ public final class NodeManager {
             ProtocolVersions protocolVersions,
             List<CachedArtifact> cachedArtifacts,
             ResourceSnapshot latestResources,
-            List<WorkerStatus> workerStatuses
+            List<WorkerStatus> workerStatuses,
+            String activeCertSerial
     ) {
         public NodeView {
             cachedArtifacts = cachedArtifacts == null ? List.of() : List.copyOf(cachedArtifacts);
             workerStatuses = workerStatuses == null ? List.of() : List.copyOf(workerStatuses);
             transientState = transientState == null ? TransientState.NONE : transientState;
+        }
+
+        public NodeView(
+                String nodeId,
+                String nodeName,
+                String platform,
+                NodeState state,
+                TransientState transientState,
+                Instant enrolledAt,
+                Instant stateChangedAt,
+                Instant lastHeartbeat,
+                long lastHeartbeatSeq,
+                int consecutiveGoodHeartbeats,
+                boolean certificateRevoked,
+                boolean quarantined,
+                int drainDeadlineSeconds,
+                boolean drainForce,
+                NodeCapabilities capabilities,
+                ProtocolVersions protocolVersions,
+                List<CachedArtifact> cachedArtifacts,
+                ResourceSnapshot latestResources,
+                List<WorkerStatus> workerStatuses
+        ) {
+            this(
+                    nodeId,
+                    nodeName,
+                    platform,
+                    state,
+                    transientState,
+                    enrolledAt,
+                    stateChangedAt,
+                    lastHeartbeat,
+                    lastHeartbeatSeq,
+                    consecutiveGoodHeartbeats,
+                    certificateRevoked,
+                    quarantined,
+                    drainDeadlineSeconds,
+                    drainForce,
+                    capabilities,
+                    protocolVersions,
+                    cachedArtifacts,
+                    latestResources,
+                    workerStatuses,
+                    null);
         }
 
         public NodeView(
@@ -244,7 +317,8 @@ public final class NodeManager {
                     null,
                     List.of(),
                     null,
-                    List.of());
+                    List.of(),
+                    null);
         }
 
         /** Whether this node is eligible for pipeline placement (§15.3). */
@@ -313,6 +387,8 @@ public final class NodeManager {
         List<CachedArtifact> cachedArtifacts = List.of();
         ResourceSnapshot latestResources;
         List<WorkerStatus> workerStatuses = List.of();
+        String activeCertSerial;
+        String activeCertPem;
         final List<NodeStateTransition> transitions = new ArrayList<>();
 
         MutableNode(String nodeId, String nodeName, String platform, Instant enrolledAt) {
@@ -345,7 +421,8 @@ public final class NodeManager {
                     protocolVersions,
                     cachedArtifacts,
                     latestResources,
-                    workerStatuses);
+                    workerStatuses,
+                    activeCertSerial);
         }
 
         synchronized List<NodeStateTransition> transitionsSnapshot() {
@@ -400,6 +477,7 @@ public final class NodeManager {
     private final AtomicLong transitionIdSeq = new AtomicLong(1L);
     private final AtomicLong syntheticHbSeq = new AtomicLong(1L);
     private final ConcurrentHashMap<String, MutableNode> nodes = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<LinkProbeKey, LinkProbeMetric> linkProbes = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, MutableEnrollmentToken> tokensByHash = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, MutableEnrollmentToken> tokensById = new ConcurrentHashMap<>();
 
@@ -804,6 +882,10 @@ public final class NodeManager {
                 .toList();
     }
 
+    public NodeView drainNode(String nodeId) {
+        return drainNode(nodeId, 0, false, clock.instant());
+    }
+
     public NodeView drainNode(String nodeId, int deadlineSeconds, boolean force) {
         return drainNode(nodeId, deadlineSeconds, force, clock.instant());
     }
@@ -829,6 +911,14 @@ public final class NodeManager {
             node.consecutiveGoodHeartbeats = 0;
             return node.toView();
         }
+    }
+
+    public NodeView undrainNode(String nodeId) {
+        return resumeNode(nodeId);
+    }
+
+    public NodeView undrainNode(String nodeId, Instant now) {
+        return resumeNode(nodeId, now);
     }
 
     public NodeView resumeNode(String nodeId) {
@@ -865,6 +955,42 @@ public final class NodeManager {
             node.drainForce = false;
             return node.toView();
         }
+    }
+
+    public NodeView rotateNodeCertificate(String nodeId, String newSerial, String newCertPem) {
+        requireNonBlank(newSerial, "newSerial");
+        MutableNode node = requireNode(nodeId);
+        synchronized (node) {
+            if (node.certificateRevoked) {
+                throw new IllegalStateException("Node certificate is revoked: " + nodeId);
+            }
+            node.activeCertSerial = newSerial.trim().toLowerCase(java.util.Locale.ROOT);
+            if (newCertPem != null && !newCertPem.isBlank()) {
+                node.activeCertPem = newCertPem;
+            }
+            return node.toView();
+        }
+    }
+
+    public LinkProbeMetric recordLinkProbe(LinkProbeMetric metric) {
+        Objects.requireNonNull(metric, "metric must not be null");
+        linkProbes.put(new LinkProbeKey(metric.sourceNodeId(), metric.targetNodeId()), metric);
+        return metric;
+    }
+
+    public List<LinkProbeMetric> getLinkProbes() {
+        return linkProbes.values().stream()
+                .sorted(Comparator.comparing(LinkProbeMetric::sourceNodeId)
+                        .thenComparing(LinkProbeMetric::targetNodeId))
+                .toList();
+    }
+
+    public List<LinkProbeMetric> getLinkProbesFrom(String nodeId) {
+        requireNonBlank(nodeId, "nodeId");
+        return linkProbes.values().stream()
+                .filter(m -> nodeId.equals(m.sourceNodeId()))
+                .sorted(Comparator.comparing(LinkProbeMetric::targetNodeId))
+                .toList();
     }
 
     public NodeView revokeNode(String nodeId) {

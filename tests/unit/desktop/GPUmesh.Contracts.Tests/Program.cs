@@ -28,6 +28,8 @@ internal static class Program
             ("CoordinatorUpdateBaseAddress", TestCoordinatorUpdateBaseAddressAsync),
             ("CoordinatorGetSession", TestCoordinatorGetSessionAsync),
             ("CoordinatorGetModels", TestCoordinatorGetModelsAsync),
+            ("CoordinatorGetNodes", TestCoordinatorGetNodesAsync),
+            ("CoordinatorGetClusterStatus", TestCoordinatorGetClusterStatusAsync),
             ("NoTokenizationClassesInNetworkAssembly", Sync(TestNoTokenizationClassesInNetworkAssembly))
         };
 
@@ -66,6 +68,7 @@ internal static class Program
         AssertEnumRoundTrip<SessionState>();
         AssertEnumRoundTrip<ArtifactState>();
         AssertEnumRoundTrip<ExecutionStatus>();
+        AssertEnumRoundTrip<NodeStateV2>();
     }
 
     private static void AssertEnumRoundTrip<TEnum>() where TEnum : struct, Enum
@@ -89,6 +92,10 @@ internal static class Program
         AssertEqual("\"MANIFEST_GENERATED\"", JsonSerializer.Serialize(ArtifactState.ManifestGenerated, GpumeshJson.Options), "ArtifactState.ManifestGenerated");
         AssertEqual("\"PREFILL_COMPLETE\"", JsonSerializer.Serialize(ExecutionStatus.PrefillComplete, GpumeshJson.Options), "ExecutionStatus.PrefillComplete");
         AssertEqual("\"DECODE_STEP\"", JsonSerializer.Serialize(ExecutionStatus.DecodeStep, GpumeshJson.Options), "ExecutionStatus.DecodeStep");
+        AssertEqual("\"OFFLINE\"", JsonSerializer.Serialize(NodeStateV2.Offline, GpumeshJson.Options), "NodeStateV2.Offline");
+        AssertEqual("\"READY\"", JsonSerializer.Serialize(NodeStateV2.Ready, GpumeshJson.Options), "NodeStateV2.Ready");
+        AssertEqual("\"UNHEALTHY\"", JsonSerializer.Serialize(NodeStateV2.Unhealthy, GpumeshJson.Options), "NodeStateV2.Unhealthy");
+        AssertEqual("\"DRAINING\"", JsonSerializer.Serialize(NodeStateV2.Draining, GpumeshJson.Options), "NodeStateV2.Draining");
     }
 
     private static void TestDtoJsonRoundTrips()
@@ -206,6 +213,76 @@ internal static class Program
             StartedAtUtc: timestamp,
             CompletedAtUtc: timestamp.AddSeconds(2.1));
         AssertRoundTrip(summary);
+
+        var caps = new NodeCapabilitiesDto(
+            Os: "windows",
+            Arch: "x86_64",
+            CpuCores: 16,
+            RamTotalBytes: 64UL * 1024 * 1024 * 1024,
+            RamAvailableBytes: 48UL * 1024 * 1024 * 1024,
+            GpuName: "NVIDIA RTX 4090",
+            GpuVendor: "NVIDIA",
+            ComputeBackend: "cuda",
+            VramTotalBytes: 24UL * 1024 * 1024 * 1024,
+            VramAvailableBytes: 20UL * 1024 * 1024 * 1024,
+            NetworkBandwidthBps: 10_000_000_000UL,
+            MaxConcurrentSessions: 4);
+        AssertRoundTrip(caps);
+
+        var resources = new NodeResourceSnapshotDto(
+            CpuUtilizationPct: 24.5,
+            RamUsedBytes: 16UL * 1024 * 1024 * 1024,
+            GpuUtilizationPct: 67.2,
+            VramUsedBytes: 4UL * 1024 * 1024 * 1024,
+            GpuTemperatureC: 61.5,
+            NetworkTxBps: 120_000_000UL,
+            NetworkRxBps: 80_000_000UL);
+        AssertRoundTrip(resources);
+
+        var nodeDto = new ClusterNodeDto(
+            NodeId: "node-01",
+            Name: "gpu-box-1",
+            NodeName: "gpu-box-1",
+            Platform: "windows-x86_64",
+            State: NodeStateV2.Ready,
+            TransientState: "NONE",
+            Schedulable: true,
+            Revoked: false,
+            CertificateRevoked: false,
+            Quarantined: false,
+            EnrolledAtUtc: timestamp,
+            StateChangedAtUtc: timestamp,
+            LastHeartbeatUtc: timestamp.AddSeconds(10),
+            LastHeartbeatSeq: 5,
+            ConsecutiveGoodHeartbeats: 5,
+            Capabilities: caps,
+            LatestResources: resources,
+            Workers: [new NodeWorkerStatusDto("w-1", "pipe-1", 1, 1, 0, 1024, 0, false)]);
+        AssertRoundTrip(nodeDto, (a, b) =>
+            a.NodeId == b.NodeId &&
+            a.State == b.State &&
+            a.Capabilities == b.Capabilities &&
+            a.LatestResources == b.LatestResources &&
+            (a.Workers ?? []).SequenceEqual(b.Workers ?? []));
+
+        var clusterStatus = new ClusterStatusDto(
+            Status: "ok",
+            Health: "HEALTHY",
+            SpecVersion: "2.1.0",
+            TotalNodes: 2,
+            SchedulableNodes: 2,
+            NodeCountsByState: new Dictionary<string, int> { ["READY"] = 2, ["OFFLINE"] = 0 },
+            TotalWorkers: 2,
+            AvailableWorkers: 1,
+            BusyWorkers: 1,
+            ActiveSessions: 1,
+            RegisteredModels: 3);
+        AssertRoundTrip(clusterStatus, (a, b) =>
+            a.Status == b.Status &&
+            a.Health == b.Health &&
+            a.TotalNodes == b.TotalNodes &&
+            a.NodeCountsByState.Count == b.NodeCountsByState.Count &&
+            a.NodeCountsByState["READY"] == b.NodeCountsByState["READY"]);
     }
 
     private static void TestPromptSubmissionValidation()
@@ -520,6 +597,220 @@ internal static class Program
         AssertEqual(2, models.Count, "Model count");
         AssertEqual(expected[0], models[0], "Model 0");
         AssertEqual(expected[1], models[1], "Model 1");
+    }
+
+    private static async Task TestCoordinatorGetNodesAsync()
+    {
+        const string coordinatorNodesJson = """
+            {
+              "nodes": [
+                {
+                  "nodeId": "node-win-01",
+                  "name": "workstation-1",
+                  "nodeName": "workstation-1",
+                  "platform": "windows-x86_64",
+                  "state": "READY",
+                  "transientState": "NONE",
+                  "schedulable": true,
+                  "revoked": false,
+                  "certificateRevoked": false,
+                  "quarantined": false,
+                  "enrolledAt": "2026-12-23T10:00:00Z",
+                  "enrolledAtUtc": "2026-12-23T10:00:00Z",
+                  "stateChangedAt": "2026-12-23T10:01:00Z",
+                  "stateChangedAtUtc": "2026-12-23T10:01:00Z",
+                  "lastHeartbeatAt": "2026-12-23T10:05:00Z",
+                  "lastHeartbeatUtc": "2026-12-23T10:05:00Z",
+                  "lastHeartbeatSeq": 42,
+                  "consecutiveGoodHeartbeats": 12,
+                  "drainDeadlineSeconds": 0,
+                  "drainForce": false,
+                  "capabilities": {
+                    "os": "Windows 11",
+                    "arch": "x86_64",
+                    "cpuCores": 16,
+                    "ramTotalBytes": 68719476736,
+                    "ramAvailableBytes": 51539607552,
+                    "gpuName": "NVIDIA RTX 4090",
+                    "gpuVendor": "NVIDIA",
+                    "computeBackend": "cuda",
+                    "vramTotalBytes": 25769803776,
+                    "vramAvailableBytes": 21474836480,
+                    "networkBandwidthBps": 10000000000,
+                    "diskCacheTotalBytes": 500000000000,
+                    "diskCacheAvailableBytes": 400000000000,
+                    "supportedDataTypes": ["F16", "Q4_K_M"],
+                    "maxConcurrentSessions": 4
+                  },
+                  "protocolVersions": {
+                    "daemonVersion": "2.1.0",
+                    "engineVersion": "2.1.0",
+                    "llamaCppCommit": "abc123",
+                    "ipcVersion": 1,
+                    "controlVersion": 2,
+                    "gpmsVersion": 1
+                  },
+                  "cachedArtifacts": [],
+                  "latestResources": {
+                    "cpuUtilizationPct": 18.5,
+                    "ramUsedBytes": 17179869184,
+                    "gpuUtilizationPct": 72.0,
+                    "vramUsedBytes": 4294967296,
+                    "gpuTemperatureC": 64.0,
+                    "networkTxBps": 125000000,
+                    "networkRxBps": 95000000
+                  },
+                  "workers": [
+                    {
+                      "workerId": "w-node-1",
+                      "pipelineId": "pipe-llama",
+                      "pipelineGenerationId": 3,
+                      "activeSessions": 1,
+                      "queueDepth": 0,
+                      "kvUsedBytes": 1073741824,
+                      "restartCount": 0,
+                      "quarantined": false
+                    }
+                  ]
+                },
+                {
+                  "nodeId": "node-linux-02",
+                  "name": "rack-2",
+                  "nodeName": "rack-2",
+                  "platform": "linux-x86_64",
+                  "state": "DRAINING",
+                  "transientState": "NONE",
+                  "schedulable": false,
+                  "revoked": false,
+                  "certificateRevoked": false,
+                  "quarantined": false,
+                  "enrolledAt": "2026-12-23T09:00:00Z",
+                  "enrolledAtUtc": "2026-12-23T09:00:00Z",
+                  "stateChangedAt": "2026-12-23T10:04:00Z",
+                  "stateChangedAtUtc": "2026-12-23T10:04:00Z",
+                  "lastHeartbeatAt": null,
+                  "lastHeartbeatUtc": null,
+                  "lastHeartbeatSeq": 0,
+                  "consecutiveGoodHeartbeats": 0,
+                  "drainDeadlineSeconds": 120,
+                  "drainForce": false,
+                  "capabilities": null,
+                  "protocolVersions": null,
+                  "cachedArtifacts": [],
+                  "latestResources": null,
+                  "workers": []
+                }
+              ]
+            }
+            """;
+
+        string? seenScheme = null;
+        string? seenToken = null;
+        var callIndex = 0;
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            callIndex++;
+            AssertEqual(HttpMethod.Get, req.Method, "GetNodes HTTP method");
+            AssertEqual("http://localhost:8080/api/v1/nodes", req.RequestUri?.ToString(), "GetNodes URI");
+            seenScheme = req.Headers.Authorization?.Scheme;
+            seenToken = req.Headers.Authorization?.Parameter;
+            var payload = callIndex == 1
+                ? coordinatorNodesJson
+                : """[{"nodeId":"node-arr","name":"arr","nodeName":"arr","platform":"linux","state":"UNHEALTHY","transientState":"NONE","schedulable":false,"revoked":false,"certificateRevoked":false,"quarantined":true,"enrolledAtUtc":"2026-12-23T10:00:00Z","stateChangedAtUtc":"2026-12-23T10:00:00Z","lastHeartbeatUtc":null,"lastHeartbeatSeq":1,"consecutiveGoodHeartbeats":0,"capabilities":null,"latestResources":null,"workers":[]}]""";
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(payload, Encoding.UTF8, "application/json")
+            });
+        });
+
+        using var http = new HttpClient(handler);
+        var client = new CoordinatorClient(http, new Uri("http://localhost:8080"), bearerToken: "nodes-bearer-token");
+
+        var nodes = await client.GetNodesAsync().ConfigureAwait(false);
+        AssertEqual("Bearer", seenScheme, "GetNodes Bearer scheme");
+        AssertEqual("nodes-bearer-token", seenToken, "GetNodes Bearer token");
+        AssertEqual(2, nodes.Count, "GetNodes count");
+
+        AssertEqual("node-win-01", nodes[0].NodeId, "Node 0 NodeId");
+        AssertEqual("workstation-1", nodes[0].NodeName, "Node 0 NodeName");
+        AssertEqual(NodeStateV2.Ready, nodes[0].State, "Node 0 State");
+        AssertTrue(nodes[0].Schedulable, "Node 0 Schedulable");
+        AssertEqual(42L, nodes[0].LastHeartbeatSeq, "Node 0 LastHeartbeatSeq");
+        AssertEqual("NVIDIA RTX 4090", nodes[0].Capabilities?.GpuName, "Node 0 GPU name");
+        AssertEqual(25769803776UL, nodes[0].Capabilities?.VramTotalBytes, "Node 0 VRAM total");
+        AssertEqual(72.0, nodes[0].LatestResources?.GpuUtilizationPct, "Node 0 GPU util");
+        AssertEqual(1, nodes[0].Workers?.Count, "Node 0 workers count");
+        AssertEqual("w-node-1", nodes[0].Workers?[0].WorkerId, "Node 0 worker ID");
+
+        AssertEqual("node-linux-02", nodes[1].NodeId, "Node 1 NodeId");
+        AssertEqual(NodeStateV2.Draining, nodes[1].State, "Node 1 State");
+        AssertFalse(nodes[1].Schedulable, "Node 1 Schedulable");
+        AssertTrue(nodes[1].LastHeartbeatUtc is null, "Node 1 null LastHeartbeatUtc");
+        AssertTrue(nodes[1].Capabilities is null, "Node 1 null Capabilities");
+        AssertTrue(nodes[1].LatestResources is null, "Node 1 null LatestResources");
+
+        var arrayNodes = await client.GetNodesAsync().ConfigureAwait(false);
+        AssertEqual(1, arrayNodes.Count, "Bare array GetNodes count");
+        AssertEqual(NodeStateV2.Unhealthy, arrayNodes[0].State, "Bare array node state");
+        AssertTrue(arrayNodes[0].Quarantined, "Bare array node quarantined");
+    }
+
+    private static async Task TestCoordinatorGetClusterStatusAsync()
+    {
+        const string clusterStatusJson = """
+            {
+              "status": "ok",
+              "health": "HEALTHY",
+              "specVersion": "2.1.0",
+              "totalNodes": 3,
+              "schedulableNodes": 2,
+              "nodeCountsByState": {
+                "READY": 2,
+                "UNHEALTHY": 0,
+                "OFFLINE": 0,
+                "DRAINING": 1
+              },
+              "totalWorkers": 4,
+              "availableWorkers": 3,
+              "busyWorkers": 1,
+              "activeSessions": 2,
+              "registeredModels": 5
+            }
+            """;
+
+        string? seenScheme = null;
+        string? seenToken = null;
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            AssertEqual(HttpMethod.Get, req.Method, "GetClusterStatus HTTP method");
+            AssertEqual("http://localhost:8080/api/v1/cluster/status", req.RequestUri?.ToString(), "GetClusterStatus URI");
+            seenScheme = req.Headers.Authorization?.Scheme;
+            seenToken = req.Headers.Authorization?.Parameter;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(clusterStatusJson, Encoding.UTF8, "application/json")
+            });
+        });
+
+        using var http = new HttpClient(handler);
+        var client = new CoordinatorClient(http, new Uri("http://localhost:8080"), bearerToken: "cluster-bearer-token");
+
+        var status = await client.GetClusterStatusAsync().ConfigureAwait(false);
+        AssertTrue(status is not null, "ClusterStatus must not be null");
+        AssertEqual("Bearer", seenScheme, "GetClusterStatus Bearer scheme");
+        AssertEqual("cluster-bearer-token", seenToken, "GetClusterStatus Bearer token");
+        AssertEqual("ok", status!.Status, "Status");
+        AssertEqual("HEALTHY", status.Health, "Health");
+        AssertEqual("2.1.0", status.SpecVersion, "SpecVersion");
+        AssertEqual(3, status.TotalNodes, "TotalNodes");
+        AssertEqual(2, status.SchedulableNodes, "SchedulableNodes");
+        AssertEqual(2, status.NodeCountsByState["READY"], "READY node count");
+        AssertEqual(1, status.NodeCountsByState["DRAINING"], "DRAINING node count");
+        AssertEqual(4, status.TotalWorkers, "TotalWorkers");
+        AssertEqual(3, status.AvailableWorkers, "AvailableWorkers");
+        AssertEqual(1, status.BusyWorkers, "BusyWorkers");
+        AssertEqual(2, status.ActiveSessions, "ActiveSessions");
+        AssertEqual(5, status.RegisteredModels, "RegisteredModels");
     }
 
     private static void TestNoTokenizationClassesInNetworkAssembly()

@@ -37,6 +37,7 @@ gpumesh_apply_warnings(gpumesh_mock_backend)
 add_library(gpumesh_transport STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/synchronization/src/tcp_transport.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/synchronization/src/peer_auth.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/synchronization/src/mtls_transport.cpp"
 )
 target_include_directories(gpumesh_transport
     PUBLIC
@@ -163,7 +164,7 @@ endif()
 add_executable(gpumesh_mock_worker
     "${CMAKE_CURRENT_SOURCE_DIR}/worker/src/mock_worker_main.cpp"
 )
-target_link_libraries(gpumesh_mock_worker PRIVATE gpumesh_worker_lib gpumesh_mock_backend)
+target_link_libraries(gpumesh_mock_worker PRIVATE gpumesh_worker_lib gpumesh_mock_backend gpumesh_daemon_lib)
 target_compile_features(gpumesh_mock_worker PRIVATE cxx_std_20)
 gpumesh_apply_warnings(gpumesh_mock_worker)
 
@@ -185,6 +186,9 @@ add_library(gpumesh_daemon_lib STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/daemon/src/worker_daemon.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/daemon/src/daemon_control.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/daemon/src/daemon_enrollment.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/daemon/src/daemon_supervisor_loop.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/daemon/src/daemon_supervisor.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/daemon/src/daemon_control_client.cpp"
 )
 target_include_directories(gpumesh_daemon_lib
     PUBLIC
@@ -197,6 +201,7 @@ target_link_libraries(gpumesh_daemon_lib
         Threads::Threads
 )
 if(OpenSSL_FOUND)
+    target_link_libraries(gpumesh_transport PUBLIC OpenSSL::SSL OpenSSL::Crypto)
     target_link_libraries(gpumesh_daemon_lib PUBLIC OpenSSL::SSL OpenSSL::Crypto)
 else()
     get_filename_component(_gpumesh_cxx_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
@@ -207,6 +212,11 @@ else()
     if(NOT GPUMESH_OPENSSL_INCLUDE_DIR OR NOT GPUMESH_OPENSSL_SSL_LIBRARY OR NOT GPUMESH_OPENSSL_CRYPTO_LIBRARY)
         message(FATAL_ERROR "OpenSSL is required to build gpumesh_daemon_lib")
     endif()
+    target_include_directories(gpumesh_transport PUBLIC "${GPUMESH_OPENSSL_INCLUDE_DIR}")
+    target_link_libraries(gpumesh_transport PUBLIC
+        "${GPUMESH_OPENSSL_SSL_LIBRARY}"
+        "${GPUMESH_OPENSSL_CRYPTO_LIBRARY}"
+    )
     target_include_directories(gpumesh_daemon_lib PUBLIC "${GPUMESH_OPENSSL_INCLUDE_DIR}")
     target_link_libraries(gpumesh_daemon_lib PUBLIC
         "${GPUMESH_OPENSSL_SSL_LIBRARY}"
@@ -214,6 +224,7 @@ else()
     )
 endif()
 if(WIN32)
+    target_link_libraries(gpumesh_transport PUBLIC crypt32)
     target_link_libraries(gpumesh_daemon_lib PUBLIC ws2_32 bcrypt crypt32)
 endif()
 target_compile_features(gpumesh_daemon_lib PUBLIC cxx_std_20)
@@ -273,6 +284,30 @@ if(GPUMESH_BUILD_TESTS)
     target_link_libraries(gpumesh_test_daemon_enrollment PRIVATE gpumesh_daemon_lib Threads::Threads)
     gpumesh_apply_warnings(gpumesh_test_daemon_enrollment)
     add_test(NAME gpumesh_test_daemon_enrollment COMMAND gpumesh_test_daemon_enrollment)
+
+    add_executable(gpumesh_test_worker_kill_recovery
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_worker_kill_recovery.cpp"
+    )
+    target_link_libraries(gpumesh_test_worker_kill_recovery PRIVATE gpumesh_daemon_lib Threads::Threads)
+    gpumesh_apply_warnings(gpumesh_test_worker_kill_recovery)
+    add_test(NAME gpumesh_test_worker_kill_recovery COMMAND gpumesh_test_worker_kill_recovery)
+
+    add_executable(gpumesh_test_daemon_supervisor
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_daemon_supervisor.cpp"
+    )
+    target_link_libraries(gpumesh_test_daemon_supervisor PRIVATE gpumesh_daemon_lib Threads::Threads)
+    target_compile_definitions(gpumesh_test_daemon_supervisor PRIVATE
+        GPUMESH_MOCK_WORKER_PATH="$<TARGET_FILE:gpumesh_mock_worker>"
+    )
+    gpumesh_apply_warnings(gpumesh_test_daemon_supervisor)
+    add_test(NAME gpumesh_test_daemon_supervisor COMMAND gpumesh_test_daemon_supervisor)
+
+    add_executable(gpumesh_test_mtls_transport
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_mtls_transport.cpp"
+    )
+    target_link_libraries(gpumesh_test_mtls_transport PRIVATE gpumesh_transport Threads::Threads)
+    gpumesh_apply_warnings(gpumesh_test_mtls_transport)
+    add_test(NAME gpumesh_test_mtls_transport COMMAND gpumesh_test_mtls_transport)
 
     add_executable(gpumesh_test_mock_backend
         "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_mock_backend.cpp"

@@ -238,6 +238,105 @@ public sealed record ModelCatalogDto(
 public sealed record ModelListResponse(IReadOnlyList<ModelCatalogDto> Models);
 
 /// <summary>
+/// Node lifecycle states matching GPUmesh v2.1 Coordinator control plane.
+/// Canonical wire names: UNSPECIFIED, OFFLINE, READY, UNHEALTHY, DRAINING.
+/// </summary>
+public enum NodeStateV2
+{
+    Unspecified = 0,
+    Offline = 1,
+    Ready = 2,
+    Unhealthy = 3,
+    Draining = 4
+}
+
+/// <summary>
+/// Hardware and runtime capabilities advertised by an enrolled node daemon.
+/// </summary>
+public sealed record NodeCapabilitiesDto(
+    string? Os,
+    string? Arch,
+    int CpuCores,
+    ulong RamTotalBytes,
+    ulong RamAvailableBytes,
+    string? GpuName,
+    string? GpuVendor,
+    string? ComputeBackend,
+    ulong VramTotalBytes,
+    ulong VramAvailableBytes,
+    ulong NetworkBandwidthBps,
+    int MaxConcurrentSessions);
+
+/// <summary>
+/// Live resource utilization snapshot reported for an enrolled node.
+/// </summary>
+public sealed record NodeResourceSnapshotDto(
+    double CpuUtilizationPct,
+    ulong RamUsedBytes,
+    double GpuUtilizationPct,
+    ulong VramUsedBytes,
+    double GpuTemperatureC,
+    ulong NetworkTxBps,
+    ulong NetworkRxBps);
+
+/// <summary>
+/// Per-worker status entry embedded inside a <see cref="ClusterNodeDto"/>.
+/// </summary>
+public sealed record NodeWorkerStatusDto(
+    string WorkerId,
+    string? PipelineId,
+    long PipelineGenerationId,
+    int ActiveSessions,
+    int QueueDepth,
+    ulong KvUsedBytes,
+    int RestartCount,
+    bool Quarantined);
+
+/// <summary>
+/// Enrolled cluster node returned by <c>GET /api/v1/nodes</c>.
+/// </summary>
+public sealed record ClusterNodeDto(
+    string NodeId,
+    string Name,
+    string NodeName,
+    string Platform,
+    NodeStateV2 State,
+    string? TransientState,
+    bool Schedulable,
+    bool Revoked,
+    bool CertificateRevoked,
+    bool Quarantined,
+    DateTimeOffset EnrolledAtUtc,
+    DateTimeOffset StateChangedAtUtc,
+    DateTimeOffset? LastHeartbeatUtc,
+    long LastHeartbeatSeq,
+    int ConsecutiveGoodHeartbeats,
+    NodeCapabilitiesDto? Capabilities,
+    NodeResourceSnapshotDto? LatestResources,
+    IReadOnlyList<NodeWorkerStatusDto>? Workers = null);
+
+/// <summary>
+/// Wrapper returned by <c>GET /api/v1/nodes</c>.
+/// </summary>
+public sealed record NodeListResponse(IReadOnlyList<ClusterNodeDto> Nodes);
+
+/// <summary>
+/// Cluster health and capacity summary returned by <c>GET /api/v1/cluster/status</c>.
+/// </summary>
+public sealed record ClusterStatusDto(
+    string Status,
+    string Health,
+    string SpecVersion,
+    int TotalNodes,
+    int SchedulableNodes,
+    Dictionary<string, int> NodeCountsByState,
+    int TotalWorkers,
+    int AvailableWorkers,
+    int BusyWorkers,
+    int ActiveSessions,
+    int RegisteredModels);
+
+/// <summary>
 /// Shared System.Text.Json serialization preset for GPUmesh control-plane REST and WebSocket contracts.
 /// </summary>
 public static class GpumeshJson

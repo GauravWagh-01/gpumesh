@@ -374,6 +374,42 @@ public final class PipelineLifecycleManager {
         return mp.record;
     }
 
+    /**
+     * Transitions all {@link PipelineState#ACTIVE} pipelines containing {@code nodeId}
+     * to {@link PipelineState#DRAINING}, blocking new {@code AllocateSession} calls.
+     */
+    public synchronized List<PipelineRecord> drainActivePipelinesForNode(String nodeId) {
+        requireNonBlank(nodeId, "nodeId");
+        Instant now = clock.instant();
+        List<PipelineRecord> drained = new java.util.ArrayList<>();
+        for (MutablePipeline mp : pipelines.values()) {
+            if (mp.record.state() != PipelineState.ACTIVE) {
+                continue;
+            }
+            boolean usesNode = mp.record.stages().stream()
+                    .anyMatch(stage -> nodeId.equals(stage.nodeId()));
+            if (!usesNode) {
+                continue;
+            }
+            mp.record = new PipelineRecord(
+                    mp.record.pipelineId(),
+                    mp.record.generation(),
+                    mp.record.modelId(),
+                    mp.record.modelVersion(),
+                    PipelineState.DRAINING,
+                    mp.record.stages(),
+                    now);
+            drained.add(mp.record);
+        }
+        drained.sort(java.util.Comparator.comparing(PipelineRecord::pipelineId));
+        return List.copyOf(drained);
+    }
+
+    /** Alias for {@link #drainActivePipelinesForNode(String)}. */
+    public synchronized List<PipelineRecord> onNodeDraining(String nodeId) {
+        return drainActivePipelinesForNode(nodeId);
+    }
+
     /** Transitions {@code DRAINING/FAILED -> RELEASED}. */
     public synchronized PipelineRecord releasePipeline(String pipelineId) {
         requireNonBlank(pipelineId, "pipelineId");

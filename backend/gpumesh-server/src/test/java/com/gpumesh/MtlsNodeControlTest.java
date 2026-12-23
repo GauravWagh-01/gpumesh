@@ -1,0 +1,654 @@
+package com.gpumesh;
+
+import com.gpumesh.control.JobOrchestrator;
+import com.gpumesh.control.JobOrchestrator.JobDispatch;
+import com.gpumesh.control.JobOrchestrator.JobSubmissionResult;
+import com.gpumesh.control.MtlsNodeControlServer;
+import com.gpumesh.control.NodeManager;
+import com.gpumesh.control.NodeManager.NodeCapabilities;
+import com.gpumesh.control.NodeManager.NodeState;
+import com.gpumesh.control.NodeManager.NodeView;
+import com.gpumesh.control.NodeManager.ProtocolVersions;
+import com.gpumesh.control.PipelineLifecycleManager;
+import com.gpumesh.control.PipelineLifecycleManager.AllocatePhase;
+import com.gpumesh.control.PipelineLifecycleManager.PipelineRecord;
+import com.gpumesh.control.PipelineLifecycleManager.PipelineState;
+import com.gpumesh.control.PipelineLifecycleManager.StageSpec;
+import com.gpumesh.control.TokenCommitManager;
+import com.gpumesh.control.TokenCommitManager.SessionSnapshot;
+import com.gpumesh.model.DomainTypes.FinishReason;
+import com.gpumesh.model.DomainTypes.PipelineAssignment;
+import com.gpumesh.model.DomainTypes.SamplingConfig;
+import com.gpumesh.model.DomainTypes.SessionState;
+import com.gpumesh.model.DomainTypes.StageRole;
+import com.gpumesh.model.DomainTypes.StopConfig;
+import com.gpumesh.model.DomainTypes.TokenEvent;
+import com.gpumesh.model.DomainTypes.WorkerSnapshot;
+import com.gpumesh.model.DomainTypes.WorkerState;
+import com.gpumesh.scheduler.PipelineScheduler;
+import com.gpumesh.security.ClusterCertificateAuthority;
+import com.gpumesh.security.NodeEnrollmentService;
+import com.gpumesh.security.NodeEnrollmentService.EnrollResult;
+import com.gpumesh.security.NodeEnrollmentService.JoinCode;
+import com.gpumesh.telemetry.TelemetryHub;
+
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.SSLSocket;
+import java.io.EOFException;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.cert.X509Certificate;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.List;
+import java.util.Objects;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
+
+/**
+ * Standalone Java 25 test suite for {@link MtlsNodeControlServer}.
+ *
+ * <p>Requires zero external JARs. Exits 0 on full pass, 1 on any failure.</p>
+ */
+public final class MtlsNodeControlTest {
+
+    private static final long MIB = 1024L * 1024L;
+    private static final long GIB = 1024L * MIB;
+    private static final String CLUSTER_ID = "cluster-v2-test";
+
+    private static int passed = 0;
+    private static int failed = 0;
+
+    private MtlsNodeControlTest() {
+    }
+
+    public static void main(String[] args) {
+        System.out.println("=== GPUmesh mTLS Node Control Server Test (Java " + System.getProperty("java.version") + ") ===");
+
+        run("1. Loopback TLS 1.3 mTLS enrollment, Register -> READY, Heartbeat, and Leaving -> OFFLINE",
+                MtlsNodeControlTest::testEnrollmentRegisterAndHeartbeat);
+        run("2. AssignPipeline & AllocateSession push -> CommandResult advances LOADING->ACTIVE and PREPARE->COMMIT",
+                MtlsNodeControlTest::testAssignPipelineAndAllocateSessionAcks);
+        run("3. TokenEvent (including signed int32 token IDs) -> TokenCommitManager commits and replies TokenAck",
+                MtlsNodeControlTest::testTokenEventAndTokenAck);
+        run("4. Immediate StageFailure -> PipelineLifecycleManager FAILED & JobOrchestrator immediate recovery",
+                MtlsNodeControlTest::testImmediateStageFailureRecovery);
+        run("5. Node/certificate revocation + disconnectNode -> subsequent TLS 1.3 mTLS reconnect fails handshake",
+                MtlsNodeControlTest::testRevocationRejectsReconnect);
+
+        System.out.println("=== Summary: " + passed + " passed, " + failed + " failed ===");
+        if (failed > 0) {
+            System.exit(1);
+        }
+    }
+
+    private record EnrolledClient(String nodeId, KeyPair keys, X509Certificate cert, SSLContext sslContext) {
+    }
+
+    private static EnrolledClient enrollNode(
+            ClusterCertificateAuthority ca,
+            NodeEnrollmentService enrollment,
+            String nodeName,
+            String platform
+    ) {
+        JoinCode joinCode = enrollment.mintEnrollmentToken("admin", Duration.ofMinutes(15));
+        KeyPair keys = ClusterCertificateAuthority.generateEcP256KeyPair();
+        String csr = ClusterCertificateAuthority.createPkcs10Csr(keys, nodeName, null);
+        EnrollResult res = enrollment.enroll(joinCode.token(), nodeName, platform, csr, joinCode.caFingerprintSha256());
+        X509Certificate cert = ClusterCertificateAuthority.parseCertificatePem(res.clientCertPem());
+        SSLContext ctx = ca.createClientSslContext(keys, cert);
+        return new EnrolledClient(res.nodeId(), keys, cert, ctx);
+    }
+
+    private static SSLSocket connectMtls(EnrolledClient client, int port) throws IOException {
+        SSLSocket socket = (SSLSocket) client.sslContext().getSocketFactory().createSocket("127.0.0.1", port);
+        socket.setEnabledProtocols(new String[]{"TLSv1.3"});
+        socket.setSoTimeout(5_000);
+        socket.startHandshake();
+        return socket;
+    }
+
+    private static void sendRegisterFrame(SSLSocket socket, String nodeName, String platform) throws IOException {
+        String registerJson = "{"
+                + "\"type\":\"Register\","
+                + "\"nodeName\":\"" + nodeName + "\","
+                + "\"platform\":\"" + platform + "\","
+                + "\"capabilities\":{"
+                + "\"os\":\"windows\","
+                + "\"arch\":\"x86_64\","
+                + "\"cpuCores\":16,"
+                + "\"ramTotalBytes\":34359738368,"
+                + "\"ramAvailableBytes\":25769803776,"
+                + "\"gpuName\":\"RTX 4090\","
+                + "\"gpuVendor\":\"NVIDIA\","
+                + "\"computeBackend\":\"cuda\","
+                + "\"vramTotalBytes\":25769803776,"
+                + "\"vramAvailableBytes\":21474836480,"
+                + "\"networkBandwidthBps\":10000000000,"
+                + "\"diskCacheTotalBytes\":107374182400,"
+                + "\"diskCacheAvailableBytes\":85899345920,"
+                + "\"supportedDataTypes\":[\"FP16\",\"BF16\"],"
+                + "\"maxConcurrentSessions\":8"
+                + "},"
+                + "\"protocolVersions\":{"
+                + "\"daemonVersion\":\"2.1.0\","
+                + "\"engineVersion\":\"2.1.0\","
+                + "\"llamaCppCommit\":\"abc1234\","
+                + "\"ipcVersion\":1,"
+                + "\"controlVersion\":2,"
+                + "\"gpmsVersion\":1"
+                + "},"
+                + "\"cachedArtifacts\":[{"
+                + "\"modelId\":\"llama-3-8b\","
+                + "\"modelVersion\":\"1.0.0\","
+                + "\"manifestSha256\":\"deadbeef\","
+                + "\"hasGlobalTensors\":true,"
+                + "\"cachedLayers\":[0,1,2,3],"
+                + "\"cacheBytesUsed\":1073741824"
+                + "}]"
+                + "}";
+        writeFrame(socket.getOutputStream(), registerJson);
+    }
+
+    private static void testEnrollmentRegisterAndHeartbeat() throws Exception {
+        ClusterCertificateAuthority ca = ClusterCertificateAuthority.createSelfSigned("gpumesh-test-ca");
+        NodeEnrollmentService enrollment = new NodeEnrollmentService(ca, CLUSTER_ID, "127.0.0.1:9444");
+        NodeManager nodeManager = new NodeManager();
+
+        try (MtlsNodeControlServer server = new MtlsNodeControlServer(
+                "127.0.0.1", 0, ca, enrollment, nodeManager, null, null, null, CLUSTER_ID)) {
+            server.start();
+            int port = server.boundPort();
+            assertTrue(port > 0, "server boundPort > 0");
+
+            EnrolledClient node = enrollNode(ca, enrollment, "gpu-node-1", "windows-x86_64");
+            try (SSLSocket socket = connectMtls(node, port)) {
+                sendRegisterFrame(socket, "gpu-node-1", "windows-x86_64");
+
+                String registered = readFrame(socket.getInputStream());
+                assertContains(registered, "\"type\":\"Registered\"", "Registered type");
+                assertContains(registered, "\"nodeId\":\"" + node.nodeId() + "\"", "Registered nodeId");
+                assertContains(registered, "\"heartbeatMs\":2000", "Registered heartbeatMs");
+                assertContains(registered, "\"leaseMs\":15000", "Registered leaseMs");
+
+                assertTrue(server.isNodeConnected(node.nodeId()), "node connected after Register");
+                assertEquals(1, server.connectedNodeCount(), "connectedNodeCount == 1");
+
+                NodeView readyView = nodeManager.getNode(node.nodeId()).orElseThrow();
+                assertEquals(NodeState.READY, readyView.state(), "NodeManager transitioned to READY");
+                assertEquals("RTX 4090", readyView.capabilities().gpuName(), "capabilities stored");
+                assertEquals(2, readyView.protocolVersions().controlVersion(), "protocolVersions stored");
+                assertEquals(1, readyView.cachedArtifacts().size(), "cachedArtifacts stored");
+
+                String hbJson = "{"
+                        + "\"type\":\"Heartbeat\","
+                        + "\"seq\":42,"
+                        + "\"resources\":{"
+                        + "\"cpuUtilizationPct\":37.5,"
+                        + "\"ramUsedBytes\":8589934592,"
+                        + "\"gpuUtilizationPct\":84.2,"
+                        + "\"vramUsedBytes\":12884901888,"
+                        + "\"gpuTemperatureC\":68.5,"
+                        + "\"networkTxBps\":125000000,"
+                        + "\"networkRxBps\":98000000"
+                        + "},"
+                        + "\"workers\":[{"
+                        + "\"workerId\":\"w-0\","
+                        + "\"pipelineId\":\"pipe-hb\","
+                        + "\"pipelineGenerationId\":1,"
+                        + "\"activeSessions\":2,"
+                        + "\"queueDepth\":1,"
+                        + "\"kvUsedBytes\":536870912,"
+                        + "\"restartCount\":0,"
+                        + "\"quarantined\":false"
+                        + "}]"
+                        + "}";
+                writeFrame(socket.getOutputStream(), hbJson);
+
+                awaitCondition(() -> nodeManager.getNode(node.nodeId())
+                        .map(v -> v.lastHeartbeatSeq() == 42L)
+                        .orElse(false), "heartbeat seq 42 observed");
+
+                NodeView hbView = nodeManager.getNode(node.nodeId()).orElseThrow();
+                assertEquals(42L, hbView.lastHeartbeatSeq(), "lastHeartbeatSeq updated");
+                assertEquals(84.2, hbView.latestResources().gpuUtilizationPct(), "gpuUtilizationPct updated");
+                assertEquals(1, hbView.workerStatuses().size(), "workerStatuses updated");
+                assertEquals("w-0", hbView.workerStatuses().getFirst().workerId(), "workerId recorded");
+
+                // Leaving transitions node to OFFLINE and closes connection
+                writeFrame(socket.getOutputStream(), "{\"type\":\"Leaving\",\"deadlineMs\":1000,\"reason\":\"shutdown\"}");
+                awaitCondition(() -> !server.isNodeConnected(node.nodeId()), "node disconnected after Leaving");
+                assertEquals(NodeState.OFFLINE, nodeManager.getNode(node.nodeId()).orElseThrow().state(),
+                        "Leaving transitions node to OFFLINE");
+            }
+        }
+    }
+
+    private static void testAssignPipelineAndAllocateSessionAcks() throws Exception {
+        ClusterCertificateAuthority ca = ClusterCertificateAuthority.createSelfSigned("gpumesh-test-ca");
+        NodeEnrollmentService enrollment = new NodeEnrollmentService(ca, CLUSTER_ID, "127.0.0.1:9444");
+        NodeManager nodeManager = new NodeManager();
+        PipelineLifecycleManager lifecycle = new PipelineLifecycleManager();
+
+        try (MtlsNodeControlServer server = new MtlsNodeControlServer(
+                "127.0.0.1", 0, ca, enrollment, nodeManager, lifecycle, null, null, CLUSTER_ID)) {
+            server.start();
+            int port = server.boundPort();
+
+            EnrolledClient nodeA = enrollNode(ca, enrollment, "node-a", "linux-x86_64");
+            EnrolledClient nodeB = enrollNode(ca, enrollment, "node-b", "linux-x86_64");
+
+            try (SSLSocket sockA = connectMtls(nodeA, port);
+                 SSLSocket sockB = connectMtls(nodeB, port)) {
+                sendRegisterFrame(sockA, "node-a", "linux-x86_64");
+                sendRegisterFrame(sockB, "node-b", "linux-x86_64");
+                assertContains(readFrame(sockA.getInputStream()), "\"type\":\"Registered\"", "nodeA Registered");
+                assertContains(readFrame(sockB.getInputStream()), "\"type\":\"Registered\"", "nodeB Registered");
+
+                List<StageSpec> stages = List.of(
+                        new StageSpec(nodeA.nodeId(), "worker-0", StageRole.FIRST, 0, 0, 15, "cuda", 16),
+                        new StageSpec(nodeB.nodeId(), "worker-1", StageRole.LAST, 1, 16, 31, "cuda", 16));
+                PipelineRecord created = lifecycle.createPipeline("pipe-mtls-1", "llama-3-8b", "1.0.0", stages);
+                PipelineRecord loading = lifecycle.beginLoading("pipe-mtls-1", "cmd-assign-1");
+                assertEquals(PipelineState.LOADING, loading.state(), "pipeline in LOADING");
+
+                assertTrue(server.sendAssignPipeline(nodeA.nodeId(), "cmd-assign-1", loading), "AssignPipeline -> A");
+                assertTrue(server.sendAssignPipeline(nodeB.nodeId(), "cmd-assign-1", loading), "AssignPipeline -> B");
+
+                String pushA = readFrame(sockA.getInputStream());
+                String pushB = readFrame(sockB.getInputStream());
+                assertContains(pushA, "\"type\":\"AssignPipeline\"", "nodeA received AssignPipeline");
+                assertContains(pushB, "\"pipelineId\":\"pipe-mtls-1\"", "nodeB received pipelineId");
+
+                // Stage 0 acks LOAD_SHARD -> still LOADING
+                writeFrame(sockA.getOutputStream(), "{"
+                        + "\"type\":\"CommandResult\","
+                        + "\"commandId\":\"cmd-assign-1\","
+                        + "\"commandType\":\"LOAD_SHARD\","
+                        + "\"pipelineId\":\"pipe-mtls-1\","
+                        + "\"generation\":1,"
+                        + "\"stageIndex\":0,"
+                        + "\"success\":true"
+                        + "}");
+                Thread.sleep(50);
+                assertEquals(PipelineState.LOADING,
+                        lifecycle.getPipeline("pipe-mtls-1").orElseThrow().state(),
+                        "remains LOADING until stage 1 acks");
+
+                // Stage 1 acks LOAD_SHARD -> LOADING -> ACTIVE
+                writeFrame(sockB.getOutputStream(), "{"
+                        + "\"type\":\"CommandResult\","
+                        + "\"commandId\":\"cmd-assign-1\","
+                        + "\"commandType\":\"LOAD_SHARD\","
+                        + "\"pipelineId\":\"pipe-mtls-1\","
+                        + "\"generation\":1,"
+                        + "\"stageIndex\":1,"
+                        + "\"success\":true"
+                        + "}");
+                awaitCondition(() -> lifecycle.getPipeline("pipe-mtls-1")
+                        .map(r -> r.state() == PipelineState.ACTIVE)
+                        .orElse(false), "pipeline transitions LOADING -> ACTIVE");
+
+                // AllocateSession PREPARE -> COMMIT barrier
+                lifecycle.prepareSession("sess-mtls-1", "pipe-mtls-1", created.generation());
+                assertTrue(server.sendAllocateSession(
+                        nodeA.nodeId(), "cmd-alloc-p1", "sess-mtls-1", 1L, "pipe-mtls-1", 1L, AllocatePhase.PREPARE),
+                        "AllocateSession PREPARE -> A");
+                assertTrue(server.sendAllocateSession(
+                        nodeB.nodeId(), "cmd-alloc-p1", "sess-mtls-1", 1L, "pipe-mtls-1", 1L, AllocatePhase.PREPARE),
+                        "AllocateSession PREPARE -> B");
+
+                assertContains(readFrame(sockA.getInputStream()), "\"phase\":\"PREPARE\"", "A got PREPARE");
+                assertContains(readFrame(sockB.getInputStream()), "\"phase\":\"PREPARE\"", "B got PREPARE");
+
+                writeFrame(sockA.getOutputStream(), "{"
+                        + "\"type\":\"CommandResult\","
+                        + "\"commandId\":\"cmd-alloc-p1\","
+                        + "\"commandType\":\"ALLOCATE_SESSION\","
+                        + "\"pipelineId\":\"pipe-mtls-1\","
+                        + "\"generation\":1,"
+                        + "\"stageIndex\":0,"
+                        + "\"sessionId\":\"sess-mtls-1\","
+                        + "\"phase\":\"PREPARE\","
+                        + "\"success\":true"
+                        + "}");
+                writeFrame(sockB.getOutputStream(), "{"
+                        + "\"type\":\"CommandResult\","
+                        + "\"commandId\":\"cmd-alloc-p1\","
+                        + "\"commandType\":\"ALLOCATE_SESSION\","
+                        + "\"pipelineId\":\"pipe-mtls-1\","
+                        + "\"generation\":1,"
+                        + "\"stageIndex\":1,"
+                        + "\"sessionId\":\"sess-mtls-1\","
+                        + "\"phase\":\"PREPARE\","
+                        + "\"success\":true"
+                        + "}");
+                Thread.sleep(60);
+                assertEquals(AllocatePhase.PREPARE,
+                        lifecycle.getSessionPhase("sess-mtls-1").orElseThrow(),
+                        "session phase stays PREPARE until COMMIT");
+
+                assertTrue(server.sendAllocateSession(
+                        nodeA.nodeId(), "cmd-alloc-c1", "sess-mtls-1", 1L, "pipe-mtls-1", 1L, AllocatePhase.COMMIT),
+                        "AllocateSession COMMIT -> A");
+                assertContains(readFrame(sockA.getInputStream()), "\"phase\":\"COMMIT\"", "A got COMMIT");
+
+                writeFrame(sockA.getOutputStream(), "{"
+                        + "\"type\":\"CommandResult\","
+                        + "\"commandId\":\"cmd-alloc-c1\","
+                        + "\"commandType\":\"ALLOCATE_SESSION\","
+                        + "\"pipelineId\":\"pipe-mtls-1\","
+                        + "\"generation\":1,"
+                        + "\"stageIndex\":0,"
+                        + "\"sessionId\":\"sess-mtls-1\","
+                        + "\"phase\":\"COMMIT\","
+                        + "\"success\":true"
+                        + "}");
+
+                awaitCondition(() -> lifecycle.getSessionPhase("sess-mtls-1")
+                        .map(p -> p == AllocatePhase.COMMIT)
+                        .orElse(false), "session phase advances PREPARE -> COMMIT");
+            }
+        }
+    }
+
+    private static void testTokenEventAndTokenAck() throws Exception {
+        ClusterCertificateAuthority ca = ClusterCertificateAuthority.createSelfSigned("gpumesh-test-ca");
+        NodeEnrollmentService enrollment = new NodeEnrollmentService(ca, CLUSTER_ID, "127.0.0.1:9444");
+        NodeManager nodeManager = new NodeManager();
+        TokenCommitManager tokenCommit = new TokenCommitManager((_, _) -> {}, (_, _, _, _, _) -> {});
+
+        tokenCommit.createSession("sess-tok-1", 3L);
+        tokenCommit.startTurn("sess-tok-1", "turn-1");
+
+        try (MtlsNodeControlServer server = new MtlsNodeControlServer(
+                "127.0.0.1", 0, ca, enrollment, nodeManager, null, tokenCommit, null, CLUSTER_ID)) {
+            server.start();
+            EnrolledClient node = enrollNode(ca, enrollment, "last-stage-node", "linux-x86_64");
+
+            try (SSLSocket socket = connectMtls(node, server.boundPort())) {
+                sendRegisterFrame(socket, "last-stage-node", "linux-x86_64");
+                assertContains(readFrame(socket.getInputStream()), "\"type\":\"Registered\"", "Registered");
+
+                int[] tokenIds = new int[]{0, 128001, Integer.MAX_VALUE};
+                for (int i = 0; i < tokenIds.length; i++) {
+                    long idx = i + 1L;
+                    String finish = (i == tokenIds.length - 1) ? "EOS_TOKEN" : "UNSPECIFIED";
+                    String evJson = "{"
+                            + "\"type\":\"TokenEvent\","
+                            + "\"sessionId\":\"sess-tok-1\","
+                            + "\"turnId\":\"turn-1\","
+                            + "\"generation\":3,"
+                            + "\"tokenIndex\":" + idx + ","
+                            + "\"tokenId\":" + tokenIds[i] + ","
+                            + "\"finishReason\":\"" + finish + "\""
+                            + "}";
+                    writeFrame(socket.getOutputStream(), evJson);
+
+                    String ack = readFrame(socket.getInputStream());
+                    assertContains(ack, "\"type\":\"TokenAck\"", "TokenAck type");
+                    assertContains(ack, "\"sessionId\":\"sess-tok-1\"", "TokenAck sessionId");
+                    assertContains(ack, "\"generation\":3", "TokenAck generation");
+                    assertContains(ack, "\"committedThroughIndex\":" + idx, "TokenAck committedThroughIndex=" + idx);
+                }
+
+                // Stale generation TokenEvent must not advance committedThroughIndex
+                String staleJson = "{"
+                        + "\"type\":\"TokenEvent\","
+                        + "\"sessionId\":\"sess-tok-1\","
+                        + "\"turnId\":\"turn-1\","
+                        + "\"generation\":2,"
+                        + "\"tokenIndex\":4,"
+                        + "\"tokenId\":42,"
+                        + "\"finishReason\":\"UNSPECIFIED\""
+                        + "}";
+                writeFrame(socket.getOutputStream(), staleJson);
+                String staleAck = readFrame(socket.getInputStream());
+                assertContains(staleAck, "\"committedThroughIndex\":3", "stale TokenEvent keeps committedThroughIndex=3");
+
+                SessionSnapshot snap = tokenCommit.snapshot("sess-tok-1");
+                assertEquals(3L, snap.lastCommitted(), "TokenCommitManager lastCommitted == 3");
+                assertEquals(1L, snap.staleDropCount(), "staleDropCount == 1");
+            }
+        }
+    }
+
+    private static void testImmediateStageFailureRecovery() throws Exception {
+        ClusterCertificateAuthority ca = ClusterCertificateAuthority.createSelfSigned("gpumesh-test-ca");
+        NodeEnrollmentService enrollment = new NodeEnrollmentService(ca, CLUSTER_ID, "127.0.0.1:9444");
+        NodeManager nodeManager = new NodeManager();
+        PipelineLifecycleManager lifecycle = new PipelineLifecycleManager();
+        JobOrchestrator orchestrator = new JobOrchestrator(new PipelineScheduler(), new TelemetryHub());
+
+        // 3 GiB VRAM each for a ~4.375 GiB model => scheduler splits across 2 workers, leaving 1 spare for recovery
+        Instant now = Instant.now();
+        for (int i = 0; i < 3; i++) {
+            orchestrator.registerWorker(new WorkerSnapshot(
+                    "w-" + i,
+                    WorkerState.AVAILABLE,
+                    3L * GIB,
+                    0L,
+                    16L * GIB,
+                    16L * GIB,
+                    0,
+                    4,
+                    "127.0.0.1",
+                    5000 + i,
+                    now), "cuda");
+        }
+
+        List<JobDispatch> dispatches = new CopyOnWriteArrayList<>();
+        CountDownLatch recoveryLatch = new CountDownLatch(2);
+        orchestrator.setDispatcher(dispatch -> {
+            dispatches.add(dispatch);
+            recoveryLatch.countDown();
+        });
+
+        JobSubmissionResult sub = orchestrator.submitJob(
+                "llama-3-8b",
+                "Recover immediately on StageFailure",
+                16,
+                4L * GIB,
+                128L * MIB,
+                256L * MIB,
+                SamplingConfig.greedyDefault(),
+                new StopConfig(List.of(2), 8, List.of()));
+        String orchSessionId = sub.sessionId();
+        PipelineAssignment initialPipeline = sub.pipeline();
+        assertTrue(initialPipeline.stages().size() >= 2, "initial pipeline spans >= 2 workers");
+        String failingWorkerId = initialPipeline.stages().getLast().workerId();
+        int failingStageIdx = initialPipeline.stages().getLast().stageId();
+
+        // Record one committed token so recovery replay preserves it
+        orchestrator.recordTokenEvent(
+                orchSessionId,
+                new TokenEvent(101, 0, false, FinishReason.UNSPECIFIED, Instant.now()),
+                "Hello");
+
+        try (MtlsNodeControlServer server = new MtlsNodeControlServer(
+                "127.0.0.1", 0, ca, enrollment, nodeManager, lifecycle, null, orchestrator, CLUSTER_ID)) {
+            server.start();
+            EnrolledClient node = enrollNode(ca, enrollment, "stage-fail-node", "linux-x86_64");
+
+            List<StageSpec> pipeStages = List.of(
+                    new StageSpec(node.nodeId(), initialPipeline.stages().getFirst().workerId(),
+                            StageRole.FIRST, 0, 0, 7, "cuda", 8),
+                    new StageSpec(node.nodeId(), failingWorkerId,
+                            StageRole.LAST, failingStageIdx, 8, 15, "cuda", 8));
+            lifecycle.createPipeline("pipe-fail-1", "llama-3-8b", "1.0.0", pipeStages);
+            lifecycle.beginLoading("pipe-fail-1", "cmd-load-fail");
+            lifecycle.markStageActivated("pipe-fail-1", 0, 1L);
+            lifecycle.markStageActivated("pipe-fail-1", failingStageIdx, 1L);
+            assertEquals(PipelineState.ACTIVE, lifecycle.getPipeline("pipe-fail-1").orElseThrow().state(),
+                    "pipeline ACTIVE before StageFailure");
+
+            try (SSLSocket socket = connectMtls(node, server.boundPort())) {
+                sendRegisterFrame(socket, "stage-fail-node", "linux-x86_64");
+                assertContains(readFrame(socket.getInputStream()), "\"type\":\"Registered\"", "Registered");
+
+                // Send immediate StageFailure (must recover immediately without waiting for heartbeat timeout)
+                String stageFailJson = "{"
+                        + "\"type\":\"StageFailure\","
+                        + "\"pipelineId\":\"pipe-fail-1\","
+                        + "\"generation\":1,"
+                        + "\"stageIndex\":" + failingStageIdx + ","
+                        + "\"workerId\":\"" + failingWorkerId + "\","
+                        + "\"reason\":\"worker_sigsegv\","
+                        + "\"exitCode\":139,"
+                        + "\"quarantined\":true,"
+                        + "\"affectedSessionIds\":[\"" + orchSessionId + "\"]"
+                        + "}";
+                writeFrame(socket.getOutputStream(), stageFailJson);
+
+                assertTrue(recoveryLatch.await(2, TimeUnit.SECONDS),
+                        "JobOrchestrator recovery dispatch triggered immediately on StageFailure");
+                awaitCondition(() -> lifecycle.getPipeline("pipe-fail-1")
+                        .map(r -> r.state() == PipelineState.FAILED)
+                        .orElse(false), "PipelineLifecycleManager transitioned to FAILED");
+
+                assertEquals(2, dispatches.size(), "initial + recovery dispatch captured");
+                JobDispatch recovered = dispatches.get(1);
+                assertEquals(1, recovered.pipeline().pipelineEpoch(), "recovery pipelineEpoch == 1");
+                assertEquals(1, recovered.sequencePosOffset(), "committed token offset preserved");
+                assertTrue(recovered.pipeline().stages().stream().noneMatch(s -> s.workerId().equals(failingWorkerId)),
+                        "recovery pipeline excludes failed worker");
+                assertEquals(SessionState.PREFILLING, orchestrator.getSessionState(orchSessionId).orElseThrow(),
+                        "recovered session back in PREFILLING");
+                assertTrue(nodeManager.getNode(node.nodeId()).orElseThrow().quarantined(),
+                        "quarantined flag reflected in NodeManager");
+            }
+        }
+    }
+
+    private static void testRevocationRejectsReconnect() throws Exception {
+        ClusterCertificateAuthority ca = ClusterCertificateAuthority.createSelfSigned("gpumesh-test-ca");
+        NodeEnrollmentService enrollment = new NodeEnrollmentService(ca, CLUSTER_ID, "127.0.0.1:9444");
+        NodeManager nodeManager = new NodeManager();
+
+        try (MtlsNodeControlServer server = new MtlsNodeControlServer(
+                "127.0.0.1", 0, ca, enrollment, nodeManager, null, null, null, CLUSTER_ID)) {
+            server.start();
+            int port = server.boundPort();
+            EnrolledClient node = enrollNode(ca, enrollment, "revokable-node", "windows-x86_64");
+
+            try (SSLSocket socket = connectMtls(node, port)) {
+                sendRegisterFrame(socket, "revokable-node", "windows-x86_64");
+                assertContains(readFrame(socket.getInputStream()), "\"type\":\"Registered\"", "initial Registered");
+                assertTrue(server.isNodeConnected(node.nodeId()), "connected before revocation");
+
+                // Revoke node in NodeEnrollmentService & disconnect active stream
+                enrollment.revokeNode(node.nodeId());
+                nodeManager.revokeNode(node.nodeId());
+                assertTrue(server.disconnectNode(node.nodeId()), "disconnectNode returned true");
+                assertTrue(!server.isNodeConnected(node.nodeId()), "node no longer connected");
+            }
+
+            // Fresh TLS 1.3 mTLS reconnect with revoked node/cert must fail
+            boolean reconnectFailed = false;
+            try (SSLSocket retry = (SSLSocket) node.sslContext().getSocketFactory().createSocket("127.0.0.1", port)) {
+                retry.setEnabledProtocols(new String[]{"TLSv1.3"});
+                retry.setSoTimeout(3_000);
+                retry.startHandshake();
+                // In TLS 1.3, server alert after CertificateVerify can arrive on first frame I/O
+                sendRegisterFrame(retry, "revokable-node", "windows-x86_64");
+                readFrame(retry.getInputStream());
+            } catch (IOException expected) {
+                reconnectFailed = true;
+            }
+            assertTrue(reconnectFailed, "revoked node TLS 1.3 mTLS reconnect must fail");
+            assertTrue(!server.isNodeConnected(node.nodeId()), "revoked node remains disconnected");
+        }
+    }
+
+    private static void writeFrame(OutputStream out, String json) throws IOException {
+        byte[] payload = json.getBytes(StandardCharsets.UTF_8);
+        int len = payload.length;
+        byte[] header = new byte[]{
+                (byte) (len & 0xFF),
+                (byte) ((len >>> 8) & 0xFF),
+                (byte) ((len >>> 16) & 0xFF),
+                (byte) ((len >>> 24) & 0xFF)
+        };
+        out.write(header);
+        out.write(payload);
+        out.flush();
+    }
+
+    private static String readFrame(InputStream in) throws IOException {
+        byte[] header = new byte[4];
+        readFully(in, header, 4);
+        int len = (header[0] & 0xFF)
+                | ((header[1] & 0xFF) << 8)
+                | ((header[2] & 0xFF) << 16)
+                | ((header[3] & 0xFF) << 24);
+        if (len <= 0 || len > MtlsNodeControlServer.MAX_FRAME_BYTES) {
+            throw new IOException("Invalid frame length: " + len);
+        }
+        byte[] payload = new byte[len];
+        readFully(in, payload, len);
+        return new String(payload, StandardCharsets.UTF_8);
+    }
+
+    private static void readFully(InputStream in, byte[] buf, int len) throws IOException {
+        int off = 0;
+        while (off < len) {
+            int n = in.read(buf, off, len - off);
+            if (n < 0) {
+                throw new EOFException("Unexpected EOF");
+            }
+            off += n;
+        }
+    }
+
+    private static void awaitCondition(BooleanSupplier cond, String desc) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        while (System.nanoTime() < deadline) {
+            if (cond.getAsBoolean()) {
+                return;
+            }
+            Thread.sleep(15);
+        }
+        throw new AssertionError("Timed out waiting for: " + desc);
+    }
+
+    @FunctionalInterface
+    private interface ThrowingRunnable {
+        void run() throws Exception;
+    }
+
+    private static void run(String name, ThrowingRunnable test) {
+        try {
+            test.run();
+            passed++;
+            System.out.println("  [PASS] " + name);
+        } catch (Throwable ex) {
+            failed++;
+            System.out.println("  [FAIL] " + name + " -> " + ex.getMessage());
+            ex.printStackTrace(System.out);
+        }
+    }
+
+    private static void assertEquals(Object expected, Object actual, String message) {
+        if (!Objects.equals(expected, actual)) {
+            throw new AssertionError(message + ": expected <" + expected + "> but got <" + actual + ">");
+        }
+    }
+
+    private static void assertTrue(boolean condition, String message) {
+        if (!condition) {
+            throw new AssertionError(message + ": expected true");
+        }
+    }
+
+    private static void assertContains(String haystack, String needle, String message) {
+        if (haystack == null || !haystack.contains(needle)) {
+            throw new AssertionError(message + ": expected <" + haystack + "> to contain <" + needle + ">");
+        }
+    }
+}

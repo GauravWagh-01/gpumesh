@@ -24,6 +24,12 @@ public interface ICoordinatorClient
     Task<IReadOnlyList<ModelCatalogDto>> GetModelsAsync(CancellationToken ct = default) =>
         Task.FromResult<IReadOnlyList<ModelCatalogDto>>([]);
 
+    Task<IReadOnlyList<ClusterNodeDto>> GetNodesAsync(CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<ClusterNodeDto>>([]);
+
+    Task<ClusterStatusDto?> GetClusterStatusAsync(CancellationToken ct = default) =>
+        Task.FromResult<ClusterStatusDto?>(null);
+
     IAsyncEnumerable<TokenChunkEvent> StreamTokensAsync(string sessionId, CancellationToken ct = default);
 }
 
@@ -138,6 +144,51 @@ public sealed class CoordinatorClient : ICoordinatorClient
             .ConfigureAwait(false);
 
         return payload?.Models ?? [];
+    }
+
+    public async Task<IReadOnlyList<ClusterNodeDto>> GetNodesAsync(CancellationToken ct = default)
+    {
+        var endpoint = BuildRestUri("api/v1/nodes");
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Get, endpoint);
+        ApplyBearerAuth(httpRequest);
+
+        using var response = await _httpClient.SendAsync(httpRequest, ct).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+
+        await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var doc = await JsonDocument.ParseAsync(stream, cancellationToken: ct).ConfigureAwait(false);
+
+        if (doc.RootElement.ValueKind == JsonValueKind.Array)
+        {
+            return doc.RootElement.Deserialize<ClusterNodeDto[]>(GpumeshJson.Options) ?? [];
+        }
+
+        if (doc.RootElement.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in doc.RootElement.EnumerateObject())
+            {
+                if (string.Equals(prop.Name, "nodes", StringComparison.OrdinalIgnoreCase))
+                {
+                    return prop.Value.Deserialize<ClusterNodeDto[]>(GpumeshJson.Options) ?? [];
+                }
+            }
+        }
+
+        return [];
+    }
+
+    public async Task<ClusterStatusDto?> GetClusterStatusAsync(CancellationToken ct = default)
+    {
+        var endpoint = BuildRestUri("api/v1/cluster/status");
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Get, endpoint);
+        ApplyBearerAuth(httpRequest);
+
+        using var response = await _httpClient.SendAsync(httpRequest, ct).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+
+        await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        return await JsonSerializer.DeserializeAsync<ClusterStatusDto>(stream, GpumeshJson.Options, ct)
+            .ConfigureAwait(false);
     }
 
     public async Task<ExecutionSummaryDto?> GetSessionAsync(string sessionId, CancellationToken ct = default)

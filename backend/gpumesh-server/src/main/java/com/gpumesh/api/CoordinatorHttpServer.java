@@ -9,12 +9,14 @@ import com.gpumesh.control.JobOrchestrator.WorkerView;
 import com.gpumesh.control.NodeManager;
 import com.gpumesh.control.NodeManager.CachedArtifact;
 import com.gpumesh.control.NodeManager.EnrollmentTokenResult;
+import com.gpumesh.control.NodeManager.LinkProbeMetric;
 import com.gpumesh.control.NodeManager.NodeCapabilities;
 import com.gpumesh.control.NodeManager.NodeStateTransition;
 import com.gpumesh.control.NodeManager.NodeView;
 import com.gpumesh.control.NodeManager.ProtocolVersions;
 import com.gpumesh.control.NodeManager.ResourceSnapshot;
 import com.gpumesh.control.NodeManager.WorkerStatus;
+import com.gpumesh.control.PipelineLifecycleManager;
 import com.gpumesh.control.TokenCommitManager;
 import com.gpumesh.control.TokenCommitManager.PublishedTokenEvent;
 import com.gpumesh.control.TokenCommitManager.ReconnectOutcome;
@@ -40,6 +42,7 @@ import com.gpumesh.security.NodeEnrollmentService;
 import com.gpumesh.security.NodeEnrollmentService.EnrollResult;
 import com.gpumesh.security.NodeEnrollmentService.EnrollmentException;
 import com.gpumesh.security.NodeEnrollmentService.JoinCode;
+import com.gpumesh.security.NodeEnrollmentService.RenewResult;
 import com.gpumesh.telemetry.TelemetryHub.ClusterSummary;
 import com.sun.net.httpserver.Headers;
 import com.sun.net.httpserver.HttpExchange;
@@ -52,6 +55,8 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.security.KeyPair;
+import java.security.cert.X509Certificate;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
@@ -134,6 +139,7 @@ public final class CoordinatorHttpServer {
     private volatile ClusterCertificateAuthority clusterCa;
     private volatile NodeEnrollmentService nodeEnrollmentService;
     private volatile TokenCommitManager tokenCommitManager;
+    private volatile PipelineLifecycleManager pipelineLifecycleManager;
     private final ConcurrentHashMap<String, String> modelManifests = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> messageIdempotencyResponses = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, V2SessionRecord> v2Sessions = new ConcurrentHashMap<>();
@@ -231,6 +237,7 @@ public final class CoordinatorHttpServer {
                 : new TokenCommitManager(
                         (_, _) -> {},
                         (_, _, _, _, _) -> {});
+        this.pipelineLifecycleManager = new PipelineLifecycleManager();
     }
 
     public JobOrchestrator orchestrator() {
@@ -259,6 +266,15 @@ public final class CoordinatorHttpServer {
 
     public void setTokenCommitManager(TokenCommitManager tokenCommitManager) {
         this.tokenCommitManager = Objects.requireNonNull(tokenCommitManager, "tokenCommitManager must not be null");
+    }
+
+    public PipelineLifecycleManager pipelineLifecycleManager() {
+        return pipelineLifecycleManager;
+    }
+
+    public void setPipelineLifecycleManager(PipelineLifecycleManager pipelineLifecycleManager) {
+        this.pipelineLifecycleManager = Objects.requireNonNull(
+                pipelineLifecycleManager, "pipelineLifecycleManager must not be null");
     }
 
     public void setNodeEnrollmentService(
@@ -513,6 +529,15 @@ public final class CoordinatorHttpServer {
                 return;
             }
 
+            if ("/api/v1/cluster/links".equals(path)) {
+                if (!"GET".equals(method)) {
+                    sendMethodNotAllowed(exchange, "GET");
+                    return;
+                }
+                handleClusterLinks(exchange);
+                return;
+            }
+
             if ("/api/v1/models".equals(path)) {
                 if ("GET".equals(method)) {
                     handleListModels(exchange);
@@ -600,6 +625,26 @@ public final class CoordinatorHttpServer {
                     return;
                 }
                 handleRevokeNode(exchange, revokeNodeId);
+                return;
+            }
+
+            String rotateNodeId = matchSingleSegment(path, "/api/v1/nodes/", "/rotate");
+            if (rotateNodeId != null) {
+                if (!"POST".equals(method)) {
+                    sendMethodNotAllowed(exchange, "POST");
+                    return;
+                }
+                handleRotateNode(exchange, rotateNodeId);
+                return;
+            }
+
+            String probesNodeId = matchSingleSegment(path, "/api/v1/nodes/", "/probes");
+            if (probesNodeId != null) {
+                if (!"POST".equals(method)) {
+                    sendMethodNotAllowed(exchange, "POST");
+                    return;
+                }
+                handleRecordNodeProbe(exchange, probesNodeId);
                 return;
             }
 
@@ -1305,6 +1350,7 @@ public final class CoordinatorHttpServer {
         }
         EnrollResult result = nodeEnrollmentService.enroll(token, nodeName, platform, csrPem, caFingerprint);
         nodeManager.enrollNode(result.nodeId(), nodeName, platform);
+        nodeManager.rotateNodeCertificate(result.nodeId(), result.serial(), result.clientCertPem());
         JsonWriter w = new JsonWriter();
         w.beginObject()
                 .field("nodeId", result.nodeId())
@@ -1322,6 +1368,7 @@ public final class CoordinatorHttpServer {
         int deadlineSeconds = optionalInt(body, "deadlineSeconds", 120);
         boolean force = optionalBoolean(body, "force", false);
         NodeView updated = nodeManager.drainNode(nodeId, deadlineSeconds, force);
+        pipelineLifecycleManager.drainActivePipelinesForNode(nodeId);
         JsonWriter w = new JsonWriter();
         writeNodeJson(w, updated, null);
         sendJson(exchange, 202, w.toString());
@@ -1340,6 +1387,129 @@ public final class CoordinatorHttpServer {
         JsonWriter w = new JsonWriter();
         writeNodeJson(w, updated, null);
         sendJson(exchange, 200, w.toString());
+    }
+
+    private void handleRotateNode(HttpExchange exchange, String nodeId) throws IOException {
+        NodeView node = nodeManager.requireNodeView(nodeId);
+        if (node.certificateRevoked()) {
+            throw new IllegalStateException("Node certificate is revoked: " + nodeId);
+        }
+        String raw = readBodyUtf8(exchange);
+        Map<String, Object> body = raw.isBlank() ? Map.of() : requireJsonObject(raw);
+        String csrPem = optionalString(body, "csrPem");
+        if (csrPem == null || csrPem.isBlank()) {
+            KeyPair generated = ClusterCertificateAuthority.generateEcP256KeyPair();
+            String spiffeUri = "spiffe://gpumesh/" + DEFAULT_CLUSTER_ID + "/node/" + nodeId;
+            csrPem = ClusterCertificateAuthority.createPkcs10Csr(generated, node.nodeName(), spiffeUri);
+        }
+
+        String previousSerial = node.activeCertSerial();
+        String newSerial;
+        String newCertPem;
+        String caCertPem;
+        Instant expiresAt;
+        boolean previousSerialRevoked = false;
+
+        if (previousSerial != null && !previousSerial.isBlank()) {
+            try {
+                RenewResult renewed = nodeEnrollmentService.renewCertificate(nodeId, previousSerial, csrPem);
+                nodeEnrollmentService.revokeCertificate(previousSerial);
+                previousSerialRevoked = nodeEnrollmentService.isCertificateRevoked(previousSerial);
+                newSerial = renewed.serial();
+                newCertPem = renewed.clientCertPem();
+                caCertPem = renewed.caCertPem();
+                expiresAt = renewed.notAfter();
+            } catch (EnrollmentException ex) {
+                if (ex.errorCode() != NodeEnrollmentService.ErrorCode.NOT_FOUND) {
+                    throw ex;
+                }
+                ClusterCertificateAuthority.ParsedCsr parsed = ClusterCertificateAuthority.parseAndVerifyCsr(csrPem);
+                X509Certificate cert = clusterCa.signNodeCertificate(
+                        parsed.publicKey(),
+                        node.nodeName(),
+                        DEFAULT_CLUSTER_ID,
+                        nodeId);
+                newSerial = ClusterCertificateAuthority.formatSerialHex(cert.getSerialNumber());
+                newCertPem = ClusterCertificateAuthority.toPem(cert);
+                caCertPem = clusterCa.caCertificatePem();
+                expiresAt = cert.getNotAfter().toInstant();
+            }
+        } else {
+            ClusterCertificateAuthority.ParsedCsr parsed = ClusterCertificateAuthority.parseAndVerifyCsr(csrPem);
+            X509Certificate cert = clusterCa.signNodeCertificate(
+                    parsed.publicKey(),
+                    node.nodeName(),
+                    DEFAULT_CLUSTER_ID,
+                    nodeId);
+            newSerial = ClusterCertificateAuthority.formatSerialHex(cert.getSerialNumber());
+            newCertPem = ClusterCertificateAuthority.toPem(cert);
+            caCertPem = clusterCa.caCertificatePem();
+            expiresAt = cert.getNotAfter().toInstant();
+        }
+
+        nodeManager.rotateNodeCertificate(nodeId, newSerial, newCertPem);
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .field("nodeId", nodeId)
+                .field("serial", newSerial)
+                .field("previousSerialRevoked", previousSerialRevoked)
+                .fieldNullable("previousSerial", previousSerial)
+                .field("certificatePem", newCertPem)
+                .field("caCertificatePem", caCertPem)
+                .field("expiresAtUtc", expiresAt.toString())
+                .endObject();
+        sendJson(exchange, 200, w.toString());
+    }
+
+    private void handleRecordNodeProbe(HttpExchange exchange, String nodeId) throws IOException {
+        Map<String, Object> body = requireJsonObject(readBodyUtf8(exchange));
+        String targetNodeId = requireString(body, "targetNodeId");
+        double rttMs = requireDouble(body, "rttMs");
+        double bandwidthMbps = requireDouble(body, "bandwidthMbps");
+        double packetLossPct = optionalDouble(body, "packetLossPct", 0.0);
+        Instant measuredAtUtc = Instant.now();
+        String rawMeasured = optionalString(body, "measuredAtUtc");
+        if (rawMeasured != null && !rawMeasured.isBlank()) {
+            try {
+                measuredAtUtc = Instant.parse(rawMeasured.trim());
+            } catch (DateTimeParseException ex) {
+                throw new IllegalArgumentException("Invalid measuredAtUtc timestamp: " + rawMeasured);
+            }
+        }
+        LinkProbeMetric metric = nodeManager.recordLinkProbe(new LinkProbeMetric(
+                nodeId,
+                targetNodeId,
+                rttMs,
+                bandwidthMbps,
+                packetLossPct,
+                measuredAtUtc));
+        JsonWriter w = new JsonWriter();
+        writeLinkProbeJson(w, metric);
+        sendJson(exchange, 200, w.toString());
+    }
+
+    private void handleClusterLinks(HttpExchange exchange) throws IOException {
+        List<LinkProbeMetric> links = nodeManager.getLinkProbes();
+        JsonWriter arr = new JsonWriter();
+        arr.beginArray();
+        for (LinkProbeMetric metric : links) {
+            writeLinkProbeJson(arr, metric);
+        }
+        arr.endArray();
+        JsonWriter w = new JsonWriter();
+        w.beginObject().fieldRaw("links", arr.toString()).endObject();
+        sendJson(exchange, 200, w.toString());
+    }
+
+    private static void writeLinkProbeJson(JsonWriter w, LinkProbeMetric metric) {
+        w.beginObject()
+                .field("sourceNodeId", metric.sourceNodeId())
+                .field("targetNodeId", metric.targetNodeId())
+                .field("rttMs", metric.rttMs())
+                .field("bandwidthMbps", metric.bandwidthMbps())
+                .field("packetLossPct", metric.packetLossPct())
+                .field("measuredAtUtc", metric.measuredAtUtc().toString())
+                .endObject();
     }
 
     private static String serializeModelsArray(List<ModelCatalogEntry> entries) {
@@ -1401,6 +1571,7 @@ public final class CoordinatorHttpServer {
                 .field("consecutiveGoodHeartbeats", view.consecutiveGoodHeartbeats())
                 .field("drainDeadlineSeconds", view.drainDeadlineSeconds())
                 .field("drainForce", view.drainForce())
+                .fieldNullable("activeCertSerial", view.activeCertSerial())
                 .fieldRaw("capabilities", serializeCapabilities(view.capabilities()))
                 .fieldRaw("protocolVersions", serializeProtocolVersions(view.protocolVersions()))
                 .fieldRaw("cachedArtifacts", serializeCachedArtifacts(view.cachedArtifacts()))
@@ -2821,6 +2992,21 @@ public final class CoordinatorHttpServer {
             throw new IllegalArgumentException("Field '" + key + "' out of int32 range");
         }
         return (int) l;
+    }
+
+    private static double requireDouble(Map<String, Object> map, String key) {
+        Object value = map.get(key);
+        if (value == null) {
+            throw new IllegalArgumentException("Missing required field: " + key);
+        }
+        if (!(value instanceof Number num)) {
+            throw new IllegalArgumentException("Field '" + key + "' must be a number");
+        }
+        double d = num.doubleValue();
+        if (!Double.isFinite(d)) {
+            throw new IllegalArgumentException("Field '" + key + "' must be finite");
+        }
+        return d;
     }
 
     private static double optionalDouble(Map<String, Object> map, String key, double fallback) {

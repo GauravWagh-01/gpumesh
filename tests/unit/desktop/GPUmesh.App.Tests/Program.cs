@@ -1,3 +1,4 @@
+using System.Net;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -23,6 +24,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("PromptWorkspaceViewModel_PersistsLoadsSelectsAndDeletesChatHistory", TestPromptWorkspaceChatHistoryAsync),
     ("Adr013_NoTokenizationOrChatTemplateTypesInAppOrAgent", () => Task.Run(TestAdr013NoTokenizationInAppOrAgent)),
     ("ClusterMonitorViewModel_RefreshPopulatesWorkersAndTelemetry", TestClusterMonitorRefreshAsync),
+    ("ClusterMonitorViewModel_RefreshPopulatesNodesAndClusterStatus", TestClusterMonitorNodesAndStatusAsync),
+    ("ClusterMonitorViewModel_Handles404ForV2EndpointsGracefully", TestClusterMonitorHandlesNotFoundAsync),
     ("ClusterMonitorViewModel_TelemetryStreamStartsUpdatesAndStopsCleanly", TestClusterMonitorStreamAsync),
     ("SettingsViewModel_RoundTripsSettingsAndControlsLocalAgent", TestSettingsViewModelRoundTripAndAgentAsync),
     ("SettingsViewModel_SaveCommandValidatesCoordinatorUrl", () => Task.Run(TestSettingsViewModelSaveCommandUrlValidation)),
@@ -538,6 +541,106 @@ static async Task TestClusterMonitorRefreshAsync()
     AssertEqual(1, vm.Sessions.Count, "Sessions count");
 }
 
+static async Task TestClusterMonitorNodesAndStatusAsync()
+{
+    var now = DateTimeOffset.UtcNow;
+    var nodes = new[]
+    {
+        new ClusterNodeDto(
+            NodeId: "node-1",
+            Name: "alpha",
+            NodeName: "alpha",
+            Platform: "windows-x86_64",
+            State: NodeStateV2.Ready,
+            TransientState: "NONE",
+            Schedulable: true,
+            Revoked: false,
+            CertificateRevoked: false,
+            Quarantined: false,
+            EnrolledAtUtc: now.AddHours(-1),
+            StateChangedAtUtc: now.AddMinutes(-30),
+            LastHeartbeatUtc: now,
+            LastHeartbeatSeq: 10,
+            ConsecutiveGoodHeartbeats: 10,
+            Capabilities: new NodeCapabilitiesDto("Windows 11", "x86_64", 16, 64_000_000_000, 48_000_000_000, "RTX 4090", "NVIDIA", "cuda", 24_000_000_000, 20_000_000_000, 10_000_000_000, 4),
+            LatestResources: new NodeResourceSnapshotDto(20.0, 16_000_000_000, 65.0, 4_000_000_000, 60.0, 1000, 2000),
+            Workers: []),
+        new ClusterNodeDto(
+            NodeId: "node-2",
+            Name: "beta",
+            NodeName: "beta",
+            Platform: "linux-x86_64",
+            State: NodeStateV2.Draining,
+            TransientState: "NONE",
+            Schedulable: false,
+            Revoked: false,
+            CertificateRevoked: false,
+            Quarantined: false,
+            EnrolledAtUtc: now.AddHours(-2),
+            StateChangedAtUtc: now.AddMinutes(-5),
+            LastHeartbeatUtc: now.AddSeconds(-5),
+            LastHeartbeatSeq: 8,
+            ConsecutiveGoodHeartbeats: 0,
+            Capabilities: null,
+            LatestResources: null,
+            Workers: [])
+    };
+    var clusterStatus = new ClusterStatusDto(
+        Status: "ok",
+        Health: "HEALTHY",
+        SpecVersion: "2.1.0",
+        TotalNodes: 2,
+        SchedulableNodes: 1,
+        NodeCountsByState: new Dictionary<string, int> { ["READY"] = 1, ["DRAINING"] = 1 },
+        TotalWorkers: 1,
+        AvailableWorkers: 1,
+        BusyWorkers: 0,
+        ActiveSessions: 0,
+        RegisteredModels: 2);
+    var workers = new[]
+    {
+        new WorkerSnapshot(
+            "w-1", "alpha", WorkerState.Available, StageRole.Single, "cuda",
+            24_000_000_000, 20_000_000_000, 64_000_000_000, 48_000_000_000,
+            20.0, 65.0, 4_000_000_000, 16_000_000_000, 1000, 2000, 0, now)
+    };
+
+    var coordinator = new FakeAppCoordinatorClient([], workers, nodes: nodes, clusterStatus: clusterStatus);
+    await using var vm = new ClusterMonitorViewModel(coordinator);
+
+    await vm.RefreshCommand.ExecuteAsync();
+
+    AssertEqual(2, vm.Nodes.Count, "Nodes count after RefreshAsync");
+    AssertEqual("node-1", vm.Nodes[0].NodeId, "First node ID");
+    AssertEqual(NodeStateV2.Ready, vm.Nodes[0].State, "First node state");
+    AssertEqual(NodeStateV2.Draining, vm.Nodes[1].State, "Second node state");
+    Assert(vm.ClusterStatus is not null, "ClusterStatus populated after RefreshAsync");
+    AssertEqual("HEALTHY", vm.ClusterStatus?.Health, "ClusterStatus Health");
+    AssertEqual(2, vm.ClusterStatus?.TotalNodes, "ClusterStatus TotalNodes");
+    Assert(vm.StatusText.Contains("2 node(s) (1 ready)", StringComparison.Ordinal), $"Expected v2 node counts in StatusText, got '{vm.StatusText}'");
+}
+
+static async Task TestClusterMonitorHandlesNotFoundAsync()
+{
+    var workers = new[]
+    {
+        new WorkerSnapshot(
+            "w-legacy", "legacy-node", WorkerState.Available, StageRole.Single, "cuda",
+            12_000_000_000, 10_000_000_000, 32_000_000_000, 24_000_000_000,
+            10.0, 20.0, 2_000_000_000, 8_000_000_000, 500, 500, 0, DateTimeOffset.UtcNow)
+    };
+
+    var coordinator = new NotFoundV2CoordinatorClient(workers);
+    await using var vm = new ClusterMonitorViewModel(coordinator);
+
+    await vm.RefreshCommand.ExecuteAsync();
+
+    AssertEqual(1, vm.Workers.Count, "Legacy workers still populated when v2 endpoints return 404");
+    AssertEqual(0, vm.Nodes.Count, "Nodes remains empty on 404");
+    Assert(vm.ClusterStatus is null, "ClusterStatus remains null on 404");
+    AssertEqual("1 worker(s), 0 active session(s)", vm.StatusText, "StatusText preserves legacy format when Nodes is empty");
+}
+
 static async Task TestClusterMonitorStreamAsync()
 {
     var workers = new[]
@@ -791,7 +894,9 @@ sealed class FakeAppCoordinatorClient(
     IReadOnlyList<TokenChunkEvent> chunks,
     IReadOnlyList<WorkerSnapshot>? workers = null,
     IReadOnlyList<ExecutionSummaryDto>? sessions = null,
-    IReadOnlyList<ModelCatalogDto>? models = null) : ICoordinatorClient
+    IReadOnlyList<ModelCatalogDto>? models = null,
+    IReadOnlyList<ClusterNodeDto>? nodes = null,
+    ClusterStatusDto? clusterStatus = null) : ICoordinatorClient
 {
     public PromptSubmissionRequest? LastSubmittedRequest { get; private set; }
 
@@ -812,6 +917,12 @@ sealed class FakeAppCoordinatorClient(
 
     public Task<IReadOnlyList<ModelCatalogDto>> GetModelsAsync(CancellationToken ct = default) =>
         Task.FromResult(models ?? []);
+
+    public Task<IReadOnlyList<ClusterNodeDto>> GetNodesAsync(CancellationToken ct = default) =>
+        Task.FromResult(nodes ?? []);
+
+    public Task<ClusterStatusDto?> GetClusterStatusAsync(CancellationToken ct = default) =>
+        Task.FromResult(clusterStatus);
 
     public async IAsyncEnumerable<TokenChunkEvent> StreamTokensAsync(
         string sessionId,
@@ -872,6 +983,34 @@ sealed class ThrowingModelsCoordinatorClient : ICoordinatorClient
 
     public Task<IReadOnlyList<ModelCatalogDto>> GetModelsAsync(CancellationToken ct = default) =>
         Task.FromException<IReadOnlyList<ModelCatalogDto>>(new HttpRequestException("Coordinator offline"));
+
+    public async IAsyncEnumerable<TokenChunkEvent> StreamTokensAsync(
+        string sessionId,
+        [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        await Task.CompletedTask;
+        yield break;
+    }
+}
+
+sealed class NotFoundV2CoordinatorClient(IReadOnlyList<WorkerSnapshot> workers) : ICoordinatorClient
+{
+    public Task<PromptSubmissionResponse> SubmitPromptAsync(PromptSubmissionRequest request, CancellationToken ct = default) =>
+        throw new NotSupportedException();
+
+    public Task CancelSessionAsync(string sessionId, CancellationToken ct = default) => Task.CompletedTask;
+
+    public Task<IReadOnlyList<WorkerSnapshot>> GetWorkersAsync(CancellationToken ct = default) =>
+        Task.FromResult(workers);
+
+    public Task<IReadOnlyList<ExecutionSummaryDto>> GetSessionsAsync(CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<ExecutionSummaryDto>>([]);
+
+    public Task<IReadOnlyList<ClusterNodeDto>> GetNodesAsync(CancellationToken ct = default) =>
+        Task.FromException<IReadOnlyList<ClusterNodeDto>>(new HttpRequestException("Not Found", null, HttpStatusCode.NotFound));
+
+    public Task<ClusterStatusDto?> GetClusterStatusAsync(CancellationToken ct = default) =>
+        Task.FromException<ClusterStatusDto?>(new HttpRequestException("Not Found", null, HttpStatusCode.NotFound));
 
     public async IAsyncEnumerable<TokenChunkEvent> StreamTokensAsync(
         string sessionId,

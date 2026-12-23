@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Net;
 using GPUmesh.Network.Clients;
 using GPUmesh.Network.Models;
 
@@ -24,6 +25,7 @@ public sealed class ClusterMonitorViewModel : ObservableObject, IAsyncDisposable
     private string _statusText = "Ready";
     private string _lastUpdatedText = "Never";
     private ClusterTelemetrySnapshot? _latestTelemetry;
+    private ClusterStatusDto? _clusterStatus;
 
     public ClusterMonitorViewModel(
         ICoordinatorClient coordinatorClient,
@@ -49,6 +51,8 @@ public sealed class ClusterMonitorViewModel : ObservableObject, IAsyncDisposable
     }
 
     public ObservableCollection<WorkerSnapshot> Workers { get; } = [];
+
+    public ObservableCollection<ClusterNodeDto> Nodes { get; } = [];
 
     public ObservableCollection<ExecutionSummaryDto> Sessions { get; } = [];
 
@@ -85,6 +89,12 @@ public sealed class ClusterMonitorViewModel : ObservableObject, IAsyncDisposable
         private set => SetProperty(ref _latestTelemetry, value);
     }
 
+    public ClusterStatusDto? ClusterStatus
+    {
+        get => _clusterStatus;
+        private set => SetProperty(ref _clusterStatus, value);
+    }
+
     public AsyncRelayCommand RefreshCommand { get; }
 
     public AsyncRelayCommand StartTelemetryStreamCommand { get; }
@@ -98,11 +108,7 @@ public sealed class ClusterMonitorViewModel : ObservableObject, IAsyncDisposable
     {
         try
         {
-            var workers = await _coordinatorClient.GetWorkersAsync().ConfigureAwait(false);
-            var sessions = await _coordinatorClient.GetSessionsAsync().ConfigureAwait(false);
-            var snapshot = BuildTelemetrySnapshot(workers);
-            ApplyTelemetrySnapshot(snapshot);
-            ApplySessions(sessions);
+            await RefreshOnceAsync(CancellationToken.None).ConfigureAwait(false);
         }
         catch (Exception ex)
         {
@@ -222,10 +228,7 @@ public sealed class ClusterMonitorViewModel : ObservableObject, IAsyncDisposable
             using var timer = new PeriodicTimer(_pollInterval);
             do
             {
-                var workers = await _coordinatorClient.GetWorkersAsync(ct).ConfigureAwait(false);
-                var sessions = await _coordinatorClient.GetSessionsAsync(ct).ConfigureAwait(false);
-                ApplyTelemetrySnapshot(BuildTelemetrySnapshot(workers));
-                ApplySessions(sessions);
+                await RefreshOnceAsync(ct).ConfigureAwait(false);
             }
             while (await timer.WaitForNextTickAsync(ct).ConfigureAwait(false));
         }
@@ -243,38 +246,105 @@ public sealed class ClusterMonitorViewModel : ObservableObject, IAsyncDisposable
         }
     }
 
-    private void ApplyTelemetrySnapshot(ClusterTelemetrySnapshot snapshot)
+    private void ApplyTelemetrySnapshot(ClusterTelemetrySnapshot snapshot) =>
+        _dispatch(() => ApplyTelemetrySnapshotOnUi(snapshot));
+
+    private async Task RefreshOnceAsync(CancellationToken ct)
     {
+        var workers = await _coordinatorClient.GetWorkersAsync(ct).ConfigureAwait(false);
+        var sessions = await _coordinatorClient.GetSessionsAsync(ct).ConfigureAwait(false);
+        var nodes = await FetchNodesSafeAsync(ct).ConfigureAwait(false);
+        var clusterStatus = await FetchClusterStatusSafeAsync(ct).ConfigureAwait(false);
+        var snapshot = BuildTelemetrySnapshot(workers);
+
         _dispatch(() =>
         {
-            Workers.Clear();
-            foreach (var worker in snapshot.Workers)
-            {
-                Workers.Add(worker);
-            }
-
-            TelemetryEvents.Insert(0, snapshot);
-            while (TelemetryEvents.Count > MaxTelemetryHistory)
-            {
-                TelemetryEvents.RemoveAt(TelemetryEvents.Count - 1);
-            }
-
-            LatestTelemetry = snapshot;
-            LastUpdatedText = snapshot.CapturedAtUtc.ToString("HH:mm:ss 'UTC'");
-            StatusText = $"{snapshot.TotalWorkers} worker(s), {snapshot.ActiveSessions} active session(s)";
+            ApplyNodesAndStatusOnUi(nodes, clusterStatus);
+            ApplyTelemetrySnapshotOnUi(snapshot);
+            ApplySessionsOnUi(sessions);
         });
     }
 
-    private void ApplySessions(IReadOnlyList<ExecutionSummaryDto> sessions)
+    private async Task<IReadOnlyList<ClusterNodeDto>> FetchNodesSafeAsync(CancellationToken ct)
     {
-        _dispatch(() =>
+        try
         {
-            Sessions.Clear();
-            foreach (var session in sessions)
+            return await _coordinatorClient.GetNodesAsync(ct).ConfigureAwait(false);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            return [];
+        }
+    }
+
+    private async Task<ClusterStatusDto?> FetchClusterStatusSafeAsync(CancellationToken ct)
+    {
+        try
+        {
+            return await _coordinatorClient.GetClusterStatusAsync(ct).ConfigureAwait(false);
+        }
+        catch (HttpRequestException ex) when (ex.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+    }
+
+    private void ApplyNodesAndStatusOnUi(IReadOnlyList<ClusterNodeDto> nodes, ClusterStatusDto? clusterStatus)
+    {
+        Nodes.Clear();
+        foreach (var node in nodes)
+        {
+            Nodes.Add(node);
+        }
+
+        ClusterStatus = clusterStatus;
+    }
+
+    private void ApplyTelemetrySnapshotOnUi(ClusterTelemetrySnapshot snapshot)
+    {
+        Workers.Clear();
+        foreach (var worker in snapshot.Workers)
+        {
+            Workers.Add(worker);
+        }
+
+        TelemetryEvents.Insert(0, snapshot);
+        while (TelemetryEvents.Count > MaxTelemetryHistory)
+        {
+            TelemetryEvents.RemoveAt(TelemetryEvents.Count - 1);
+        }
+
+        LatestTelemetry = snapshot;
+        LastUpdatedText = snapshot.CapturedAtUtc.ToString("HH:mm:ss 'UTC'");
+        StatusText = FormatStatusText(snapshot);
+    }
+
+    private void ApplySessionsOnUi(IReadOnlyList<ExecutionSummaryDto> sessions)
+    {
+        Sessions.Clear();
+        foreach (var session in sessions)
+        {
+            Sessions.Add(session);
+        }
+    }
+
+    private string FormatStatusText(ClusterTelemetrySnapshot snapshot)
+    {
+        if (Nodes.Count == 0)
+        {
+            return $"{snapshot.TotalWorkers} worker(s), {snapshot.ActiveSessions} active session(s)";
+        }
+
+        var readyNodes = 0;
+        foreach (var node in Nodes)
+        {
+            if (node.State == NodeStateV2.Ready)
             {
-                Sessions.Add(session);
+                readyNodes++;
             }
-        });
+        }
+
+        return $"{Nodes.Count} node(s) ({readyNodes} ready), {snapshot.TotalWorkers} worker(s), {snapshot.ActiveSessions} active session(s)";
     }
 
     private static ClusterTelemetrySnapshot BuildTelemetrySnapshot(IReadOnlyList<WorkerSnapshot> workers)
