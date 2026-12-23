@@ -5,10 +5,19 @@ import com.gpumesh.control.JobOrchestrator;
 import com.gpumesh.control.NodeManager;
 import com.gpumesh.control.NodeManager.EnrollmentTokenResult;
 import com.gpumesh.control.NodeManager.EnrollmentTokenView;
+import com.gpumesh.control.NodeManager.NodeCapabilities;
 import com.gpumesh.control.NodeManager.NodeState;
 import com.gpumesh.control.NodeManager.NodeView;
+import com.gpumesh.control.NodeManager.ProtocolVersions;
+import com.gpumesh.control.NodeManager.ResourceSnapshot;
+import com.gpumesh.control.NodeManager.WorkerStatus;
 import com.gpumesh.control.TokenCommitManager;
 import com.gpumesh.model.DomainTypes.FinishReason;
+import com.gpumesh.model.DomainTypes.SamplingConfig;
+import com.gpumesh.model.DomainTypes.StopConfig;
+import com.gpumesh.model.DomainTypes.WorkerMetrics;
+import com.gpumesh.model.DomainTypes.WorkerSnapshot;
+import com.gpumesh.model.DomainTypes.WorkerState;
 import com.gpumesh.model.ModelCatalogRegistry;
 import com.gpumesh.security.ClusterCertificateAuthority;
 
@@ -68,6 +77,10 @@ public final class V2ControlPlaneSelfTest {
                     () -> testNodeEnrollmentAndRevokeHttp(client, baseUrl, server));
             run("Session messages Idempotency-Key (400, 202, replay) and Last-Event-ID SSE resume",
                     () -> testSessionMessagesAndStreamResume(client, baseUrl, server));
+            run("v2 sessions create, get, list, validation, and DELETE eviction",
+                    () -> testCreateListGetDeleteSessions(client, baseUrl));
+            run("Cluster status, topology, metrics, and capabilities endpoints",
+                    () -> testClusterEndpoints(client, baseUrl, server));
         } finally {
             server.stop();
         }
@@ -382,6 +395,132 @@ public final class V2ControlPlaneSelfTest {
         assertContains(gapResp.body(), "\"reason\":\"RESUME_GAP\"", "emits RESUME_GAP reason");
     }
 
+    private static void testCreateListGetDeleteSessions(
+            HttpClient client,
+            String baseUrl
+    ) throws Exception {
+        // Validation errors -> 400
+        HttpResponse<String> blankModel = post(client, baseUrl + "/api/v1/sessions", "{\"modelId\":\"  \"}");
+        assertEquals(400, blankModel.statusCode(), "blank modelId returns 400");
+
+        HttpResponse<String> badCtx = post(client, baseUrl + "/api/v1/sessions",
+                "{\"modelId\":\"llama-3-8b-q4\",\"nCtx\":0}");
+        assertEquals(400, badCtx.statusCode(), "nCtx <= 0 returns 400");
+
+        // Create session -> 201
+        HttpResponse<String> createResp = post(client, baseUrl + "/api/v1/sessions",
+                "{\"modelId\":\"llama-3-8b-q4\",\"nCtx\":8192,"
+                        + "\"samplingConfig\":{\"temperature\":0.2,\"greedy\":false},"
+                        + "\"stopConfig\":{\"maxTokens\":64,\"eosTokenIds\":[2]}}");
+        assertEquals(201, createResp.statusCode(), "POST /api/v1/sessions returns 201");
+        String sessionId = extractJsonString(createResp.body(), "sessionId");
+        assertTrue(sessionId != null && sessionId.startsWith("sess-"), "created sessionId");
+        assertContains(createResp.body(), "\"modelId\":\"llama-3-8b-q4\"", "created modelId");
+        assertContains(createResp.body(), "\"nCtx\":8192", "created nCtx");
+        assertContains(createResp.body(), "\"state\":\"CREATED\"", "created state");
+        assertContains(createResp.body(), "\"sessionState\":\"CREATED\"", "created sessionState");
+
+        // GET /api/v1/sessions/{id} before any turn is dispatched -> 200 CREATED
+        HttpResponse<String> getResp = get(client, baseUrl + "/api/v1/sessions/" + sessionId);
+        assertEquals(200, getResp.statusCode(), "GET /api/v1/sessions/{id} returns 200");
+        assertContains(getResp.body(), "\"sessionId\":\"" + sessionId + "\"", "summary sessionId");
+        assertContains(getResp.body(), "\"sessionState\":\"CREATED\"", "summary CREATED state");
+        assertContains(getResp.body(), "\"nCtx\":8192", "summary nCtx");
+
+        // GET /api/v1/sessions includes newly created v2 session
+        HttpResponse<String> listResp = get(client, baseUrl + "/api/v1/sessions");
+        assertEquals(200, listResp.statusCode(), "GET /api/v1/sessions returns 200");
+        assertContains(listResp.body(), "\"sessionId\":\"" + sessionId + "\"", "list includes v2 session");
+
+        // DELETE /api/v1/sessions/{id} -> 200 EVICTED
+        HttpResponse<String> deleteResp = delete(client, baseUrl + "/api/v1/sessions/" + sessionId);
+        assertEquals(200, deleteResp.statusCode(), "DELETE /api/v1/sessions/{id} returns 200");
+        assertContains(deleteResp.body(), "\"sessionId\":\"" + sessionId + "\"", "deleted sessionId");
+        assertContains(deleteResp.body(), "\"state\":\"EVICTED\"", "deleted state EVICTED");
+        assertContains(deleteResp.body(), "\"sessionState\":\"EVICTED\"", "deleted sessionState EVICTED");
+
+        // Subsequent GET & DELETE -> 404
+        HttpResponse<String> getAfterDelete = get(client, baseUrl + "/api/v1/sessions/" + sessionId);
+        assertEquals(404, getAfterDelete.statusCode(), "GET after DELETE returns 404");
+
+        HttpResponse<String> deleteMissing = delete(client, baseUrl + "/api/v1/sessions/does-not-exist");
+        assertEquals(404, deleteMissing.statusCode(), "DELETE unknown session returns 404");
+    }
+
+    private static void testClusterEndpoints(
+            HttpClient client,
+            String baseUrl,
+            CoordinatorHttpServer server
+    ) throws Exception {
+        NodeManager nm = server.nodeManager();
+        JobOrchestrator orch = server.orchestrator();
+        long gib = 1024L * 1024L * 1024L;
+        Instant now = Instant.now();
+
+        NodeCapabilities caps1 = new NodeCapabilities(
+                "windows", "x86_64", 16, 32L * gib, 24L * gib,
+                "NVIDIA RTX 4090", "NVIDIA", "CUDA",
+                24L * gib, 20L * gib, 10_000_000_000L, 100L * gib, 80L * gib,
+                List.of("F16", "Q4_K_M"), 4);
+        ProtocolVersions vers1 = new ProtocolVersions("2.1.0", "0.1.0", "892a853fd8", 1, 1, 2);
+        nm.registerNode("cluster-node-1", "win-gpu-1", "windows-x86_64", caps1, vers1, List.of(), now);
+        nm.recordHeartbeat("cluster-node-1", 1L,
+                new ResourceSnapshot(25.0, 8L * gib, 60.0, 4L * gib, 55.0, 1024L, 2048L),
+                List.of(new WorkerStatus("cw-1", "pipe-1", 1L, 1, 0, 512L * 1024L * 1024L, 0, false)),
+                now);
+
+        nm.registerNode("cluster-node-2", "linux-gpu-2", "linux-x86_64", null, vers1, List.of(), now);
+        nm.drainNode("cluster-node-2", 60, false, now);
+
+        orch.registerWorker(new WorkerSnapshot(
+                "cw-1", WorkerState.AVAILABLE, 24L * gib, 4L * gib, 32L * gib, 24L * gib,
+                0, 4, "127.0.0.1", 5101, now), "CUDA");
+        orch.recordHeartbeat("cw-1", WorkerState.AVAILABLE, new WorkerMetrics(
+                "cw-1", 30.0, 8L * gib, 70.0, 24L * gib, 4L * gib,
+                5000L, 9000L, 42.5, 1, now));
+
+        var job = orch.submitJob(
+                "llama-3-8b-q4", "Cluster topology check", 32,
+                8L * gib, 256L * 1024L * 1024L, 512L * 1024L * 1024L,
+                SamplingConfig.greedyDefault(), new StopConfig(List.of(2), 32, List.of()));
+
+        HttpResponse<String> statusResp = get(client, baseUrl + "/api/v1/cluster/status");
+        assertEquals(200, statusResp.statusCode(), "GET /api/v1/cluster/status");
+        assertContains(statusResp.body(), "\"status\":\"ok\"", "cluster status ok");
+        assertContains(statusResp.body(), "\"nodeCountsByState\":{", "nodeCountsByState present");
+        assertContains(statusResp.body(), "\"READY\":", "READY count present");
+        assertContains(statusResp.body(), "\"DRAINING\":", "DRAINING count present");
+        assertContains(statusResp.body(), "\"totalWorkers\":1", "totalWorkers=1");
+        assertContains(statusResp.body(), "\"registeredModels\":1", "registeredModels=1");
+        assertContains(statusResp.body(), "\"activeSessions\":", "activeSessions present");
+
+        HttpResponse<String> topoResp = get(client, baseUrl + "/api/v1/cluster/topology");
+        assertEquals(200, topoResp.statusCode(), "GET /api/v1/cluster/topology");
+        assertContains(topoResp.body(), "\"nodeId\":\"cluster-node-1\"", "topology node-1");
+        assertContains(topoResp.body(), "\"schedulable\":true", "topology node-1 schedulable");
+        assertContains(topoResp.body(), "\"workerId\":\"cw-1\"", "topology worker cw-1");
+        assertContains(topoResp.body(), "\"sessionId\":\"" + job.sessionId() + "\"", "topology active pipeline");
+
+        HttpResponse<String> metricsResp = get(client, baseUrl + "/api/v1/cluster/metrics");
+        assertEquals(200, metricsResp.statusCode(), "GET /api/v1/cluster/metrics");
+        assertContains(metricsResp.body(), "\"totalVramBytes\":" + (24L * gib), "metrics totalVramBytes");
+        assertContains(metricsResp.body(), "\"usedVramBytes\":" + (4L * gib), "metrics usedVramBytes");
+        assertContains(metricsResp.body(), "\"averageGpuUtilizationPct\":70.0", "metrics avgGpu");
+        assertContains(metricsResp.body(), "\"averageCpuUtilizationPct\":30.0", "metrics avgCpu");
+        assertContains(metricsResp.body(), "\"aggregateNetworkTxBps\":5000", "metrics aggTx");
+        assertContains(metricsResp.body(), "\"aggregateNetworkRxBps\":9000", "metrics aggRx");
+        assertContains(metricsResp.body(), "\"totalThroughputTokensPerSec\":42.5", "metrics throughput");
+
+        HttpResponse<String> capsResp = get(client, baseUrl + "/api/v1/cluster/capabilities");
+        assertEquals(200, capsResp.statusCode(), "GET /api/v1/cluster/capabilities");
+        assertContains(capsResp.body(), "\"gpuName\":\"NVIDIA RTX 4090\"", "capabilities gpuName");
+        assertContains(capsResp.body(), "\"computeBackend\":\"CUDA\"", "capabilities computeBackend");
+        assertContains(capsResp.body(), "\"workerId\":\"cw-1\"", "capabilities worker cw-1");
+
+        HttpResponse<String> badMethod = post(client, baseUrl + "/api/v1/cluster/status", "{}");
+        assertEquals(405, badMethod.statusCode(), "POST /api/v1/cluster/status returns 405");
+    }
+
     private static String extractJsonString(String json, String key) {
         String marker = "\"" + key + "\":\"";
         int start = json.indexOf(marker);
@@ -433,6 +572,14 @@ public final class V2ControlPlaneSelfTest {
         HttpRequest req = HttpRequest.newBuilder(URI.create(url))
                 .header("Content-Type", "application/json")
                 .POST(HttpRequest.BodyPublishers.ofString(json, StandardCharsets.UTF_8))
+                .timeout(Duration.ofSeconds(5))
+                .build();
+        return client.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+    }
+
+    private static HttpResponse<String> delete(HttpClient client, String url) throws Exception {
+        HttpRequest req = HttpRequest.newBuilder(URI.create(url))
+                .DELETE()
                 .timeout(Duration.ofSeconds(5))
                 .build();
         return client.send(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));

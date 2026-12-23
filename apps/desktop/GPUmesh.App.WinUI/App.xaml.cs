@@ -39,12 +39,14 @@ public partial class App : Application
             _ = dispatcherQueue.TryEnqueue(() => action());
         }
 
-        var settingsPath = Path.Combine(
+        var appDataRoot = Path.Combine(
             Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "GPUmesh",
-            "settings.json");
+            "GPUmesh");
+        var settingsPath = Path.Combine(appDataRoot, "settings.json");
+        var chatsPath = Path.Combine(appDataRoot, "chats");
 
         var settingsStore = new JsonFileSettingsStore(settingsPath);
+        var chatHistoryStore = new JsonChatHistoryStore(chatsPath);
         var settings = LoadInitialSettings(settingsStore).Normalize();
         var coordinatorUri = ResolveCoordinatorUri(settings.CoordinatorBaseUrl);
 
@@ -67,7 +69,11 @@ public partial class App : Application
             },
             coordinatorClient: coordinatorClient);
 
-        var promptViewModel = new PromptWorkspaceViewModel(streamController, DispatchToUi);
+        var promptViewModel = new PromptWorkspaceViewModel(
+            streamController,
+            DispatchToUi,
+            chatHistoryStore,
+            coordinatorClient);
         promptViewModel.ApplyDefaults(settings);
 
         _clusterViewModel = new ClusterMonitorViewModel(coordinatorClient, dispatch: DispatchToUi);
@@ -89,6 +95,9 @@ public partial class App : Application
         _mainWindow = new MainWindow(promptViewModel, _clusterViewModel, settingsViewModel);
         _mainWindow.Closed += OnMainWindowClosed;
         _mainWindow.Activate();
+
+        _ = promptViewModel.LoadConversationsCommand.ExecuteAsync();
+        _ = promptViewModel.RefreshModelsCommand.ExecuteAsync();
 
         if (settings.AutoStartWorkerAgent)
         {

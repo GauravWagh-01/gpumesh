@@ -19,6 +19,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("PromptWorkspaceViewModel_SubmitsRawPromptAndStreamsUtf8Chunks", TestPromptWorkspaceSubmitAndStreamAsync),
     ("PromptWorkspaceViewModel_CancelCommandStopsStreamAndKeepsPartialOutput", TestPromptWorkspaceCancelAsync),
     ("PromptWorkspaceViewModel_SubmittedPromptTracksSubmitAndPreservesOnCancel", TestPromptWorkspaceSubmittedPromptAsync),
+    ("PromptWorkspaceViewModel_RefreshModelsPopulatesCatalogAndSelectsDefaultModel", TestPromptWorkspaceRefreshModelsAsync),
+    ("PromptWorkspaceViewModel_PersistsLoadsSelectsAndDeletesChatHistory", TestPromptWorkspaceChatHistoryAsync),
     ("Adr013_NoTokenizationOrChatTemplateTypesInAppOrAgent", () => Task.Run(TestAdr013NoTokenizationInAppOrAgent)),
     ("ClusterMonitorViewModel_RefreshPopulatesWorkersAndTelemetry", TestClusterMonitorRefreshAsync),
     ("ClusterMonitorViewModel_TelemetryStreamStartsUpdatesAndStopsCleanly", TestClusterMonitorStreamAsync),
@@ -354,6 +356,121 @@ static async Task TestPromptWorkspaceSubmittedPromptAsync()
     AssertEqual(submittedText, vm.SubmittedPrompt, "SubmittedPrompt preserved on cancel");
 }
 
+static async Task TestPromptWorkspaceRefreshModelsAsync()
+{
+    var models = new[]
+    {
+        new ModelCatalogDto(
+            ModelId: "llama-3.2-3b",
+            ModelVersion: "1.0.0",
+            Architecture: "llama",
+            NumLayers: 28,
+            TiedEmbeddings: true,
+            SizeBytes: 2_400_000_000,
+            ManifestSha256: "abc123",
+            RuntimeMode: "distributed",
+            RegisteredAtUtc: DateTimeOffset.UtcNow),
+        new ModelCatalogDto(
+            ModelId: "qwen2.5-7b",
+            ModelVersion: "1.0.0",
+            Architecture: "qwen2",
+            NumLayers: 28,
+            TiedEmbeddings: false,
+            SizeBytes: 5_100_000_000,
+            ManifestSha256: "def456",
+            RuntimeMode: "single",
+            RegisteredAtUtc: DateTimeOffset.UtcNow)
+    };
+
+    var coordinator = new FakeAppCoordinatorClient([], models: models);
+    var vm = new PromptWorkspaceViewModel(coordinator);
+
+    AssertEqual("default", vm.ModelId, "Initial ModelId should be default");
+    await vm.RefreshModelsAsync();
+
+    AssertEqual(2, vm.AvailableModels.Count, "AvailableModels count after refresh");
+    AssertEqual("llama-3.2-3b", vm.ModelId, "ModelId updated from default to first catalog model");
+    AssertEqual("llama-3.2-3b", vm.SelectedModel?.ModelId, "SelectedModel matches first catalog model");
+
+    // Verify custom ModelId is preserved when not "default"
+    vm.ModelId = "qwen2.5-7b";
+    await vm.RefreshModelsCommand.ExecuteAsync();
+    AssertEqual("qwen2.5-7b", vm.ModelId, "Non-default ModelId preserved after refresh");
+    AssertEqual("qwen2.5-7b", vm.SelectedModel?.ModelId, "SelectedModel synced to non-default ModelId");
+
+    // Verify exception handling when Coordinator is offline
+    var failingVm = new PromptWorkspaceViewModel(new ThrowingModelsCoordinatorClient());
+    await failingVm.RefreshModelsAsync();
+    AssertEqual(0, failingVm.AvailableModels.Count, "AvailableModels remains empty on refresh error");
+    Assert(!string.IsNullOrWhiteSpace(failingVm.LastError), "LastError captures model refresh exception");
+}
+
+static async Task TestPromptWorkspaceChatHistoryAsync()
+{
+    var tempDir = Path.Combine(Path.GetTempPath(), $"gpumesh-chat-history-{Guid.NewGuid():N}");
+    try
+    {
+        var store = new JsonChatHistoryStore(tempDir);
+        var chunks = new[]
+        {
+            new TokenChunkEvent("sess-chat-1", 0, "Hello ", IsFinal: false),
+            new TokenChunkEvent("sess-chat-1", 1, "from GPUmesh!", IsFinal: true, FinishReason: "EOS_TOKEN")
+        };
+
+        var coordinator = new FakeAppCoordinatorClient(chunks);
+        var vm = new PromptWorkspaceViewModel(coordinator, chatHistoryStore: store)
+        {
+            RawPrompt = "Say hello",
+            ModelId = "llama-3.2-3b"
+        };
+
+        await vm.SubmitCommand.ExecuteAsync();
+
+        Assert(vm.ActiveConversation is not null, "ActiveConversation should be created on submit");
+        AssertEqual(1, vm.Conversations.Count, "Conversations count after first submit");
+        AssertEqual(2, vm.ActiveMessages.Count, "ActiveMessages count after first submit");
+        AssertEqual("user", vm.ActiveMessages[0].Role, "First message role");
+        AssertEqual("Say hello", vm.ActiveMessages[0].Content, "First message content");
+        AssertEqual("assistant", vm.ActiveMessages[1].Role, "Second message role");
+        AssertEqual("Hello from GPUmesh!", vm.ActiveMessages[1].Content, "Second message content");
+        AssertEqual("EOS_TOKEN", vm.ActiveMessages[1].FinishReason, "Assistant FinishReason");
+
+        var savedThreadId = vm.ActiveConversation!.ThreadId;
+        var persisted = await store.LoadThreadAsync(savedThreadId);
+        Assert(persisted is not null, "Thread should be persisted to JsonChatHistoryStore");
+        AssertEqual(2, persisted!.Messages.Count, "Persisted message count");
+
+        // Start a fresh conversation, then reload from disk and restore via SelectConversation
+        vm.NewConversationCommand.Execute(null);
+        Assert(vm.ActiveConversation is null, "ActiveConversation cleared by NewConversationCommand");
+        AssertEqual(0, vm.ActiveMessages.Count, "ActiveMessages cleared by NewConversationCommand");
+        AssertEqual(string.Empty, vm.StreamedResponse, "StreamedResponse cleared by NewConversationCommand");
+
+        var reloadedVm = new PromptWorkspaceViewModel(coordinator, chatHistoryStore: store);
+        await reloadedVm.LoadConversationsCommand.ExecuteAsync();
+        AssertEqual(1, reloadedVm.Conversations.Count, "LoadConversationsCommand reloads saved thread");
+
+        reloadedVm.SelectConversation(reloadedVm.Conversations[0]);
+        AssertEqual(savedThreadId, reloadedVm.ActiveConversation?.ThreadId, "Selected thread ID");
+        AssertEqual(2, reloadedVm.ActiveMessages.Count, "SelectConversation restores ActiveMessages");
+        AssertEqual("llama-3.2-3b", reloadedVm.ModelId, "SelectConversation restores ModelId");
+        AssertEqual("Hello from GPUmesh!", reloadedVm.StreamedResponse, "SelectConversation restores StreamedResponse");
+        AssertEqual("Say hello", reloadedVm.SubmittedPrompt, "SelectConversation restores SubmittedPrompt");
+
+        await reloadedVm.DeleteConversationAsync(savedThreadId);
+        AssertEqual(0, reloadedVm.Conversations.Count, "DeleteConversationAsync removes thread from Conversations");
+        Assert(reloadedVm.ActiveConversation is null, "Deleting active thread clears ActiveConversation");
+        Assert(await store.LoadThreadAsync(savedThreadId) is null, "DeleteConversationAsync deletes thread file from disk");
+    }
+    finally
+    {
+        if (Directory.Exists(tempDir))
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+}
+
 static void TestAdr013NoTokenizationInAppOrAgent()
 {
     var forbiddenTypeTerms = new[] { "tokenizer", "detokenizer", "chattemplate", "tokenize", "bpe" };
@@ -673,7 +790,8 @@ sealed class FakeWorkerAgentClient : IWorkerAgentClient
 sealed class FakeAppCoordinatorClient(
     IReadOnlyList<TokenChunkEvent> chunks,
     IReadOnlyList<WorkerSnapshot>? workers = null,
-    IReadOnlyList<ExecutionSummaryDto>? sessions = null) : ICoordinatorClient
+    IReadOnlyList<ExecutionSummaryDto>? sessions = null,
+    IReadOnlyList<ModelCatalogDto>? models = null) : ICoordinatorClient
 {
     public PromptSubmissionRequest? LastSubmittedRequest { get; private set; }
 
@@ -691,6 +809,9 @@ sealed class FakeAppCoordinatorClient(
 
     public Task<IReadOnlyList<ExecutionSummaryDto>> GetSessionsAsync(CancellationToken ct = default) =>
         Task.FromResult(sessions ?? []);
+
+    public Task<IReadOnlyList<ModelCatalogDto>> GetModelsAsync(CancellationToken ct = default) =>
+        Task.FromResult(models ?? []);
 
     public async IAsyncEnumerable<TokenChunkEvent> StreamTokensAsync(
         string sessionId,
@@ -733,5 +854,30 @@ sealed class BlockingAppCoordinatorClient(TaskCompletionSource firstChunkSeen) :
         yield return new TokenChunkEvent(sessionId, 0, "Partial", IsFinal: false);
         firstChunkSeen.TrySetResult();
         await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+    }
+}
+
+sealed class ThrowingModelsCoordinatorClient : ICoordinatorClient
+{
+    public Task<PromptSubmissionResponse> SubmitPromptAsync(PromptSubmissionRequest request, CancellationToken ct = default) =>
+        throw new NotSupportedException();
+
+    public Task CancelSessionAsync(string sessionId, CancellationToken ct = default) => Task.CompletedTask;
+
+    public Task<IReadOnlyList<WorkerSnapshot>> GetWorkersAsync(CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<WorkerSnapshot>>([]);
+
+    public Task<IReadOnlyList<ExecutionSummaryDto>> GetSessionsAsync(CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<ExecutionSummaryDto>>([]);
+
+    public Task<IReadOnlyList<ModelCatalogDto>> GetModelsAsync(CancellationToken ct = default) =>
+        Task.FromException<IReadOnlyList<ModelCatalogDto>>(new HttpRequestException("Coordinator offline"));
+
+    public async IAsyncEnumerable<TokenChunkEvent> StreamTokensAsync(
+        string sessionId,
+        [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        await Task.CompletedTask;
+        yield break;
     }
 }

@@ -85,6 +85,21 @@
 - [ ] **v2-M4 — Continuous Batching & Desktop v2:** `FIRST`-owned `BatchScheduler`, chunked prefill, batched decode, preemption, paged KV, Desktop SQLite history + model selector + live topology
 
 ## Latest Run Log
+### 2026-12-23 — v2-M1 Slice 5: Daemon HTTP/TLS Enrollment, v2 Session/Cluster APIs & Desktop Catalog/History UI
+- **C++20 Worker Daemon Enrollment (`daemon_enrollment.hpp/.cpp`, `worker_daemon_main.cpp`, `test_daemon_enrollment.cpp`, `CMakeLists.txt`)**:
+  - Added zero-external-dependency HTTP/1.1 + TLS 1.3 (`TLS1_3_VERSION`) bootstrap enrollment client (`enroll_with_coordinator`, `parse_join_file_json`, `load_join_file`) and `gpumesh-worker-daemon enroll` CLI (`--join-file`, `--coordinator`, `--token`, `--ca-pin`, `--node-name`, `--platform`, `--identity-dir`, `--tls`).
+  - Generates local ECDSA P-256 keypair + PKCS#10 CSR via `generate_ecdsa_p256_csr`, verifies TLS peer/root and returned `caCertificatePem` against `verify_ca_pin` before trusting or writing anything to disk, and saves `node.key.pem`, `node.crt.pem`, `ca.crt.pem` via `save_identity_files`.
+  - `gpumesh_test_daemon_enrollment`: **PASS** (`0.08s`, 5/5 checks including real OpenSSL CA CSR signing, CA pin mismatch rejection, HTTP 401/403 propagation, and TLS 1.3 pre-token pinning). Fast CTest (`-E "gpumesh_test_llama_cpp_|gpumesh_test_win_uds"`): **14/14 PASSED** (`1.01s`).
+- **Java 25 v2 Session/Cluster APIs, TokenCommit Wiring & Invariants (`CoordinatorHttpServer.java`, `V2ControlPlaneSelfTest.java`, `V2InvariantSelfTest.java`)**:
+  - Wired `POST /api/v1/sessions`, `DELETE /api/v1/sessions/{id}`, and `GET /api/v1/cluster/{status,topology,metrics,capabilities}` (§16.2).
+  - Connected `POST /api/v1/sessions/{id}/messages` (`409` concurrent active turn guard, `Idempotency-Key` replay) through `JobOrchestrator` + `TokenCommitManager` (`onTokenEvent`, `releaseToken`, `completeTurn`) to `GET /api/v1/sessions/{id}/stream` (`id: <sessionId>:<tokenIndex>`, `event: token`, `event: complete`, `Last-Event-ID` replay, `RESUME_GAP` reset).
+  - Java 25 (`-Xlint:all -Werror`): **12/12 suites, 76/76 PASSED** (`V2ControlPlaneSelfTest` **8/8**, `V2InvariantSelfTest` **5/5**, `V2PipelineLifecycleTest` **5/5**, `SchedulerOptimizationTest` **7/7** at `136,149 plans/sec`).
+- **Desktop v2 Model Catalog & Multi-Turn Chat History UI (`CoordinatorClient.cs`, `PromptWorkspaceViewModel.cs`, `App.xaml.cs`, `MainWindow.xaml/.cs`, `GPUmesh.App.Tests`)**:
+  - Exposed `GetModelsAsync` on `ICoordinatorClient` and wired `AvailableModels`, `SelectedModel`, `RefreshModelsCommand`, `Conversations`, `ActiveConversation`, `ActiveMessages`, `LoadConversationsCommand`, `NewConversationCommand`, `SelectConversation`, and `DeleteConversationAsync` into `PromptWorkspaceViewModel` + `JsonChatHistoryStore` (`%LOCALAPPDATA%\GPUmesh\chats`) + WinUI 3 sidebar/model selector without client-side tokenization (ADR-013/029).
+  - `.NET 10`: `GPUmesh.Contracts.Tests` **16/16**, `GPUmesh.Modules.Tests` **16/16**, `GPUmesh.App.Tests` **16/16 PASSED** (**48/48 PASS**); `GPUmesh.App.WinUI` (`Release`, `win-x64`) **0 Warning(s), 0 Error(s)**.
+- **Python Checks**: `validate_specs.py` **5/5 PASS**, `test_artifact_range_cache.py` **7/7 PASS**, `test_artifact_auth.py` **4/4 PASS**.
+- **Next slice (`v2-M1` exit / `v2-M2`):** Connect `gpumesh-worker-daemon` worker-kill auto-recovery & mTLS control/UDS loop end-to-end with `gpumesh_mock_worker`, or (when `protoc`/`psql` are available) wire Spring Boot + PostgreSQL Flyway persistence & mTLS gRPC transport.
+
 ### 2026-12-23 — v2-M1 Slice 4: Pipeline Generation Lifecycle & Fencing + C++ Daemon Enroll/Control
 - **Java 25 Pipeline Lifecycle & Generation Fencing (`PipelineLifecycleManager.java`, `V2PipelineLifecycleTest.java`)**:
   - Implemented `PLANNING -> LOADING -> ACTIVE -> DRAINING -> RELEASED` and `FAILED -> (generation + 1) -> LOADING` (§7.3) with `commandId` idempotency on `beginLoading`, exact-match generation fencing (`staleGenerationDrops()`), atomic two-phase `AllocateSession` (`PREPARE` across all stages -> `COMMIT` within 30s deadline, or `ABORT`), and `(sessionId, turnId, generation)` / `(sessionId, generation)` tombstones (§6.3 rule 3).

@@ -19,10 +19,13 @@ import com.gpumesh.control.TokenCommitManager;
 import com.gpumesh.control.TokenCommitManager.PublishedTokenEvent;
 import com.gpumesh.control.TokenCommitManager.ReconnectOutcome;
 import com.gpumesh.control.TokenCommitManager.ReconnectPlan;
+import com.gpumesh.control.TokenCommitManager.SessionSnapshot;
 import com.gpumesh.model.DomainTypes.ExecutionSummary;
 import com.gpumesh.model.DomainTypes.FinishReason;
+import com.gpumesh.model.DomainTypes.PipelineAssignment;
 import com.gpumesh.model.DomainTypes.SamplingConfig;
 import com.gpumesh.model.DomainTypes.SessionState;
+import com.gpumesh.model.DomainTypes.ShardAssignment;
 import com.gpumesh.model.DomainTypes.StopConfig;
 import com.gpumesh.model.DomainTypes.WorkerMetrics;
 import com.gpumesh.model.DomainTypes.WorkerSnapshot;
@@ -62,11 +65,13 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Pure JDK 25 HTTP/SSE control-plane server for GPUmesh (v1.2-frozen).
@@ -131,6 +136,8 @@ public final class CoordinatorHttpServer {
     private volatile TokenCommitManager tokenCommitManager;
     private final ConcurrentHashMap<String, String> modelManifests = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> messageIdempotencyResponses = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, V2SessionRecord> v2Sessions = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, String> orchestratorToV2SessionId = new ConcurrentHashMap<>();
 
     private volatile HttpServer server;
     private volatile ExecutorService executor;
@@ -357,11 +364,15 @@ public final class CoordinatorHttpServer {
             }
 
             if ("/api/v1/sessions".equals(path)) {
-                if (!"GET".equals(method)) {
-                    sendMethodNotAllowed(exchange, "GET");
+                if ("GET".equals(method)) {
+                    handleListSessions(exchange);
                     return;
                 }
-                handleListSessions(exchange);
+                if ("POST".equals(method)) {
+                    handleCreateSession(exchange);
+                    return;
+                }
+                sendMethodNotAllowed(exchange, "GET, POST");
                 return;
             }
 
@@ -454,11 +465,51 @@ public final class CoordinatorHttpServer {
 
             String sessionId = matchSingleSegment(path, "/api/v1/sessions/", "");
             if (sessionId != null) {
+                if ("GET".equals(method)) {
+                    handleSessionSummary(exchange, sessionId);
+                    return;
+                }
+                if ("DELETE".equals(method)) {
+                    handleDeleteSession(exchange, sessionId);
+                    return;
+                }
+                sendMethodNotAllowed(exchange, "GET, DELETE");
+                return;
+            }
+
+            if ("/api/v1/cluster/status".equals(path)) {
                 if (!"GET".equals(method)) {
                     sendMethodNotAllowed(exchange, "GET");
                     return;
                 }
-                handleSessionSummary(exchange, sessionId);
+                handleClusterStatus(exchange);
+                return;
+            }
+
+            if ("/api/v1/cluster/topology".equals(path)) {
+                if (!"GET".equals(method)) {
+                    sendMethodNotAllowed(exchange, "GET");
+                    return;
+                }
+                handleClusterTopology(exchange);
+                return;
+            }
+
+            if ("/api/v1/cluster/metrics".equals(path)) {
+                if (!"GET".equals(method)) {
+                    sendMethodNotAllowed(exchange, "GET");
+                    return;
+                }
+                handleClusterMetrics(exchange);
+                return;
+            }
+
+            if ("/api/v1/cluster/capabilities".equals(path)) {
+                if (!"GET".equals(method)) {
+                    sendMethodNotAllowed(exchange, "GET");
+                    return;
+                }
+                handleClusterCapabilities(exchange);
                 return;
             }
 
@@ -750,7 +801,144 @@ public final class CoordinatorHttpServer {
         sendJson(exchange, 201, w.toString());
     }
 
+    private void handleCreateSession(HttpExchange exchange) throws IOException {
+        Map<String, Object> body = requireJsonObject(readBodyUtf8(exchange));
+        String modelId = requireString(body, "modelId");
+
+        int nCtx = optionalInt(body, "nCtx", 4096);
+        if (nCtx <= 0) {
+            throw new IllegalArgumentException("Field 'nCtx' must be > 0");
+        }
+
+        String requestedSessionId = optionalString(body, "sessionId");
+        if (body.containsKey("sessionId") && (requestedSessionId == null || requestedSessionId.isBlank())) {
+            throw new IllegalArgumentException("Field 'sessionId' must not be blank");
+        }
+        String sessionId = (requestedSessionId != null && !requestedSessionId.isBlank())
+                ? requestedSessionId
+                : "sess-" + UUID.randomUUID();
+
+        SamplingConfig samplingConfig = parseSamplingConfig(body);
+        StopConfig stopConfig = parseStopConfig(body);
+        int totalLayers = optionalInt(body, "totalLayers", orchestrator.defaultTotalLayers());
+        if (totalLayers <= 0) {
+            throw new IllegalArgumentException("Field 'totalLayers' must be > 0");
+        }
+        long weightsBytes = optionalLong(body, "weightsBytes", orchestrator.defaultWeightsBytes());
+        if (weightsBytes <= 0) {
+            throw new IllegalArgumentException("Field 'weightsBytes' must be > 0");
+        }
+        long globalsBytes = optionalLong(body, "globalsBytes", orchestrator.defaultGlobalsBytes());
+        long kvBytes = optionalLong(body, "kvBytes", orchestrator.defaultKvBytes());
+        if (globalsBytes < 0 || kvBytes < 0) {
+            throw new IllegalArgumentException("Byte sizes must be >= 0");
+        }
+
+        Instant createdAt = Instant.now();
+        V2SessionRecord record = new V2SessionRecord(
+                sessionId,
+                modelId,
+                nCtx,
+                samplingConfig,
+                stopConfig,
+                totalLayers,
+                weightsBytes,
+                globalsBytes,
+                kvBytes,
+                createdAt);
+        if (v2Sessions.putIfAbsent(sessionId, record) != null) {
+            throw new IllegalStateException("Session already exists: " + sessionId);
+        }
+        try {
+            tokenCommitManager.createSession(sessionId, 1L);
+        } catch (RuntimeException ex) {
+            v2Sessions.remove(sessionId, record);
+            throw ex;
+        }
+
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .field("sessionId", sessionId)
+                .field("modelId", modelId)
+                .field("nCtx", nCtx)
+                .field("state", "CREATED")
+                .field("sessionState", "CREATED")
+                .field("createdAtUtc", createdAt.toString())
+                .endObject();
+        sendJson(exchange, 201, w.toString());
+    }
+
+    private void handleDeleteSession(HttpExchange exchange, String sessionId) throws IOException {
+        V2SessionRecord v2Session = v2Sessions.remove(sessionId);
+        if (v2Session != null) {
+            String orchSessionId;
+            synchronized (v2Session.streamLock) {
+                orchSessionId = v2Session.activeOrchestratorSessionId;
+                if (v2Session.turnLive) {
+                    finishTurnLocked(v2Session, v2Session.activeTurnId, FinishReason.CANCELLED, orchSessionId, null);
+                }
+                v2Session.state = "EVICTED";
+                for (V2StreamSubscriber sub : v2Session.streamSubscribers) {
+                    sub.offerClose();
+                }
+                v2Session.streamSubscribers.clear();
+            }
+            if (orchSessionId != null) {
+                orchestrator.cancelSession(orchSessionId);
+            }
+            orchestratorToV2SessionId.values().removeIf(sessionId::equals);
+            JsonWriter w = new JsonWriter();
+            w.beginObject()
+                    .field("sessionId", sessionId)
+                    .field("state", "EVICTED")
+                    .field("sessionState", "EVICTED")
+                    .endObject();
+            sendJson(exchange, 200, w.toString());
+            return;
+        }
+
+        boolean knownInOrchestrator = orchestrator.getSessionState(sessionId).isPresent();
+        boolean knownInTokenCommit = isTrackedByTokenCommitManager(sessionId);
+        if (!knownInOrchestrator && !knownInTokenCommit) {
+            sendError(exchange, 404, "NOT_FOUND", "Unknown session: " + sessionId);
+            return;
+        }
+        if (knownInOrchestrator) {
+            orchestrator.cancelSession(sessionId);
+        }
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .field("sessionId", sessionId)
+                .field("state", "EVICTED")
+                .field("sessionState", "EVICTED")
+                .endObject();
+        sendJson(exchange, 200, w.toString());
+    }
+
     private void handleCancelSession(HttpExchange exchange, String sessionId) throws IOException {
+        V2SessionRecord v2Session = v2Sessions.get(sessionId);
+        if (v2Session != null) {
+            String orchSessionId;
+            synchronized (v2Session.streamLock) {
+                orchSessionId = v2Session.activeOrchestratorSessionId;
+                if (v2Session.turnLive) {
+                    finishTurnLocked(v2Session, v2Session.activeTurnId, FinishReason.CANCELLED, orchSessionId, null);
+                }
+                v2Session.state = "CANCELLED";
+            }
+            if (orchSessionId != null) {
+                orchestrator.cancelSession(orchSessionId);
+            }
+            JsonWriter w = new JsonWriter();
+            w.beginObject()
+                    .field("sessionId", sessionId)
+                    .field("state", "CANCELLED")
+                    .field("sessionState", "CANCELLED")
+                    .endObject();
+            sendJson(exchange, 200, w.toString());
+            return;
+        }
+
         Optional<SessionState> stateOpt = orchestrator.cancelSession(sessionId);
         if (stateOpt.isEmpty()) {
             sendError(exchange, 404, "NOT_FOUND", "Unknown session: " + sessionId);
@@ -784,10 +972,37 @@ public final class CoordinatorHttpServer {
     }
 
     private void handleListSessions(HttpExchange exchange) throws IOException {
-        List<SessionSummaryView> sessions = orchestrator.listSessions();
+        List<SessionSummaryView> orchSessions = orchestrator.listSessions();
+        List<String> serializedEntries = new ArrayList<>();
+
+        for (V2SessionRecord v2 : v2Sessions.values().stream()
+                .sorted(java.util.Comparator.comparing(r -> r.sessionId))
+                .toList()) {
+            JsonWriter entryWriter = new JsonWriter();
+            writeV2SessionSummaryJson(entryWriter, v2);
+            serializedEntries.add(entryWriter.toString());
+        }
+        for (SessionSummaryView view : orchSessions) {
+            if (orchestratorToV2SessionId.containsKey(view.summary().sessionId())) {
+                continue;
+            }
+            JsonWriter entryWriter = new JsonWriter();
+            writeSessionSummaryJson(entryWriter, view);
+            serializedEntries.add(entryWriter.toString());
+        }
+
+        StringBuilder arrayJson = new StringBuilder("[");
+        for (int i = 0; i < serializedEntries.size(); i++) {
+            if (i > 0) {
+                arrayJson.append(',');
+            }
+            arrayJson.append(serializedEntries.get(i));
+        }
+        arrayJson.append(']');
+
         JsonWriter w = new JsonWriter();
         w.beginObject();
-        w.fieldRaw("sessions", serializeSessionsArray(sessions));
+        w.fieldRaw("sessions", arrayJson.toString());
         w.endObject();
         sendJson(exchange, 200, w.toString());
     }
@@ -820,6 +1035,13 @@ public final class CoordinatorHttpServer {
     }
 
     private void handleSessionSummary(HttpExchange exchange, String sessionId) throws IOException {
+        V2SessionRecord v2Session = v2Sessions.get(sessionId);
+        if (v2Session != null) {
+            JsonWriter w = new JsonWriter();
+            writeV2SessionSummaryJson(w, v2Session);
+            sendJson(exchange, 200, w.toString());
+            return;
+        }
         Optional<SessionSummaryView> summaryOpt = orchestrator.getSessionSummaryView(sessionId);
         if (summaryOpt.isEmpty()) {
             sendError(exchange, 404, "NOT_FOUND", "Unknown session: " + sessionId);
@@ -828,6 +1050,107 @@ public final class CoordinatorHttpServer {
         JsonWriter w = new JsonWriter();
         writeSessionSummaryJson(w, summaryOpt.get());
         sendJson(exchange, 200, w.toString());
+    }
+
+    private void writeV2SessionSummaryJson(JsonWriter w, V2SessionRecord v2) {
+        String orchId;
+        String currentState;
+        String currentTurnId;
+        long lastTokenIdx;
+        int basePromptTokens;
+        int baseGeneratedTokens;
+        int baseRecoveryCount;
+        FinishReason recordedFinishReason;
+        Instant completedAt;
+
+        synchronized (v2.streamLock) {
+            orchId = v2.activeOrchestratorSessionId;
+            currentState = v2.state;
+            currentTurnId = v2.activeTurnId;
+            lastTokenIdx = v2.lastTokenIndex;
+            basePromptTokens = v2.cumulativePromptTokens;
+            baseGeneratedTokens = v2.cumulativeGeneratedTokens;
+            baseRecoveryCount = v2.cumulativeRecoveryCount;
+            recordedFinishReason = v2.lastFinishReason;
+            completedAt = v2.lastCompletedAtUtc;
+        }
+
+        Optional<SessionSummaryView> orchSummaryOpt = orchId != null
+                ? orchestrator.getSessionSummaryView(orchId)
+                : Optional.empty();
+        SessionSnapshot commitSnap = isTrackedByTokenCommitManager(v2.sessionId)
+                ? tokenCommitManager.snapshot(v2.sessionId)
+                : null;
+
+        if (orchSummaryOpt.isPresent()) {
+            SessionSummaryView view = orchSummaryOpt.get();
+            ExecutionSummary s = view.summary();
+            boolean rolledUp = v2.activeTurnMetricsRolledUpFor(orchId);
+            int totalPromptTokens = rolledUp ? basePromptTokens : basePromptTokens + s.promptTokens();
+            int totalGeneratedTokens = rolledUp ? baseGeneratedTokens : baseGeneratedTokens + s.generatedTokens();
+            int totalRecoveryCount = rolledUp ? baseRecoveryCount : baseRecoveryCount + s.recoveryCount();
+            FinishReason effectiveFinish = s.finishReason() != FinishReason.UNSPECIFIED
+                    ? s.finishReason()
+                    : recordedFinishReason;
+            String finishReason = effectiveFinish == FinishReason.UNSPECIFIED ? null : effectiveFinish.name();
+            String sessionStateName = view.sessionState().name();
+            w.beginObject()
+                    .field("sessionId", v2.sessionId)
+                    .field("jobId", s.jobId())
+                    .field("modelId", v2.modelId)
+                    .field("nCtx", v2.nCtx)
+                    .field("status", s.status().name())
+                    .field("state", sessionStateName)
+                    .field("sessionState", sessionStateName)
+                    .fieldNullable("turnId", currentTurnId)
+                    .field("promptTokens", totalPromptTokens)
+                    .field("generatedTokens", totalGeneratedTokens)
+                    .field("prefillDurationMs", s.prefillLatencyMs())
+                    .field("decodeDurationMs", s.decodeLatencyMs())
+                    .field("tokensPerSecond", s.avgTokensPerSec())
+                    .field("recoveryCount", totalRecoveryCount)
+                    .field("lastTokenIndex", commitSnap != null ? commitSnap.lastReleased() : lastTokenIdx)
+                    .fieldNullable("finishReason", finishReason)
+                    .fieldNullable("errorCode", null)
+                    .fieldNullable("errorMessage", null)
+                    .field("createdAtUtc", v2.createdAtUtc.toString())
+                    .field("startedAtUtc", s.startedAt().toString())
+                    .fieldNullable("completedAtUtc", view.terminal() ? s.completedAt().toString() : null)
+                    .endObject();
+            return;
+        }
+
+        String finishReason = recordedFinishReason == FinishReason.UNSPECIFIED ? null : recordedFinishReason.name();
+        String statusName = switch (currentState) {
+            case "COMPLETED" -> "COMPLETED";
+            case "CANCELLED" -> "CANCELLED";
+            case "FAILED", "EVICTED" -> "FAILED";
+            case "GENERATING" -> "RUNNING";
+            default -> "ACCEPTED";
+        };
+        w.beginObject()
+                .field("sessionId", v2.sessionId)
+                .fieldNullable("jobId", null)
+                .field("modelId", v2.modelId)
+                .field("nCtx", v2.nCtx)
+                .field("status", statusName)
+                .field("state", currentState)
+                .field("sessionState", currentState)
+                .fieldNullable("turnId", currentTurnId)
+                .field("promptTokens", basePromptTokens)
+                .field("generatedTokens", baseGeneratedTokens)
+                .field("prefillDurationMs", 0.0)
+                .field("decodeDurationMs", 0.0)
+                .field("tokensPerSecond", 0.0)
+                .field("recoveryCount", baseRecoveryCount)
+                .field("lastTokenIndex", commitSnap != null ? commitSnap.lastReleased() : lastTokenIdx)
+                .fieldNullable("finishReason", finishReason)
+                .fieldNullable("errorCode", null)
+                .fieldNullable("errorMessage", null)
+                .field("createdAtUtc", v2.createdAtUtc.toString())
+                .field("startedAtUtc", v2.createdAtUtc.toString())
+                .fieldNullable("completedAtUtc", completedAt == null ? null : completedAt.toString())
+                .endObject();
     }
 
     private void handleListModels(HttpExchange exchange) throws IOException {
@@ -1369,8 +1692,138 @@ public final class CoordinatorHttpServer {
         String turnId = (requestedTurnId != null && !requestedTurnId.isBlank())
                 ? requestedTurnId
                 : "turn-" + UUID.randomUUID();
-        ensureTokenCommitSession(sessionId);
-        long nextTokenIndex = tokenCommitManager.startTurn(sessionId, turnId);
+
+        V2SessionRecord v2Session = v2Sessions.get(sessionId);
+        if (v2Session == null) {
+            if (isTrackedByTokenCommitManager(sessionId)) {
+                SessionSnapshot snap = tokenCommitManager.snapshot(sessionId);
+                if (snap.currentTurnId() != null && !snap.turnFinished()) {
+                    throw new IllegalStateException("Session already has an active turn: " + snap.currentTurnId());
+                }
+            }
+            ensureTokenCommitSession(sessionId);
+            long nextTokenIndex = tokenCommitManager.startTurn(sessionId, turnId);
+
+            JsonWriter w = new JsonWriter();
+            w.beginObject()
+                    .field("sessionId", sessionId)
+                    .field("turnId", turnId)
+                    .field("status", "ACCEPTED")
+                    .field("nextTokenIndex", nextTokenIndex)
+                    .field("promptLength", prompt.length())
+                    .endObject();
+            String responseJson = w.toString();
+            String raced = messageIdempotencyResponses.putIfAbsent(dedupKey, responseJson);
+            sendJson(exchange, 202, raced != null ? raced : responseJson);
+            return;
+        }
+
+        SamplingConfig effectiveSampling = (body.containsKey("samplingConfig") || body.containsKey("sampling"))
+                ? parseSamplingConfig(body)
+                : v2Session.samplingConfig;
+        StopConfig effectiveStop = (body.containsKey("stopConfig") || body.containsKey("stop"))
+                ? parseStopConfig(body)
+                : v2Session.stopConfig;
+        boolean dispatchRequested = optionalBoolean(body, "dispatch", false);
+
+        long nextTokenIndex;
+        long generation;
+        String previousState;
+        synchronized (v2Session.streamLock) {
+            String rechecked = messageIdempotencyResponses.get(dedupKey);
+            if (rechecked != null) {
+                sendJson(exchange, 202, rechecked);
+                return;
+            }
+            if (v2Session.turnLive) {
+                throw new IllegalStateException("Session already has an active turn: " + v2Session.activeTurnId);
+            }
+            previousState = v2Session.state;
+            ensureTokenCommitSession(sessionId);
+            nextTokenIndex = tokenCommitManager.startTurn(sessionId, turnId);
+            generation = tokenCommitManager.snapshot(sessionId).pipelineGeneration();
+            v2Session.activeTurnId = turnId;
+            v2Session.turnLive = true;
+            v2Session.state = "GENERATING";
+            v2Session.activeOrchestratorSessionId = null;
+        }
+
+        boolean hasAvailableWorker = orchestrator.listWorkerViews().stream()
+                .anyMatch(v -> v.snapshot().state() == WorkerState.AVAILABLE);
+        String orchSessionId = null;
+        if (hasAvailableWorker || dispatchRequested) {
+            JobSubmissionResult sub;
+            try {
+                sub = orchestrator.submitJob(
+                        v2Session.modelId,
+                        prompt,
+                        v2Session.totalLayers,
+                        v2Session.weightsBytes,
+                        v2Session.globalsBytes,
+                        v2Session.kvBytes,
+                        effectiveSampling,
+                        effectiveStop);
+            } catch (RuntimeException ex) {
+                synchronized (v2Session.streamLock) {
+                    if (turnId.equals(v2Session.activeTurnId)) {
+                        v2Session.turnLive = false;
+                        v2Session.state = previousState;
+                        if (isTrackedByTokenCommitManager(sessionId)) {
+                            tokenCommitManager.completeTurn(sessionId, FinishReason.ERROR);
+                        }
+                    }
+                }
+                throw ex;
+            }
+
+            orchSessionId = sub.sessionId();
+            orchestratorToV2SessionId.put(orchSessionId, sessionId);
+            synchronized (v2Session.streamLock) {
+                if (turnId.equals(v2Session.activeTurnId)) {
+                    v2Session.activeOrchestratorSessionId = orchSessionId;
+                }
+            }
+
+            final String boundOrchId = orchSessionId;
+            final AtomicLong tokenCounter = new AtomicLong(nextTokenIndex);
+            final AtomicBoolean turnClosed = new AtomicBoolean(false);
+            orchestrator.subscribeTokens(
+                    boundOrchId,
+                    chunk -> {
+                        synchronized (v2Session.streamLock) {
+                            if (turnClosed.get() || !v2Session.turnLive || !turnId.equals(v2Session.activeTurnId)) {
+                                return;
+                            }
+                            long idx = tokenCounter.getAndIncrement();
+                            FinishReason fr = chunk.isFinal()
+                                    ? (chunk.finishReason() == FinishReason.UNSPECIFIED
+                                            ? FinishReason.EOS_TOKEN
+                                            : chunk.finishReason())
+                                    : FinishReason.UNSPECIFIED;
+                            int tokenId = Math.max(0, chunk.sequencePos());
+                            tokenCommitManager.onTokenEvent(sessionId, turnId, generation, idx, tokenId, fr);
+                            PublishedTokenEvent ev = tokenCommitManager.releaseToken(sessionId, idx, chunk.textChunk());
+                            v2Session.lastTokenIndex = idx;
+                            for (V2StreamSubscriber subListener : v2Session.streamSubscribers) {
+                                subListener.offerToken(ev);
+                            }
+                            if (chunk.isFinal()) {
+                                finishTurnLocked(v2Session, turnId, fr, boundOrchId, turnClosed);
+                            }
+                        }
+                    },
+                    () -> {
+                        synchronized (v2Session.streamLock) {
+                            if (!turnClosed.get() && v2Session.turnLive && turnId.equals(v2Session.activeTurnId)) {
+                                FinishReason fr = orchestrator.getSessionSummaryView(boundOrchId)
+                                        .map(v -> v.summary().finishReason())
+                                        .filter(r -> r != FinishReason.UNSPECIFIED)
+                                        .orElse(FinishReason.CANCELLED);
+                                finishTurnLocked(v2Session, turnId, fr, boundOrchId, turnClosed);
+                            }
+                        }
+                    });
+        }
 
         JsonWriter w = new JsonWriter();
         w.beginObject()
@@ -1378,11 +1831,52 @@ public final class CoordinatorHttpServer {
                 .field("turnId", turnId)
                 .field("status", "ACCEPTED")
                 .field("nextTokenIndex", nextTokenIndex)
-                .field("promptLength", prompt.length())
-                .endObject();
+                .field("promptLength", prompt.length());
+        if (orchSessionId != null) {
+            w.field("orchestratorSessionId", orchSessionId);
+        }
+        w.endObject();
         String responseJson = w.toString();
         String raced = messageIdempotencyResponses.putIfAbsent(dedupKey, responseJson);
         sendJson(exchange, 202, raced != null ? raced : responseJson);
+    }
+
+    private void finishTurnLocked(
+            V2SessionRecord v2,
+            String turnId,
+            FinishReason finishReason,
+            String orchSessionId,
+            AtomicBoolean turnClosed
+    ) {
+        if (turnClosed != null && !turnClosed.compareAndSet(false, true)) {
+            return;
+        }
+        if (orchSessionId != null && !v2.rolledUpOrchestratorSessions.contains(orchSessionId)) {
+            orchestrator.getSessionSummaryView(orchSessionId).ifPresent(view -> {
+                ExecutionSummary s = view.summary();
+                v2.cumulativePromptTokens += s.promptTokens();
+                v2.cumulativeGeneratedTokens += s.generatedTokens();
+                v2.cumulativeRecoveryCount += s.recoveryCount();
+                v2.rolledUpOrchestratorSessions.add(orchSessionId);
+            });
+        }
+        FinishReason effectiveFinish = finishReason == null || finishReason == FinishReason.UNSPECIFIED
+                ? FinishReason.EOS_TOKEN
+                : finishReason;
+        if (isTrackedByTokenCommitManager(v2.sessionId)) {
+            tokenCommitManager.completeTurn(v2.sessionId, effectiveFinish);
+        }
+        v2.turnLive = false;
+        v2.lastFinishReason = effectiveFinish;
+        v2.lastCompletedAtUtc = Instant.now();
+        v2.state = switch (effectiveFinish) {
+            case CANCELLED -> "CANCELLED";
+            case ERROR, WORKER_LOST -> "FAILED";
+            default -> "COMPLETED";
+        };
+        for (V2StreamSubscriber sub : v2.streamSubscribers) {
+            sub.offerComplete(turnId, effectiveFinish, v2.lastTokenIndex);
+        }
     }
 
     private boolean isTrackedByTokenCommitManager(String sessionId) {
@@ -1405,14 +1899,86 @@ public final class CoordinatorHttpServer {
     }
 
     private void handleSessionStream(HttpExchange exchange, String sessionId) throws IOException {
+        V2SessionRecord v2Session = v2Sessions.get(sessionId);
         boolean trackedByOrchestrator = orchestrator.getSessionState(sessionId).isPresent();
         boolean trackedByTokenCommit = isTrackedByTokenCommitManager(sessionId);
-        if (!trackedByOrchestrator && !trackedByTokenCommit) {
+        if (v2Session == null && !trackedByOrchestrator && !trackedByTokenCommit) {
             sendError(exchange, 404, "NOT_FOUND", "Unknown session: " + sessionId);
             return;
         }
 
         String lastEventId = exchange.getRequestHeaders().getFirst("Last-Event-ID");
+        if (v2Session != null) {
+            String effectiveLastEventId = (lastEventId != null && !lastEventId.isBlank())
+                    ? lastEventId
+                    : (sessionId + ":0");
+            ReconnectPlan plan;
+            V2StreamSubscriber subscriber = null;
+            long lastTokenIndex;
+            synchronized (v2Session.streamLock) {
+                plan = tokenCommitManager.resolveReconnect(sessionId, effectiveLastEventId);
+                lastTokenIndex = v2Session.lastTokenIndex;
+                if (plan.outcome() != ReconnectOutcome.RESUME_GAP && v2Session.turnLive) {
+                    long minSkipIndex = parseLastEventIndex(effectiveLastEventId);
+                    for (PublishedTokenEvent ev : plan.replayEvents()) {
+                        minSkipIndex = Math.max(minSkipIndex, ev.tokenIndex());
+                    }
+                    subscriber = new V2StreamSubscriber(minSkipIndex);
+                    v2Session.streamSubscribers.add(subscriber);
+                }
+            }
+
+            Headers headers = exchange.getResponseHeaders();
+            headers.set("Content-Type", SSE_CONTENT_TYPE);
+            headers.set("Cache-Control", "no-cache");
+            headers.set("Connection", "keep-alive");
+            exchange.sendResponseHeaders(200, 0);
+
+            try (OutputStream out = exchange.getResponseBody()) {
+                if (plan.outcome() == ReconnectOutcome.RESUME_GAP) {
+                    JsonWriter resetJson = new JsonWriter();
+                    resetJson.beginObject()
+                            .field("turnId", plan.currentTurnId() == null ? "" : plan.currentTurnId())
+                            .field("reason", "RESUME_GAP")
+                            .endObject();
+                    writeSseEvent(out, "reset", null, resetJson.toString());
+                    return;
+                }
+                for (PublishedTokenEvent ev : plan.replayEvents()) {
+                    writePublishedTokenSse(out, ev);
+                    lastTokenIndex = Math.max(lastTokenIndex, ev.tokenIndex());
+                }
+                if (subscriber == null) {
+                    if (plan.turnFinished()) {
+                        writeCompleteSse(out, plan.currentTurnId(), plan.finishReason(), lastTokenIndex);
+                    }
+                    return;
+                }
+                while (running.get() && !Thread.currentThread().isInterrupted()) {
+                    V2StreamFrame frame = subscriber.queue.poll(500, TimeUnit.MILLISECONDS);
+                    if (frame == null) {
+                        continue;
+                    }
+                    if ("close".equals(frame.eventName)) {
+                        break;
+                    }
+                    writeSseEvent(out, frame.eventName, frame.id, frame.json);
+                    if ("complete".equals(frame.eventName)) {
+                        break;
+                    }
+                }
+            } catch (IOException | InterruptedException ex) {
+                if (ex instanceof InterruptedException) {
+                    Thread.currentThread().interrupt();
+                }
+            } finally {
+                if (subscriber != null) {
+                    v2Session.streamSubscribers.remove(subscriber);
+                }
+            }
+            return;
+        }
+
         if (trackedByTokenCommit && lastEventId != null && !lastEventId.isBlank()) {
             ReconnectPlan plan = tokenCommitManager.resolveReconnect(sessionId, lastEventId);
             Headers headers = exchange.getResponseHeaders();
@@ -1431,19 +1997,15 @@ public final class CoordinatorHttpServer {
                     writeSseEvent(out, "reset", null, resetJson.toString());
                     return;
                 }
+                long lastTokenIndex = 0L;
                 for (PublishedTokenEvent ev : plan.replayEvents()) {
-                    JsonWriter evJson = new JsonWriter();
-                    evJson.beginObject()
-                            .field("sessionId", ev.sessionId())
-                            .field("turnId", ev.turnId())
-                            .field("tokenIndex", ev.tokenIndex())
-                            .field("text", ev.text())
-                            .field("token", ev.text())
-                            .endObject();
-                    writeSseEvent(out, null, ev.sessionId() + ":" + ev.tokenIndex(), evJson.toString());
+                    writePublishedTokenSse(out, ev);
+                    lastTokenIndex = Math.max(lastTokenIndex, ev.tokenIndex());
                 }
                 if (trackedByOrchestrator && !plan.turnFinished()) {
                     streamLiveOrchestratorTokens(out, sessionId);
+                } else if (plan.turnFinished()) {
+                    writeCompleteSse(out, plan.currentTurnId(), plan.finishReason(), lastTokenIndex);
                 }
             } catch (IOException | InterruptedException ex) {
                 if (ex instanceof InterruptedException) {
@@ -1461,16 +2023,13 @@ public final class CoordinatorHttpServer {
             headers.set("Connection", "keep-alive");
             exchange.sendResponseHeaders(200, 0);
             try (OutputStream out = exchange.getResponseBody()) {
+                long lastTokenIndex = 0L;
                 for (PublishedTokenEvent ev : plan.replayEvents()) {
-                    JsonWriter evJson = new JsonWriter();
-                    evJson.beginObject()
-                            .field("sessionId", ev.sessionId())
-                            .field("turnId", ev.turnId())
-                            .field("tokenIndex", ev.tokenIndex())
-                            .field("text", ev.text())
-                            .field("token", ev.text())
-                            .endObject();
-                    writeSseEvent(out, null, ev.sessionId() + ":" + ev.tokenIndex(), evJson.toString());
+                    writePublishedTokenSse(out, ev);
+                    lastTokenIndex = Math.max(lastTokenIndex, ev.tokenIndex());
+                }
+                if (plan.turnFinished()) {
+                    writeCompleteSse(out, plan.currentTurnId(), plan.finishReason(), lastTokenIndex);
                 }
             }
             return;
@@ -1489,6 +2048,44 @@ public final class CoordinatorHttpServer {
                 Thread.currentThread().interrupt();
             }
         }
+    }
+
+    private static void writePublishedTokenSse(OutputStream out, PublishedTokenEvent ev) throws IOException {
+        JsonWriter evJson = new JsonWriter();
+        evJson.beginObject()
+                .field("sessionId", ev.sessionId())
+                .field("turnId", ev.turnId())
+                .field("tokenIndex", ev.tokenIndex())
+                .field("text", ev.text())
+                .field("token", ev.text())
+                .endObject();
+        writeSseEvent(out, "token", ev.sessionId() + ":" + ev.tokenIndex(), evJson.toString());
+    }
+
+    private static void writeCompleteSse(
+            OutputStream out,
+            String turnId,
+            FinishReason finishReason,
+            long lastTokenIndex
+    ) throws IOException {
+        String reasonName = finishReason == null || finishReason == FinishReason.UNSPECIFIED
+                ? FinishReason.EOS_TOKEN.name()
+                : finishReason.name();
+        JsonWriter completeJson = new JsonWriter();
+        completeJson.beginObject()
+                .field("turnId", turnId == null ? "" : turnId)
+                .field("finishReason", reasonName)
+                .field("lastTokenIndex", lastTokenIndex)
+                .endObject();
+        writeSseEvent(out, "complete", null, completeJson.toString());
+    }
+
+    private static long parseLastEventIndex(String lastEventId) {
+        int colonIdx = lastEventId.lastIndexOf(':');
+        if (colonIdx < 0 || colonIdx >= lastEventId.length() - 1) {
+            return 0L;
+        }
+        return Long.parseLong(lastEventId.substring(colonIdx + 1).trim());
     }
 
     private void streamLiveOrchestratorTokens(OutputStream out, String sessionId)
@@ -1513,6 +2110,229 @@ public final class CoordinatorHttpServer {
         } finally {
             closeQuietly(sub);
         }
+    }
+
+    private void handleClusterStatus(HttpExchange exchange) throws IOException {
+        List<NodeView> nodes = nodeManager.listNodes();
+        int ready = 0;
+        int unhealthy = 0;
+        int offline = 0;
+        int draining = 0;
+        int schedulable = 0;
+        for (NodeView node : nodes) {
+            switch (node.state()) {
+                case READY -> ready++;
+                case UNHEALTHY -> unhealthy++;
+                case OFFLINE -> offline++;
+                case DRAINING -> draining++;
+            }
+            if (node.isSchedulable()) {
+                schedulable++;
+            }
+        }
+
+        List<WorkerView> workers = orchestrator.listWorkerViews();
+        int totalWorkers = workers.size();
+        int availableWorkers = 0;
+        int busyWorkers = 0;
+        for (WorkerView view : workers) {
+            WorkerState ws = view.snapshot().state();
+            if (ws == WorkerState.AVAILABLE) {
+                availableWorkers++;
+            } else if (ws == WorkerState.BUSY) {
+                busyWorkers++;
+            }
+        }
+
+        int activeSessions = countActiveSessions();
+        int registeredModels = modelCatalog.size();
+        String health = unhealthy > 0
+                ? "DEGRADED"
+                : ((schedulable > 0 || availableWorkers > 0 || busyWorkers > 0) ? "HEALTHY" : "IDLE");
+
+        JsonWriter counts = new JsonWriter();
+        counts.beginObject()
+                .field("READY", ready)
+                .field("UNHEALTHY", unhealthy)
+                .field("OFFLINE", offline)
+                .field("DRAINING", draining)
+                .endObject();
+
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .field("status", "ok")
+                .field("health", health)
+                .field("specVersion", SPEC_VERSION)
+                .field("totalNodes", nodes.size())
+                .field("schedulableNodes", schedulable)
+                .fieldRaw("nodeCountsByState", counts.toString())
+                .field("totalWorkers", totalWorkers)
+                .field("availableWorkers", availableWorkers)
+                .field("busyWorkers", busyWorkers)
+                .field("activeSessions", activeSessions)
+                .field("registeredModels", registeredModels)
+                .endObject();
+        sendJson(exchange, 200, w.toString());
+    }
+
+    private void handleClusterTopology(HttpExchange exchange) throws IOException {
+        List<NodeView> nodes = nodeManager.listNodes();
+        JsonWriter nodesArray = new JsonWriter();
+        nodesArray.beginArray();
+        for (NodeView node : nodes) {
+            nodesArray.beginObject()
+                    .field("nodeId", node.nodeId())
+                    .field("name", node.nodeName())
+                    .field("platform", node.platform())
+                    .field("state", node.state().name())
+                    .field("schedulable", node.isSchedulable())
+                    .fieldRaw("workers", serializeWorkerStatuses(node.workerStatuses()))
+                    .endObject();
+        }
+        nodesArray.endArray();
+
+        List<WorkerView> workers = orchestrator.listWorkerViews();
+
+        JsonWriter pipelinesArray = new JsonWriter();
+        pipelinesArray.beginArray();
+        JsonWriter activeSessionsArray = new JsonWriter();
+        activeSessionsArray.beginArray();
+
+        for (SessionSummaryView sView : orchestrator.listSessions()) {
+            String orchSessionId = sView.summary().sessionId();
+            String displaySessionId = orchestratorToV2SessionId.getOrDefault(orchSessionId, orchSessionId);
+            if (!sView.terminal()) {
+                activeSessionsArray.beginObject()
+                        .field("sessionId", displaySessionId)
+                        .field("modelId", sView.summary().modelVersionId())
+                        .field("sessionState", sView.sessionState().name())
+                        .endObject();
+            }
+            Optional<PipelineAssignment> pipeOpt = orchestrator.getSessionPipeline(orchSessionId);
+            if (pipeOpt.isPresent() && !sView.terminal()) {
+                PipelineAssignment pipe = pipeOpt.get();
+                JsonWriter stagesArr = new JsonWriter();
+                stagesArr.beginArray();
+                for (ShardAssignment stage : pipe.stages()) {
+                    stagesArr.beginObject()
+                            .field("stageId", stage.stageId())
+                            .field("workerId", stage.workerId())
+                            .field("role", stage.role().name())
+                            .field("startLayer", stage.startLayer())
+                            .field("endLayer", stage.endLayer())
+                            .field("estimatedVramBytes", stage.estimatedVramBytes())
+                            .field("estimatedKvBytes", stage.estimatedKvBytes())
+                            .endObject();
+                }
+                stagesArr.endArray();
+
+                pipelinesArray.beginObject()
+                        .field("sessionId", displaySessionId)
+                        .field("sessionState", sView.sessionState().name())
+                        .field("pipelineEpoch", pipe.pipelineEpoch())
+                        .field("modelId", pipe.modelId())
+                        .field("totalLayers", pipe.totalLayers())
+                        .field("estimatedTotalVramBytes", pipe.estimatedTotalVramBytes())
+                        .fieldRaw("stages", stagesArr.toString())
+                        .endObject();
+            }
+        }
+        for (V2SessionRecord v2 : v2Sessions.values()) {
+            String orchId;
+            String state;
+            synchronized (v2.streamLock) {
+                orchId = v2.activeOrchestratorSessionId;
+                state = v2.state;
+            }
+            if (orchId == null && !"COMPLETED".equals(state) && !"CANCELLED".equals(state)
+                    && !"FAILED".equals(state) && !"EVICTED".equals(state)) {
+                activeSessionsArray.beginObject()
+                        .field("sessionId", v2.sessionId)
+                        .field("modelId", v2.modelId)
+                        .field("sessionState", state)
+                        .endObject();
+            }
+        }
+        pipelinesArray.endArray();
+        activeSessionsArray.endArray();
+
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .fieldRaw("nodes", nodesArray.toString())
+                .fieldRaw("workers", serializeWorkersArray(workers))
+                .fieldRaw("pipelines", pipelinesArray.toString())
+                .fieldRaw("activeSessions", activeSessionsArray.toString())
+                .endObject();
+        sendJson(exchange, 200, w.toString());
+    }
+
+    private void handleClusterMetrics(HttpExchange exchange) throws IOException {
+        ClusterSummary summary = orchestrator.telemetryHub().clusterSummary();
+        sendJson(exchange, 200, serializeClusterSummary(summary));
+    }
+
+    private void handleClusterCapabilities(HttpExchange exchange) throws IOException {
+        List<NodeView> nodes = nodeManager.listNodes();
+        List<WorkerView> workers = orchestrator.listWorkerViews();
+
+        long totalVram = 0L;
+        long availableVram = 0L;
+        JsonWriter nodesArr = new JsonWriter();
+        nodesArr.beginArray();
+        for (NodeView node : nodes) {
+            NodeCapabilities caps = node.capabilities();
+            if (caps != null) {
+                totalVram += caps.vramTotalBytes();
+                availableVram += caps.vramAvailableBytes();
+            }
+            nodesArr.beginObject()
+                    .field("nodeId", node.nodeId())
+                    .field("name", node.nodeName())
+                    .field("platform", node.platform())
+                    .field("state", node.state().name())
+                    .field("schedulable", node.isSchedulable())
+                    .fieldRaw("capabilities", serializeCapabilities(caps))
+                    .fieldRaw("protocolVersions", serializeProtocolVersions(node.protocolVersions()))
+                    .fieldRaw("cachedArtifacts", serializeCachedArtifacts(node.cachedArtifacts()))
+                    .endObject();
+        }
+        nodesArr.endArray();
+
+        if (totalVram == 0L) {
+            for (WorkerView view : workers) {
+                totalVram += view.snapshot().vramTotalBytes();
+                availableVram += view.snapshot().vramAvailableBytes();
+            }
+        }
+
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .field("totalNodeCount", nodes.size())
+                .field("totalWorkerCount", workers.size())
+                .field("totalVramBytes", totalVram)
+                .field("availableVramBytes", availableVram)
+                .fieldRaw("nodes", nodesArr.toString())
+                .fieldRaw("workers", serializeWorkersArray(workers))
+                .endObject();
+        sendJson(exchange, 200, w.toString());
+    }
+
+    private int countActiveSessions() {
+        int active = orchestrator.activeSessionCount();
+        for (V2SessionRecord v2 : v2Sessions.values()) {
+            String orchId;
+            String state;
+            boolean live;
+            synchronized (v2.streamLock) {
+                orchId = v2.activeOrchestratorSessionId;
+                state = v2.state;
+                live = v2.turnLive;
+            }
+            if (orchId == null && (live || "CREATED".equals(state))) {
+                active++;
+            }
+        }
+        return active;
     }
 
     private String serializeClusterSummary(ClusterSummary summary) {
@@ -1546,18 +2366,24 @@ public final class CoordinatorHttpServer {
                 metricsCount++;
             }
         }
+        if (totalVram == 0L && summary.totalVramBytes() > 0L) {
+            totalVram = summary.totalVramBytes();
+            usedVram = summary.usedVramBytes();
+        }
 
         double avgGpu = metricsCount > 0 ? sumGpu / metricsCount : 0.0;
         double avgCpu = metricsCount > 0 ? sumCpu / metricsCount : 0.0;
-        int activeSessions = orchestrator.activeSessionCount();
+        int activeSessions = countActiveSessions();
 
         JsonWriter w = new JsonWriter();
         w.beginObject()
                 .field("capturedAtUtc", summary.generatedAt().toString())
+                .field("generatedAtUtc", summary.generatedAt().toString())
                 .field("totalWorkers", totalWorkers)
                 .field("availableWorkers", availableWorkers)
                 .field("busyWorkers", busyWorkers)
                 .field("activeSessions", activeSessions)
+                .field("totalActiveSessions", summary.totalActiveSessions())
                 .field("totalVramBytes", totalVram)
                 .field("usedVramBytes", usedVram)
                 .field("averageGpuUtilizationPct", avgGpu)
@@ -1569,6 +2395,122 @@ public final class CoordinatorHttpServer {
                 .fieldRaw("workers", serializeWorkersArray(views))
                 .endObject();
         return w.toString();
+    }
+
+    private static final class V2StreamFrame {
+        final String eventName;
+        final String id;
+        final String json;
+
+        V2StreamFrame(String eventName, String id, String json) {
+            this.eventName = eventName;
+            this.id = id;
+            this.json = json;
+        }
+    }
+
+    private static final class V2StreamSubscriber {
+        final long minSkipIndex;
+        final BlockingQueue<V2StreamFrame> queue = new LinkedBlockingQueue<>(SSE_QUEUE_CAPACITY);
+
+        V2StreamSubscriber(long minSkipIndex) {
+            this.minSkipIndex = minSkipIndex;
+        }
+
+        void offerToken(PublishedTokenEvent ev) {
+            if (ev.tokenIndex() <= minSkipIndex) {
+                return;
+            }
+            JsonWriter w = new JsonWriter();
+            w.beginObject()
+                    .field("sessionId", ev.sessionId())
+                    .field("turnId", ev.turnId())
+                    .field("tokenIndex", ev.tokenIndex())
+                    .field("text", ev.text())
+                    .field("token", ev.text())
+                    .endObject();
+            enqueueFrame(new V2StreamFrame("token", ev.sessionId() + ":" + ev.tokenIndex(), w.toString()));
+        }
+
+        void offerComplete(String turnId, FinishReason finishReason, long lastTokenIndex) {
+            String reasonName = finishReason == null || finishReason == FinishReason.UNSPECIFIED
+                    ? FinishReason.EOS_TOKEN.name()
+                    : finishReason.name();
+            JsonWriter w = new JsonWriter();
+            w.beginObject()
+                    .field("turnId", turnId == null ? "" : turnId)
+                    .field("finishReason", reasonName)
+                    .field("lastTokenIndex", lastTokenIndex)
+                    .endObject();
+            enqueueFrame(new V2StreamFrame("complete", null, w.toString()));
+        }
+
+        void offerClose() {
+            enqueueFrame(new V2StreamFrame("close", null, ""));
+        }
+
+        private void enqueueFrame(V2StreamFrame frame) {
+            while (!queue.offer(frame)) {
+                queue.poll();
+            }
+        }
+    }
+
+    private static final class V2SessionRecord {
+        final String sessionId;
+        final String modelId;
+        final int nCtx;
+        final SamplingConfig samplingConfig;
+        final StopConfig stopConfig;
+        final int totalLayers;
+        final long weightsBytes;
+        final long globalsBytes;
+        final long kvBytes;
+        final Instant createdAtUtc;
+        final Object streamLock = new Object();
+        final CopyOnWriteArrayList<V2StreamSubscriber> streamSubscribers = new CopyOnWriteArrayList<>();
+        final java.util.Set<String> rolledUpOrchestratorSessions = new java.util.HashSet<>();
+
+        String state = "CREATED";
+        String activeTurnId;
+        String activeOrchestratorSessionId;
+        boolean turnLive;
+        long lastTokenIndex;
+        int cumulativePromptTokens;
+        int cumulativeGeneratedTokens;
+        int cumulativeRecoveryCount;
+        FinishReason lastFinishReason = FinishReason.UNSPECIFIED;
+        Instant lastCompletedAtUtc;
+
+        V2SessionRecord(
+                String sessionId,
+                String modelId,
+                int nCtx,
+                SamplingConfig samplingConfig,
+                StopConfig stopConfig,
+                int totalLayers,
+                long weightsBytes,
+                long globalsBytes,
+                long kvBytes,
+                Instant createdAtUtc
+        ) {
+            this.sessionId = sessionId;
+            this.modelId = modelId;
+            this.nCtx = nCtx;
+            this.samplingConfig = samplingConfig;
+            this.stopConfig = stopConfig;
+            this.totalLayers = totalLayers;
+            this.weightsBytes = weightsBytes;
+            this.globalsBytes = globalsBytes;
+            this.kvBytes = kvBytes;
+            this.createdAtUtc = createdAtUtc;
+        }
+
+        boolean activeTurnMetricsRolledUpFor(String orchSessionId) {
+            synchronized (streamLock) {
+                return rolledUpOrchestratorSessions.contains(orchSessionId);
+            }
+        }
     }
 
     private static String serializeWorkersArray(List<WorkerView> views) {

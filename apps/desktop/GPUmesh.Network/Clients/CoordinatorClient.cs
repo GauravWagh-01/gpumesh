@@ -21,6 +21,9 @@ public interface ICoordinatorClient
 
     Task<IReadOnlyList<ExecutionSummaryDto>> GetSessionsAsync(CancellationToken ct = default);
 
+    Task<IReadOnlyList<ModelCatalogDto>> GetModelsAsync(CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<ModelCatalogDto>>([]);
+
     IAsyncEnumerable<TokenChunkEvent> StreamTokensAsync(string sessionId, CancellationToken ct = default);
 }
 

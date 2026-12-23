@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using GPUmesh.App.ViewModels;
+using GPUmesh.Runtime;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
@@ -243,6 +244,18 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
 
     public Visibility InverseBoolToVisibility(bool value) => value ? Visibility.Collapsed : Visibility.Visible;
 
+    public static Visibility UserRoleVisibility(string? role) =>
+        string.Equals(role, "user", StringComparison.OrdinalIgnoreCase)
+            ? Visibility.Visible
+            : Visibility.Collapsed;
+
+    public static Visibility AssistantRoleVisibility(string? role) =>
+        string.Equals(role, "user", StringComparison.OrdinalIgnoreCase)
+            ? Visibility.Collapsed
+            : Visibility.Visible;
+
+    public static string FormatFinishReason(string? finishReason) => finishReason ?? string.Empty;
+
     private void OnPromptViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
         switch (e.PropertyName)
@@ -456,6 +469,36 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
     private void OnTogglePaneClicked(object sender, RoutedEventArgs e)
     {
         RootSplitView.IsPaneOpen = !RootSplitView.IsPaneOpen;
+    }
+
+    private void OnNewChatClicked(object sender, RoutedEventArgs e)
+    {
+        NavPrompt.IsChecked = true;
+        if (RootSplitView.DisplayMode == SplitViewDisplayMode.Overlay)
+        {
+            RootSplitView.IsPaneOpen = false;
+        }
+    }
+
+    private void OnConversationItemClicked(object sender, ItemClickEventArgs e)
+    {
+        if (e.ClickedItem is ChatThreadRecord thread)
+        {
+            PromptViewModel.SelectConversation(thread);
+            NavPrompt.IsChecked = true;
+            if (RootSplitView.DisplayMode == SplitViewDisplayMode.Overlay)
+            {
+                RootSplitView.IsPaneOpen = false;
+            }
+        }
+    }
+
+    private void OnDeleteConversationClicked(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: string threadId })
+        {
+            _ = PromptViewModel.DeleteConversationAsync(threadId);
+        }
     }
 
     private void OnNavChecked(object sender, RoutedEventArgs e)

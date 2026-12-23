@@ -1,6 +1,7 @@
 #include <atomic>
 #include <chrono>
 #include <csignal>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -8,6 +9,7 @@
 #include <string>
 #include <thread>
 
+#include "gpumesh/daemon_enrollment.hpp"
 #include "gpumesh/local_ipc.hpp"
 #include "gpumesh/node_identity.hpp"
 #include "gpumesh/process_supervisor.hpp"
@@ -26,9 +28,159 @@ void print_usage() {
         << "Usage:\n"
         << "  gpumesh-worker-daemon --version\n"
         << "  gpumesh-worker-daemon --help\n"
+        << "  gpumesh-worker-daemon enroll [--join-file <path>] [--coordinator <host:port>]\n"
+        << "                               [--token <secret>] [--ca-pin <sha256>]\n"
+        << "                               [--node-name <name>] [--platform <plat>]\n"
+        << "                               [--identity-dir <dir>] [--tls]\n"
         << "  gpumesh-worker-daemon --generate-csr <node_name> [--spiffe <uri>]\n"
         << "  gpumesh-worker-daemon --verify-ca-pin <ca_pem_path> <sha256_hex>\n"
         << "  gpumesh-worker-daemon --socket-path <uds_path>\n";
+}
+
+std::string default_node_name() {
+#ifdef _WIN32
+    if (const char* env = std::getenv("COMPUTERNAME"); env != nullptr && env[0] != '\0') {
+        return std::string(env);
+    }
+#else
+    if (const char* env = std::getenv("HOSTNAME"); env != nullptr && env[0] != '\0') {
+        return std::string(env);
+    }
+#endif
+    return "gpumesh-node";
+}
+
+std::string default_platform_name() {
+#ifdef _WIN32
+    return "windows";
+#elif defined(__APPLE__)
+    return "darwin";
+#else
+    return "linux";
+#endif
+}
+
+std::filesystem::path default_identity_dir() {
+#ifdef _WIN32
+    if (const char* home = std::getenv("USERPROFILE"); home != nullptr && home[0] != '\0') {
+        return std::filesystem::path(home) / ".gpumesh" / "identity";
+    }
+#else
+    if (const char* home = std::getenv("HOME"); home != nullptr && home[0] != '\0') {
+        return std::filesystem::path(home) / ".gpumesh" / "identity";
+    }
+#endif
+    return std::filesystem::path("gpumesh-identity");
+}
+
+int handle_enroll_command(int argc, char** argv) {
+    std::filesystem::path join_file;
+    std::string coordinator;
+    std::string token;
+    std::string ca_pin;
+    std::string node_name;
+    std::string platform;
+    std::filesystem::path identity_dir;
+    bool use_tls = false;
+
+    for (int i = 2; i < argc; ++i) {
+        const std::string arg = argv[i];
+        if (arg == "--help" || arg == "-h") {
+            print_usage();
+            return 0;
+        }
+        if (arg == "--tls") {
+            use_tls = true;
+            continue;
+        }
+        auto require_value = [&](const char* flag_name, std::string& dst) -> bool {
+            if (i + 1 >= argc) {
+                std::cerr << "Error: " << flag_name << " requires a value\n";
+                return false;
+            }
+            dst = argv[++i];
+            return true;
+        };
+        if (arg == "--join-file") {
+            std::string path_str;
+            if (!require_value("--join-file", path_str)) {
+                return 1;
+            }
+            join_file = path_str;
+        } else if (arg == "--coordinator") {
+            if (!require_value("--coordinator", coordinator)) {
+                return 1;
+            }
+        } else if (arg == "--token") {
+            if (!require_value("--token", token)) {
+                return 1;
+            }
+        } else if (arg == "--ca-pin") {
+            if (!require_value("--ca-pin", ca_pin)) {
+                return 1;
+            }
+        } else if (arg == "--node-name") {
+            if (!require_value("--node-name", node_name)) {
+                return 1;
+            }
+        } else if (arg == "--platform") {
+            if (!require_value("--platform", platform)) {
+                return 1;
+            }
+        } else if (arg == "--identity-dir") {
+            std::string dir_str;
+            if (!require_value("--identity-dir", dir_str)) {
+                return 1;
+            }
+            identity_dir = dir_str;
+        } else {
+            std::cerr << "Error: unknown option for enroll: " << arg << '\n';
+            print_usage();
+            return 1;
+        }
+    }
+
+    gpumesh::daemon::EnrollOptions opts{};
+    if (!join_file.empty()) {
+        gpumesh::daemon::JoinFileConfig join_cfg{};
+        std::string err;
+        if (!gpumesh::daemon::load_join_file(join_file, join_cfg, err)) {
+            std::cerr << "Error loading join file: " << err << '\n';
+            return 1;
+        }
+        opts.coordinator_address = std::move(join_cfg.coordinator_address);
+        opts.token = std::move(join_cfg.token);
+        opts.ca_fingerprint_sha256 = std::move(join_cfg.ca_fingerprint_sha256);
+    }
+
+    if (!coordinator.empty()) {
+        opts.coordinator_address = std::move(coordinator);
+    }
+    if (!token.empty()) {
+        opts.token = std::move(token);
+    }
+    if (!ca_pin.empty()) {
+        opts.ca_fingerprint_sha256 = std::move(ca_pin);
+    }
+    opts.node_name = node_name.empty() ? default_node_name() : std::move(node_name);
+    opts.platform = platform.empty() ? default_platform_name() : std::move(platform);
+    opts.identity_dir = identity_dir.empty() ? default_identity_dir() : std::move(identity_dir);
+    opts.use_tls = use_tls;
+
+    gpumesh::daemon::EnrollOutcome outcome{};
+    std::string err;
+    if (!gpumesh::daemon::enroll_with_coordinator(opts, outcome, err)) {
+        std::cerr << "Error enrolling node: " << err << '\n';
+        return 1;
+    }
+
+    std::cout
+        << "Enrolled node: " << outcome.node_id << '\n'
+        << "Serial: " << outcome.serial << '\n'
+        << "Expires (UTC): " << outcome.expires_at_utc << '\n'
+        << "CA Fingerprint (SHA-256): " << outcome.ca_fingerprint_sha256 << '\n'
+        << "Identity Directory: " << outcome.identity_dir.string() << '\n';
+    return 0;
 }
 
 bool read_file_contents(const std::string& path, std::string& out, std::string& err_out) {
@@ -59,6 +211,10 @@ int main(int argc, char** argv) {
     if (cmd == "--help" || cmd == "-h") {
         print_usage();
         return 0;
+    }
+
+    if (cmd == "enroll") {
+        return handle_enroll_command(argc, argv);
     }
 
     if (cmd == "--generate-csr") {
