@@ -1,6 +1,6 @@
 # GPUmesh Development Progress (v1.2-frozen)
 
-**Current Milestone:** Milestones 1–4, 5 (WinUI 3 Native App + Spring Boot Profile), 6 (Core), & 7 (Core) — COMPLETE; Remaining: online `mvn -Pspring-boot` / `protoc` / PostgreSQL, and 2nd LAN PC
+**Current Milestone:** v1.2-frozen Core Complete (`a6f700f`, `6e23612`); Ready for **v2.1 Freeze Checklist (§22.1) & `v2-M1`** (`docs/architecture/ARCHITECTURE_v2.1.md`)
 **Repository:** `D:/GPU Project/GPUmesh` (`https://github.com/GauravWagh-01/gpumesh`, branch `main`)
 **Schedule:** `CRON_TZ=Asia/Kolkata 0 6,11,16,21 * * *`
 
@@ -76,6 +76,13 @@
 - [x] TCP & serialization tuning (`TcpSocket::set_socket_buffers`, zero-copy scatter-gather `send_frame_view` via `WSASend`/`sendmsg`, capacity-reusing `recv_frame_into`)
 - [x] Tensor buffer reuse optimization (thread-safe header-only `TensorBufferPool` with best-fit RAII `PooledBuffer` & hit/miss/eviction metrics)
 - [x] Resource-aware scheduling & benchmarks (`PipelineScheduler.planWithMetrics`, `SchedulingWeights`, `WorkerScore`, `rankWorkers`; `SchedulerOptimizationTest` at 125,062 plans/sec; `gpumesh_bench_pipeline` + `run_benchmarks.py` + `docs/architecture/M7_OPTIMIZATION_NOTES.md`)
+
+## v2.1 Roadmap (`docs/architecture/ARCHITECTURE_v2.1.md`)
+- [ ] **v2.1 Freeze Checklist (§22.1):** Reconcile v1.2→v2 `GPMS` header codec, pin `llama.cpp` commit (split-layer, truncation, multi-seq), pin gRPC & qualify Windows AF_UNIX UDS, benchmark TLS activation transfer, set numeric TTFT/ITL/recovery targets
+- [ ] **v2-M1 — Control Plane, Daemon & Identity:** Unified Spring Boot + mTLS gRPC, Cluster CA + token enrollment, C++20 `gpumesh-worker-daemon` + local IPC, token commit/lifecycle + PostgreSQL schema, Model Catalog API
+- [ ] **v2-M2 — Secure Multi-PC:** mTLS Data & Artifact planes (remove GPMA), `GPMS` v2 (`entry_count=1`), generation fencing, drain, link probing, 2+ PC Windows/Linux recovery validation
+- [ ] **v2-M3 — GPU & Architectures:** CUDA then Vulkan backends, partial offload, placement heuristic, KV admission control, qualify `mistral` then `qwen2` (`gemma2` stretch)
+- [ ] **v2-M4 — Continuous Batching & Desktop v2:** `FIRST`-owned `BatchScheduler`, chunked prefill, batched decode, preemption, paged KV, Desktop SQLite history + model selector + live topology
 
 ## Latest Run Log
 ### 2026-12-23 — Responsive WinUI 3 Redesign, Full Settings Menu & v2 Architecture Reference
