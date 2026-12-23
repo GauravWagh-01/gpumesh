@@ -85,6 +85,20 @@
 - [ ] **v2-M4 — Continuous Batching & Desktop v2:** `FIRST`-owned `BatchScheduler`, chunked prefill, batched decode, preemption, paged KV, Desktop SQLite history + model selector + live topology
 
 ## Latest Run Log
+### 2026-12-23 — v2-M1 Slice 2: Cluster CA, TLS 1.3 mTLS Identity & Three-Stage Token Commit Lifecycle
+- **Cluster CA, Enrollment & TLS 1.3 mTLS (`ClusterCertificateAuthority.java`, `NodeEnrollmentService.java`, `ClusterIdentityTest.java`)**:
+  - Pure JDK 25 ECDSA P-256 (`SHA256withECDSA`) Root CA + minimal DER/ASN.1 PKCS#10 CSR parser/verifier (proof-of-possession) + X.509 v3 certificate signer issuing 7-day node certs (`spiffe://gpumesh/<clusterId>/node/<nodeId>` SAN URI, `KeyUsage`, `ExtendedKeyUsage`).
+  - `NodeEnrollmentService` provides 32-byte CSPRNG single-use enrollment tokens (stored only as SHA-256 hex hashes, 15-min TTL), pinned CA SHA-256 verification, rate-limited failed attempts, certificate renewal (`renewCertificate`), and serial/node revocation (`RevocationCheckingTrustManager` in `TLSv1.3` mTLS `SSLContext`).
+  - `ClusterIdentityTest`: **5/5 PASSED** (including live loopback TLS 1.3 mTLS handshake, SPIFFE SAN extraction, and post-revocation handshake failure).
+- **Three-Stage Token Commit Lifecycle & SSE Replay (`TokenCommitManager.java`, `TokenCommitLifecycleTest.java`)**:
+  - Implemented `SAMPLED -> COMMITTED -> PERSISTED` (§15.1–§15.2): monotonic per-session `token_index`, 1024-block `tokenIndexReserved` watermark (`>= 256` ahead), generation/`turnId` fencing (`staleDropCount`), duplicate re-ack + mismatch detection, gap `RESET_STREAM_REQUIRED`, string-stop lookahead hold & `rollbackUnreleased` (and automatic unreleased rollback on `startTurn` so `lastReleased + 1` is always reused), bounded idempotent 32-token batch flushing with `PersistenceBackpressureException`, and `Last-Event-ID: <session_id>:N` replay / `RESUME_GAP`.
+  - `TokenCommitLifecycleTest`: **5/5 PASSED** (after fixing `TokenCommitManager.startTurn` to roll back unreleased lookahead tokens from a prior turn).
+- **Full Verification**:
+  - Java 25 (`-Xlint:all -Werror`): **10/10 suites, 62/62 PASSED** (`ControlPlaneSelfTest` 14/14, `HttpControlPlaneSelfTest` 9/9, `TokenizerControlPlaneTest` 3/3, `RemoteWorkerSecurityTest` 7/7, `SchedulerOptimizationTest` 7/7 at `160,074 plans/sec`, `EndToEndCoordinatorMockTest` 3/3, `SessionRecoveryControlPlaneTest` 5/5, `V2ControlPlaneSelfTest` 4/4, `ClusterIdentityTest` 5/5, `TokenCommitLifecycleTest` 5/5).
+  - C++20 fast CTest (`-E "gpumesh_test_llama_cpp_|gpumesh_test_win_uds"`): **12/12 PASSED** (`1.67s`).
+  - Python: `validate_specs.py` **5/5 PASS**; `test_artifact_range_cache.py` + `test_artifact_auth.py` **11/11 PASS**.
+- **Next slice (`v2-M1` completion / `v2-M2`):** Wire `ClusterCertificateAuthority`, `NodeEnrollmentService`, `NodeManager`, and `TokenCommitManager` into the unified Spring Boot + mTLS gRPC server (`-Pspring-boot` + `protoc` + PostgreSQL Flyway `V1`/`V2`), and connect `gpumesh-worker-daemon` enrollment/control client.
+
 ### 2026-12-23 — v2-M1 Slice 1: C++20 Worker Daemon + Local IPC & Java v2 Node/Model Catalog
 - **C++20 `gpumesh-worker-daemon` & Local IPC (`compute-engine/daemon/`, `tests/unit/test_worker_daemon.cpp`, `CMakeLists.txt`)**:
   - Added `gpumesh_daemon_lib` and `gpumesh-worker-daemon` (`worker_daemon.hpp/.cpp`, `main.cpp`) implementing `IpcMessageType` (`HELLO=1`..`HEALTH=13`), 6-byte LE framed `LocalWorkerIpc` / `LocalWorkerIpcClient` over `AF_UNIX` with 256-bit launch-token `constant_time_equal` auth (reusing `peer_auth.hpp` and `wire_protocol.hpp` helpers), and `CrashSupervisor` (5-crash/5-min quarantine, `1,2,4,8,16,30s` backoff, 15s Coordinator lease self-fencing, 60s GPU / 300s CPU hang detection).
