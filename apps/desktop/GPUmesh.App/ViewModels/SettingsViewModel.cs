@@ -148,9 +148,15 @@ public sealed class SettingsViewModel : ObservableObject
     public event EventHandler<DesktopSettings>? SettingsLoadedOrSaved;
 
     private bool CanSave() =>
-        !string.IsNullOrWhiteSpace(CoordinatorUrl) &&
+        IsValidCoordinatorUrl(CoordinatorUrl) &&
         !string.IsNullOrWhiteSpace(DefaultModelId) &&
         DefaultMaxTokens > 0;
+
+    private static bool IsValidCoordinatorUrl(string? url) =>
+        !string.IsNullOrWhiteSpace(url) &&
+        Uri.TryCreate(url.Trim(), UriKind.Absolute, out var parsed) &&
+        (parsed.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
+         parsed.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase));
 
     private bool CanStartAgent() =>
         _agentSupervisor is not null &&
@@ -177,19 +183,24 @@ public sealed class SettingsViewModel : ObservableObject
 
     private async Task SaveAsync()
     {
+        var normalizedUrl = CoordinatorUrl.Trim();
         var cacheDir = string.IsNullOrWhiteSpace(LocalCacheDirectory)
             ? DesktopSettings.CreateDefault().LocalCacheDirectory
             : LocalCacheDirectory;
 
         var settings = new DesktopSettings(
-            CoordinatorBaseUrl: CoordinatorUrl.Trim(),
+            CoordinatorBaseUrl: normalizedUrl,
             DefaultModelId: DefaultModelId.Trim(),
             DefaultMaxTokens: DefaultMaxTokens,
             DefaultTemperature: DefaultTemperature,
             LocalCacheDirectory: cacheDir);
 
         await _settingsStore.SaveAsync(settings).ConfigureAwait(false);
-        _dispatch(() => StatusMessage = "Settings saved.");
+        _dispatch(() =>
+        {
+            CoordinatorUrl = normalizedUrl;
+            StatusMessage = "Settings saved.";
+        });
         SettingsLoadedOrSaved?.Invoke(this, settings);
     }
 

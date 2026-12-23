@@ -1,3 +1,4 @@
+using System.Net;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
@@ -29,27 +30,20 @@ public interface ICoordinatorClient
 public sealed class CoordinatorClient : ICoordinatorClient
 {
     private readonly HttpClient _httpClient;
-    private readonly Uri _baseAddress;
+    private Uri _baseAddress;
 
     public CoordinatorClient(HttpClient httpClient, Uri baseAddress)
     {
         ArgumentNullException.ThrowIfNull(httpClient);
-        ArgumentNullException.ThrowIfNull(baseAddress);
-
-        if (!baseAddress.IsAbsoluteUri)
-        {
-            throw new ArgumentException("Base address must be an absolute URI.", nameof(baseAddress));
-        }
-
-        if (!baseAddress.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
-            !baseAddress.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
-        {
-            throw new ArgumentException("Base address scheme must be http or https.", nameof(baseAddress));
-        }
 
         _httpClient = httpClient;
-        _baseAddress = NormalizeBaseAddress(baseAddress);
+        _baseAddress = ValidateAndNormalizeBaseAddress(baseAddress);
     }
+
+    public Uri BaseAddress => Volatile.Read(ref _baseAddress);
+
+    public void UpdateBaseAddress(Uri baseAddress) =>
+        Volatile.Write(ref _baseAddress, ValidateAndNormalizeBaseAddress(baseAddress));
 
     public async Task<PromptSubmissionResponse> SubmitPromptAsync(PromptSubmissionRequest request, CancellationToken ct = default)
     {
@@ -115,16 +109,36 @@ public sealed class CoordinatorClient : ICoordinatorClient
         return payload?.Sessions ?? [];
     }
 
+    public async Task<ExecutionSummaryDto?> GetSessionAsync(string sessionId, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
+
+        var endpoint = BuildRestUri($"api/v1/sessions/{Uri.EscapeDataString(sessionId)}");
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Get, endpoint);
+
+        using var response = await _httpClient.SendAsync(httpRequest, ct).ConfigureAwait(false);
+        if (response.StatusCode == HttpStatusCode.NotFound)
+        {
+            return null;
+        }
+
+        response.EnsureSuccessStatusCode();
+
+        await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        return await JsonSerializer.DeserializeAsync<ExecutionSummaryDto>(stream, GpumeshJson.Options, ct)
+            .ConfigureAwait(false);
+    }
+
     public IAsyncEnumerable<TokenChunkEvent> StreamTokensAsync(string sessionId, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(sessionId);
         return StreamTokensCoreAsync(sessionId, ct);
     }
 
-    internal Uri BuildRestUri(string relativePath) => new(_baseAddress, relativePath);
+    internal Uri BuildRestUri(string relativePath) => new(BaseAddress, relativePath);
 
     internal Uri BuildTokenStreamUri(string sessionId) =>
-        new(_baseAddress, $"api/v1/sessions/{Uri.EscapeDataString(sessionId)}/stream");
+        new(BaseAddress, $"api/v1/sessions/{Uri.EscapeDataString(sessionId)}/stream");
 
     private async IAsyncEnumerable<TokenChunkEvent> StreamTokensCoreAsync(
         string sessionId,
@@ -175,8 +189,21 @@ public sealed class CoordinatorClient : ICoordinatorClient
         }
     }
 
-    private static Uri NormalizeBaseAddress(Uri baseAddress)
+    private static Uri ValidateAndNormalizeBaseAddress(Uri baseAddress)
     {
+        ArgumentNullException.ThrowIfNull(baseAddress);
+
+        if (!baseAddress.IsAbsoluteUri)
+        {
+            throw new ArgumentException("Base address must be an absolute URI.", nameof(baseAddress));
+        }
+
+        if (!baseAddress.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
+            !baseAddress.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException("Base address scheme must be http or https.", nameof(baseAddress));
+        }
+
         if (baseAddress.AbsolutePath.EndsWith('/'))
         {
             return baseAddress;

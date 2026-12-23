@@ -8,11 +8,11 @@ namespace GPUmesh.App.WinUI;
 
 /// <summary>
 /// Unpackaged WinUI 3 main shell hosting Prompt Workspace, Cluster Monitor, and Settings views.
-/// Exposes <see cref="double"/> adapter properties for <see cref="NumberBox.Value"/> so TwoWay
-/// <c>x:Bind</c> bindings stay strongly typed against <c>int</c> / <c>float</c> ViewModel properties.
 /// </summary>
 public sealed partial class MainWindow : Window, INotifyPropertyChanged
 {
+    private bool _isClosed;
+
     public MainWindow(
         PromptWorkspaceViewModel promptViewModel,
         ClusterMonitorViewModel clusterViewModel,
@@ -30,6 +30,10 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         SettingsViewModel.PropertyChanged += OnSettingsViewModelPropertyChanged;
 
         InitializeComponent();
+
+        ExtendsContentIntoTitleBar = true;
+        SetTitleBar(TitleBarDragRegion);
+
         Closed += OnClosed;
     }
 
@@ -155,6 +159,10 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         }
     }
 
+    public Visibility BoolToVisibility(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
+
+    public Visibility InverseBoolToVisibility(bool value) => value ? Visibility.Collapsed : Visibility.Visible;
+
     private void OnPromptViewModelPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
         switch (e.PropertyName)
@@ -170,6 +178,19 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
                 break;
             case nameof(PromptWorkspaceViewModel.TopK):
                 OnPropertyChanged(nameof(TopKValue));
+                break;
+            case nameof(PromptWorkspaceViewModel.SubmittedPrompt):
+            case nameof(PromptWorkspaceViewModel.StreamedResponse):
+                if (!_isClosed && DispatcherQueue is { } dispatcherQueue)
+                {
+                    _ = dispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (!_isClosed && TranscriptScrollViewer is { } scrollViewer)
+                        {
+                            scrollViewer.ChangeView(null, scrollViewer.ScrollableHeight, null, disableAnimation: true);
+                        }
+                    });
+                }
                 break;
         }
     }
@@ -187,9 +208,14 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         }
     }
 
-    private void OnNavigationSelectionChanged(NavigationView sender, NavigationViewSelectionChangedEventArgs args)
+    private void OnNavChecked(object sender, RoutedEventArgs e)
     {
-        if (args.SelectedItemContainer?.Tag is not string tag)
+        if (PromptWorkspacePanel is null || ClusterMonitorPanel is null || SettingsPanel is null)
+        {
+            return;
+        }
+
+        if (sender is not RadioButton radio || radio.Tag is not string tag)
         {
             return;
         }
@@ -197,10 +223,21 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         PromptWorkspacePanel.Visibility = tag == "prompt" ? Visibility.Visible : Visibility.Collapsed;
         ClusterMonitorPanel.Visibility = tag == "cluster" ? Visibility.Visible : Visibility.Collapsed;
         SettingsPanel.Visibility = tag == "settings" ? Visibility.Visible : Visibility.Collapsed;
+
+        if (PageTitleText is not null)
+        {
+            PageTitleText.Text = tag switch
+            {
+                "cluster" => "Cluster Monitor",
+                "settings" => "Settings",
+                _ => "Prompt Workspace"
+            };
+        }
     }
 
     private void OnClosed(object sender, WindowEventArgs args)
     {
+        _isClosed = true;
         PromptViewModel.PropertyChanged -= OnPromptViewModelPropertyChanged;
         SettingsViewModel.PropertyChanged -= OnSettingsViewModelPropertyChanged;
         Closed -= OnClosed;

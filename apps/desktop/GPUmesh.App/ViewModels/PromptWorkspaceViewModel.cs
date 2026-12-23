@@ -15,6 +15,7 @@ public sealed class PromptWorkspaceViewModel : ObservableObject
     private readonly Action<Action> _dispatch;
 
     private string _rawPrompt = string.Empty;
+    private string _submittedPrompt = string.Empty;
     private string _modelId = "default";
     private float _temperature = 0.7f;
     private float _topP = 0.9f;
@@ -49,6 +50,20 @@ public sealed class PromptWorkspaceViewModel : ObservableObject
         _controller.StateChanged += OnControllerStateChanged;
         _controller.TokenReceived += OnControllerTokenReceived;
     }
+
+    public string SubmittedPrompt
+    {
+        get => _submittedPrompt;
+        private set
+        {
+            if (SetProperty(ref _submittedPrompt, value))
+            {
+                OnPropertyChanged(nameof(HasSubmittedPrompt));
+            }
+        }
+    }
+
+    public bool HasSubmittedPrompt => !string.IsNullOrEmpty(_submittedPrompt);
 
     public string RawPrompt
     {
@@ -188,6 +203,7 @@ public sealed class PromptWorkspaceViewModel : ObservableObject
         _dispatch(() =>
         {
             StreamedResponse = string.Empty;
+            SubmittedPrompt = RawPrompt;
             ActiveSessionId = null;
             FinishReason = null;
             LastError = null;

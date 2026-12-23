@@ -14,6 +14,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * {@link TokenizerService} backed by the native C++20 {@code gpumesh_tokenizer_sidecar}
@@ -31,8 +33,8 @@ public final class SidecarTokenizerService implements TokenizerService {
     private final BufferedReader stdoutReader;
     private final StringBuilder stderrBuffer = new StringBuilder();
     private final Thread stderrDrainThread;
-    private final Object ioLock = new Object();
-    private volatile boolean closed = false;
+    private final ReentrantLock ioLock = new ReentrantLock();
+    private final AtomicBoolean closed = new AtomicBoolean(false);
 
     public SidecarTokenizerService(Path executablePath, Path modelPath) throws IOException {
         this.executablePath = Objects.requireNonNull(executablePath, "executablePath must not be null");
@@ -108,37 +110,81 @@ public final class SidecarTokenizerService implements TokenizerService {
     }
 
     @Override
-    public int[] tokenize(String modelId, String rawPrompt, boolean addSpecial) {
+    public int[] tokenizePrompt(String modelId, String rawPrompt) {
         Objects.requireNonNull(modelId, "modelId must not be null");
         Objects.requireNonNull(rawPrompt, "rawPrompt must not be null");
 
-        StringBuilder req = new StringBuilder(rawPrompt.length() + 64);
-        req.append("{\"op\":\"tokenize\",\"text\":");
-        appendJsonString(req, rawPrompt);
-        req.append(",\"add_special\":").append(addSpecial).append('}');
-
+        ioLock.lock();
         try {
-            Map<String, Object> resp = sendRequest(req.toString());
-            requireOk(resp, "tokenize");
-            Object tokensObj = resp.get("tokens");
-            if (!(tokensObj instanceof List<?> list)) {
-                throw new IllegalStateException("Sidecar tokenize response missing 'tokens' array");
+            ensureOpen();
+            String formatted = applyChatTemplateLocked(rawPrompt);
+            if (formatted == null) {
+                return tokenizeLocked(rawPrompt, true, false);
             }
-            int[] tokens = new int[list.size()];
-            for (int i = 0; i < list.size(); i++) {
-                Object elem = list.get(i);
-                if (!(elem instanceof Long lv)) {
-                    throw new IllegalStateException("Sidecar returned non-integer token at index " + i);
-                }
-                if (lv < Integer.MIN_VALUE || lv > Integer.MAX_VALUE) {
-                    throw new IllegalStateException("Sidecar returned out-of-range int32 token: " + lv);
-                }
-                tokens[i] = lv.intValue();
-            }
-            return tokens;
+            // Add BOS, then parse the template's special turn-header tokens.
+            return tokenizeLocked(formatted, true, true);
         } catch (IOException ex) {
             throw new IllegalStateException("Tokenizer sidecar tokenize I/O failure: " + ex.getMessage(), ex);
+        } finally {
+            ioLock.unlock();
         }
+    }
+
+    /** Renders one user message with the model chat template, or null if unsupported/absent. */
+    private String applyChatTemplateLocked(String rawPrompt) throws IOException {
+        StringBuilder req = new StringBuilder(rawPrompt.length() + 48);
+        req.append("{\"op\":\"chat\",\"text\":");
+        appendJsonString(req, rawPrompt);
+        req.append('}');
+        Map<String, Object> resp = sendRequestLocked(req.toString());
+        Object ok = resp.get("ok");
+        if (!Boolean.TRUE.equals(ok)) {
+            return null;
+        }
+        Object textObj = resp.get("text");
+        return textObj instanceof String text ? text : null;
+    }
+
+    @Override
+    public int[] tokenize(String modelId, String rawPrompt, boolean addSpecial) {
+        Objects.requireNonNull(modelId, "modelId must not be null");
+        Objects.requireNonNull(rawPrompt, "rawPrompt must not be null");
+        ioLock.lock();
+        try {
+            ensureOpen();
+            return tokenizeLocked(rawPrompt, addSpecial, false);
+        } catch (IOException ex) {
+            throw new IllegalStateException("Tokenizer sidecar tokenize I/O failure: " + ex.getMessage(), ex);
+        } finally {
+            ioLock.unlock();
+        }
+    }
+
+    private int[] tokenizeLocked(String textToTokenize, boolean addSpecial, boolean parseSpecial) throws IOException {
+        StringBuilder req = new StringBuilder(textToTokenize.length() + 80);
+        req.append("{\"op\":\"tokenize\",\"text\":");
+        appendJsonString(req, textToTokenize);
+        req.append(",\"add_special\":").append(addSpecial);
+        req.append(",\"parse_special\":").append(parseSpecial).append('}');
+
+        Map<String, Object> resp = sendRequestLocked(req.toString());
+        requireOk(resp, "tokenize");
+        Object tokensObj = resp.get("tokens");
+        if (!(tokensObj instanceof List<?> list)) {
+            throw new IllegalStateException("Sidecar tokenize response missing 'tokens' array");
+        }
+        int[] tokens = new int[list.size()];
+        for (int i = 0; i < list.size(); i++) {
+            Object elem = list.get(i);
+            if (!(elem instanceof Long lv)) {
+                throw new IllegalStateException("Sidecar returned non-integer token at index " + i);
+            }
+            if (lv < Integer.MIN_VALUE || lv > Integer.MAX_VALUE) {
+                throw new IllegalStateException("Sidecar returned out-of-range int32 token: " + lv);
+            }
+            tokens[i] = lv.intValue();
+        }
+        return tokens;
     }
 
     @Override
@@ -174,65 +220,94 @@ public final class SidecarTokenizerService implements TokenizerService {
 
     @Override
     public void close() {
-        synchronized (ioLock) {
-            if (closed) {
-                return;
-            }
-            closed = true;
-            try {
-                stdinWriter.close();
-            } catch (IOException ignored) {
-                // Best-effort close to signal EOF to sidecar.
-            }
-            try {
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
+        boolean locked = false;
+        try {
+            locked = ioLock.tryLock(2, TimeUnit.SECONDS);
+            if (locked) {
+                try {
+                    stdinWriter.close();
+                } catch (IOException ignored) {
+                    // Best-effort close to signal EOF to sidecar.
+                }
                 if (!process.waitFor(2, TimeUnit.SECONDS)) {
                     process.destroyForcibly();
                     process.waitFor(2, TimeUnit.SECONDS);
                 }
-            } catch (InterruptedException ex) {
-                Thread.currentThread().interrupt();
+                try {
+                    stdoutReader.close();
+                } catch (IOException ignored) {
+                    // Best-effort cleanup.
+                }
+            } else {
+                // An in-flight request appears stuck in I/O; terminate the child to unblock it.
                 process.destroyForcibly();
+                process.waitFor(2, TimeUnit.SECONDS);
+                locked = ioLock.tryLock(2, TimeUnit.SECONDS);
+                if (locked) {
+                    try {
+                        stdinWriter.close();
+                    } catch (IOException ignored) {
+                        // Best-effort cleanup.
+                    }
+                    try {
+                        stdoutReader.close();
+                    } catch (IOException ignored) {
+                        // Best-effort cleanup.
+                    }
+                }
             }
-            try {
-                stdoutReader.close();
-            } catch (IOException ignored) {
-                // Best-effort cleanup.
-            }
-            try {
-                stderrDrainThread.join(TimeUnit.SECONDS.toMillis(1));
-            } catch (InterruptedException ex) {
-                Thread.currentThread().interrupt();
+            stderrDrainThread.join(TimeUnit.SECONDS.toMillis(1));
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            process.destroyForcibly();
+        } finally {
+            if (locked) {
+                ioLock.unlock();
             }
         }
     }
 
-    private Map<String, Object> sendRequest(String jsonLine) throws IOException {
-        synchronized (ioLock) {
-            if (closed) {
-                throw new IllegalStateException("Tokenizer sidecar is closed");
-            }
-            stdinWriter.write(jsonLine);
-            stdinWriter.write('\n');
-            stdinWriter.flush();
-
-            String responseLine = stdoutReader.readLine();
-            if (responseLine == null) {
-                String stderrSnapshot = snapshotStderr();
-                String exitDetail = process.isAlive() ? "still alive" : ("exitCode=" + process.exitValue());
-                throw new IOException("Tokenizer sidecar closed stdout unexpectedly (" + exitDetail + ")"
-                        + (stderrSnapshot.isEmpty() ? "" : ": " + stderrSnapshot));
-            }
-
-            Object parsed = new JsonParser(responseLine).parse();
-            if (!(parsed instanceof Map<?, ?> rawMap)) {
-                throw new IOException("Tokenizer sidecar returned non-object JSON: " + responseLine);
-            }
-            Map<String, Object> result = new LinkedHashMap<>();
-            for (Map.Entry<?, ?> entry : rawMap.entrySet()) {
-                result.put(String.valueOf(entry.getKey()), entry.getValue());
-            }
-            return result;
+    private void ensureOpen() {
+        if (closed.get()) {
+            throw new IllegalStateException("Tokenizer sidecar is closed");
         }
+    }
+
+    private Map<String, Object> sendRequest(String jsonLine) throws IOException {
+        ioLock.lock();
+        try {
+            ensureOpen();
+            return sendRequestLocked(jsonLine);
+        } finally {
+            ioLock.unlock();
+        }
+    }
+
+    private Map<String, Object> sendRequestLocked(String jsonLine) throws IOException {
+        stdinWriter.write(jsonLine);
+        stdinWriter.write('\n');
+        stdinWriter.flush();
+
+        String responseLine = stdoutReader.readLine();
+        if (responseLine == null) {
+            String stderrSnapshot = snapshotStderr();
+            String exitDetail = process.isAlive() ? "still alive" : ("exitCode=" + process.exitValue());
+            throw new IOException("Tokenizer sidecar closed stdout unexpectedly (" + exitDetail + ")"
+                    + (stderrSnapshot.isEmpty() ? "" : ": " + stderrSnapshot));
+        }
+
+        Object parsed = new JsonParser(responseLine).parse();
+        if (!(parsed instanceof Map<?, ?> rawMap)) {
+            throw new IOException("Tokenizer sidecar returned non-object JSON: " + responseLine);
+        }
+        Map<String, Object> result = new LinkedHashMap<>();
+        for (Map.Entry<?, ?> entry : rawMap.entrySet()) {
+            result.put(String.valueOf(entry.getKey()), entry.getValue());
+        }
+        return result;
     }
 
     private static void requireOk(Map<String, Object> resp, String op) {

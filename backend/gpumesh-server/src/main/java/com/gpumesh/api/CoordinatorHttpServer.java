@@ -4,6 +4,7 @@ import com.gpumesh.control.JobOrchestrator;
 import com.gpumesh.control.JobOrchestrator.JobSubmissionResult;
 import com.gpumesh.control.JobOrchestrator.SessionSummaryView;
 import com.gpumesh.control.JobOrchestrator.TokenChunkPayload;
+import com.gpumesh.control.JobOrchestrator.WorkerFailureReport;
 import com.gpumesh.control.JobOrchestrator.WorkerView;
 import com.gpumesh.model.DomainTypes.ExecutionSummary;
 import com.gpumesh.model.DomainTypes.FinishReason;
@@ -240,6 +241,16 @@ public final class CoordinatorHttpServer {
                 return;
             }
 
+            String failedWorkerId = matchSingleSegment(path, "/api/v1/workers/", "/failure");
+            if (failedWorkerId != null) {
+                if (!"POST".equals(method)) {
+                    sendMethodNotAllowed(exchange, "POST");
+                    return;
+                }
+                handleWorkerFailure(exchange, failedWorkerId);
+                return;
+            }
+
             String cancelSessionId = matchSingleSegment(path, "/api/v1/sessions/", "/cancel");
             if (cancelSessionId != null) {
                 if (!"POST".equals(method)) {
@@ -267,6 +278,16 @@ public final class CoordinatorHttpServer {
                     return;
                 }
                 handleSessionStream(exchange, streamSessionId);
+                return;
+            }
+
+            String sessionId = matchSingleSegment(path, "/api/v1/sessions/", "");
+            if (sessionId != null) {
+                if (!"GET".equals(method)) {
+                    sendMethodNotAllowed(exchange, "GET");
+                    return;
+                }
+                handleSessionSummary(exchange, sessionId);
                 return;
             }
 
@@ -394,6 +415,23 @@ public final class CoordinatorHttpServer {
 
         JsonWriter w = new JsonWriter();
         writeWorkerJson(w, view);
+        sendJson(exchange, 200, w.toString());
+    }
+
+    private void handleWorkerFailure(HttpExchange exchange, String workerId) throws IOException {
+        String raw = readBodyUtf8(exchange);
+        Map<String, Object> body = raw.isBlank() ? Map.of() : requireJsonObject(raw);
+        String reason = optionalString(body, "reason");
+        WorkerFailureReport report = orchestrator.reportWorkerFailure(workerId, reason);
+
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .field("workerId", report.workerId())
+                .field("workerState", report.workerState().name())
+                .fieldRaw("affectedSessionIds", serializeStringArray(report.affectedSessionIds()))
+                .fieldRaw("recoveredSessionIds", serializeStringArray(report.recoveredSessionIds()))
+                .fieldRaw("failedSessionIds", serializeStringArray(report.failedSessionIds()))
+                .endObject();
         sendJson(exchange, 200, w.toString());
     }
 
@@ -534,6 +572,7 @@ public final class CoordinatorHttpServer {
                 .field("prefillDurationMs", s.prefillLatencyMs())
                 .field("decodeDurationMs", s.decodeLatencyMs())
                 .field("tokensPerSecond", s.avgTokensPerSec())
+                .field("recoveryCount", s.recoveryCount())
                 .fieldNullable("finishReason", finishReason)
                 .fieldNullable("errorCode", null)
                 .fieldNullable("errorMessage", null)

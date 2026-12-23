@@ -77,7 +77,15 @@ public partial class App : Application
             LocalCacheDirectory = settings.LocalCacheDirectory
         };
         settingsViewModel.SettingsLoadedOrSaved += (_, updated) =>
+        {
+            if (TryResolveCoordinatorUri(updated.CoordinatorBaseUrl, out var resolvedUri))
+            {
+                coordinatorClient.UpdateBaseAddress(resolvedUri);
+                workerAgentClient.UpdateBaseAddress(resolvedUri);
+            }
+
             DispatchToUi(() => promptViewModel.ApplyDefaults(updated));
+        };
 
         _mainWindow = new MainWindow(promptViewModel, _clusterViewModel, settingsViewModel);
         _mainWindow.Closed += OnMainWindowClosed;
@@ -132,16 +140,23 @@ public partial class App : Application
         }
     }
 
-    private static Uri ResolveCoordinatorUri(string? configuredUrl)
+    private static Uri ResolveCoordinatorUri(string? configuredUrl) =>
+        TryResolveCoordinatorUri(configuredUrl, out var parsed)
+            ? parsed
+            : new Uri(DesktopSettings.CreateDefault().CoordinatorBaseUrl);
+
+    private static bool TryResolveCoordinatorUri(string? configuredUrl, out Uri resolvedUri)
     {
         if (!string.IsNullOrWhiteSpace(configuredUrl) &&
             Uri.TryCreate(configuredUrl.Trim(), UriKind.Absolute, out var parsed) &&
             (parsed.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
              parsed.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
         {
-            return parsed;
+            resolvedUri = parsed;
+            return true;
         }
 
-        return new Uri(DesktopSettings.CreateDefault().CoordinatorBaseUrl);
+        resolvedUri = null!;
+        return false;
     }
 }

@@ -18,10 +18,12 @@ var tests = new (string Name, Func<Task> Run)[]
     ("WorkerAgentSupervisor_InvalidExpectedBearerTokenEntersErrorState", TestAgentBearerTokenMismatchAsync),
     ("PromptWorkspaceViewModel_SubmitsRawPromptAndStreamsUtf8Chunks", TestPromptWorkspaceSubmitAndStreamAsync),
     ("PromptWorkspaceViewModel_CancelCommandStopsStreamAndKeepsPartialOutput", TestPromptWorkspaceCancelAsync),
+    ("PromptWorkspaceViewModel_SubmittedPromptTracksSubmitAndPreservesOnCancel", TestPromptWorkspaceSubmittedPromptAsync),
     ("Adr013_NoTokenizationOrChatTemplateTypesInAppOrAgent", () => Task.Run(TestAdr013NoTokenizationInAppOrAgent)),
     ("ClusterMonitorViewModel_RefreshPopulatesWorkersAndTelemetry", TestClusterMonitorRefreshAsync),
     ("ClusterMonitorViewModel_TelemetryStreamStartsUpdatesAndStopsCleanly", TestClusterMonitorStreamAsync),
-    ("SettingsViewModel_RoundTripsSettingsAndControlsLocalAgent", TestSettingsViewModelRoundTripAndAgentAsync)
+    ("SettingsViewModel_RoundTripsSettingsAndControlsLocalAgent", TestSettingsViewModelRoundTripAndAgentAsync),
+    ("SettingsViewModel_SaveCommandValidatesCoordinatorUrl", () => Task.Run(TestSettingsViewModelSaveCommandUrlValidation))
 };
 
 var passed = 0;
@@ -324,6 +326,33 @@ static async Task TestPromptWorkspaceCancelAsync()
     Assert(!vm.IsStreaming, "IsStreaming false after cancel");
 }
 
+static async Task TestPromptWorkspaceSubmittedPromptAsync()
+{
+    var firstChunkSeen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var blockingCoordinator = new BlockingAppCoordinatorClient(firstChunkSeen);
+    const string submittedText = "Explain tensor parallelism.";
+    var vm = new PromptWorkspaceViewModel(blockingCoordinator)
+    {
+        RawPrompt = submittedText,
+        ModelId = "llama-3.2-3b"
+    };
+
+    AssertEqual(string.Empty, vm.SubmittedPrompt, "SubmittedPrompt initially empty");
+    Assert(!vm.HasSubmittedPrompt, "HasSubmittedPrompt initially false");
+
+    var runTask = vm.SubmitCommand.ExecuteAsync();
+    await firstChunkSeen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+    Assert(vm.HasSubmittedPrompt, "HasSubmittedPrompt true after submit");
+    AssertEqual(submittedText, vm.SubmittedPrompt, "SubmittedPrompt matches submitted RawPrompt");
+
+    await vm.CancelCommand.ExecuteAsync();
+    await runTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+    Assert(vm.HasSubmittedPrompt, "HasSubmittedPrompt preserved on cancel");
+    AssertEqual(submittedText, vm.SubmittedPrompt, "SubmittedPrompt preserved on cancel");
+}
+
 static void TestAdr013NoTokenizationInAppOrAgent()
 {
     var forbiddenTypeTerms = new[] { "tokenizer", "detokenizer", "chattemplate", "tokenize", "bpe" };
@@ -481,6 +510,28 @@ static async Task TestSettingsViewModelRoundTripAndAgentAsync()
         {
             Directory.Delete(tempDir, recursive: true);
         }
+    }
+}
+
+static void TestSettingsViewModelSaveCommandUrlValidation()
+{
+    var tempDir = Path.Combine(Path.GetTempPath(), $"gpumesh-app-settings-url-{Guid.NewGuid():N}");
+    var vm = new SettingsViewModel(new JsonFileSettingsStore(Path.Combine(tempDir, "settings.json")));
+
+    Assert(vm.SaveCommand.CanExecute(null), "Default http URL should be savable");
+
+    var invalidUrls = new[] { "", "   ", "not-a-url", "/relative/path", "ftp://localhost:21", "ws://localhost:8080" };
+    foreach (var invalidUrl in invalidUrls)
+    {
+        vm.CoordinatorUrl = invalidUrl;
+        Assert(!vm.SaveCommand.CanExecute(null), $"Expected SaveCommand.CanExecute == false for '{invalidUrl}'");
+    }
+
+    var validUrls = new[] { "http://localhost:8080", "https://cluster.example.local:9443", "  https://trimmed.example.local/api  " };
+    foreach (var validUrl in validUrls)
+    {
+        vm.CoordinatorUrl = validUrl;
+        Assert(vm.SaveCommand.CanExecute(null), $"Expected SaveCommand.CanExecute == true for '{validUrl}'");
     }
 }
 

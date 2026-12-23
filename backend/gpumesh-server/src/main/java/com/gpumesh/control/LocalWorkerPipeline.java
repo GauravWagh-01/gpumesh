@@ -92,18 +92,23 @@ public final class LocalWorkerPipeline implements JobDispatcher, AutoCloseable {
     private static final class RunningSession {
         final String sessionId;
         final long numericSessionId;
+        final int sequencePosOffset;
+        final List<String> stageWorkerIds;
         final AtomicBoolean failureReported = new AtomicBoolean(false);
         final AtomicBoolean finished = new AtomicBoolean(false);
         final AtomicInteger readersDone = new AtomicInteger(0);
         final List<Process> processes = new ArrayList<>();
+        final Map<Process, String> processWorkerIds = new ConcurrentHashMap<>();
         final List<Path> tempDirs = new ArrayList<>();
         final List<String> diagnostics = new ArrayList<>();
         volatile int expectedProcesses;
         volatile boolean cancelled;
 
-        RunningSession(String sessionId, long numericSessionId) {
+        RunningSession(String sessionId, long numericSessionId, int sequencePosOffset, List<String> stageWorkerIds) {
             this.sessionId = sessionId;
             this.numericSessionId = numericSessionId;
+            this.sequencePosOffset = sequencePosOffset;
+            this.stageWorkerIds = List.copyOf(stageWorkerIds);
         }
     }
 
@@ -167,7 +172,15 @@ public final class LocalWorkerPipeline implements JobDispatcher, AutoCloseable {
         int stageCount = stages.size();
         List<Integer> ports = stageCount > 1 ? allocateFreePorts(stageCount) : List.of();
         long numericId = nextSessionNumber.getAndIncrement();
-        RunningSession run = new RunningSession(dispatch.sessionId(), numericId);
+        List<String> stageWorkerIds = new ArrayList<>(stageCount);
+        for (ShardAssignment stage : stages) {
+            stageWorkerIds.add(stage.workerId());
+        }
+        RunningSession run = new RunningSession(
+                dispatch.sessionId(),
+                numericId,
+                dispatch.sequencePosOffset(),
+                stageWorkerIds);
         run.expectedProcesses = stageCount;
         running.put(dispatch.sessionId(), run);
 
@@ -184,11 +197,17 @@ public final class LocalWorkerPipeline implements JobDispatcher, AutoCloseable {
                 }
                 Process process = pb.start();
                 synchronized (run.processes) {
+                    if (run.cancelled) {
+                        process.destroyForcibly();
+                        return;
+                    }
                     run.processes.add(process);
+                    run.processWorkerIds.put(process, stage.workerId());
                 }
+                final String workerId = stage.workerId();
                 Thread.ofVirtual()
-                        .name("gpumesh-worker-" + stage.workerId() + "-" + numericId)
-                        .start(() -> pumpOutput(run, process));
+                        .name("gpumesh-worker-" + workerId + "-" + numericId)
+                        .start(() -> pumpOutput(run, process, workerId));
             }
         } catch (IOException ex) {
             cleanup(run, true);
@@ -277,12 +296,12 @@ public final class LocalWorkerPipeline implements JobDispatcher, AutoCloseable {
         return cmd;
     }
 
-    private void pumpOutput(RunningSession run, Process process) {
+    private void pumpOutput(RunningSession run, Process process, String workerId) {
         try (BufferedReader reader = new BufferedReader(
                 new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
             String line;
             while ((line = reader.readLine()) != null) {
-                handleWorkerLine(run, line);
+                handleWorkerLine(run, workerId, line);
             }
         } catch (IOException ignored) {
             // Process was stopped; exit handling below reports incomplete sessions.
@@ -295,7 +314,7 @@ public final class LocalWorkerPipeline implements JobDispatcher, AutoCloseable {
                 Thread.currentThread().interrupt();
             }
             run.readersDone.incrementAndGet();
-            handleReaderFinished(run, process);
+            handleReaderFinished(run, process, workerId);
         }
     }
 
@@ -317,7 +336,10 @@ public final class LocalWorkerPipeline implements JobDispatcher, AutoCloseable {
         pb.environment().put("PATH", prefix + (existingPath == null ? "" : existingPath));
     }
 
-    private void handleWorkerLine(RunningSession run, String line) {
+    private void handleWorkerLine(RunningSession run, String workerId, String line) {
+        if (run.cancelled || run.failureReported.get()) {
+            return;
+        }
         if (line.startsWith("TOKEN ")) {
             Map<String, String> fields = parseFields(line.substring("TOKEN ".length()));
             String sessionField = fields.get("session");
@@ -335,17 +357,20 @@ public final class LocalWorkerPipeline implements JobDispatcher, AutoCloseable {
             if (tokenId < 0 || pos < 0) {
                 return;
             }
+            int adjustedPos = pos + run.sequencePosOffset;
             boolean isFinal = "1".equals(fields.getOrDefault("final", "0"));
             String status = fields.getOrDefault("status", "OK");
             FinishReason finishReason = isFinal ? mapFinishReason(status) : FinishReason.UNSPECIFIED;
             try {
                 orchestrator.recordTokenEvent(
                         run.sessionId,
-                        new TokenEvent(tokenId, pos, isFinal, finishReason, Instant.now()));
+                        new TokenEvent(tokenId, adjustedPos, isFinal, finishReason, Instant.now()));
             } catch (RuntimeException ex) {
                 recordDiagnostic(run, "Token ingest failed: " + ex.getMessage());
             }
-            if (isFinal) {
+            boolean effectiveIsFinal = isFinal
+                    || orchestrator.getSessionState(run.sessionId).orElse(null) == SessionState.COMPLETED;
+            if (effectiveIsFinal) {
                 scheduleCleanup(run, WORKER_EXIT_GRACE_MS);
             }
             return;
@@ -360,8 +385,12 @@ public final class LocalWorkerPipeline implements JobDispatcher, AutoCloseable {
             String status = fields.getOrDefault("status", "OK");
             String error = fields.getOrDefault("error", "");
             if ("ERROR".equals(status) && run.failureReported.compareAndSet(false, true)) {
-                orchestrator.failSession(run.sessionId, FinishReason.ERROR,
-                        error.isBlank() ? "Worker pipeline reported ERROR" : "Worker pipeline error: " + error);
+                String failedWorkerId = findDeadWorkerId(run);
+                if (failedWorkerId == null) {
+                    failedWorkerId = workerId;
+                }
+                String msg = error.isBlank() ? "Worker pipeline reported ERROR" : "Worker pipeline error: " + error;
+                reportFailureOrFallback(run, failedWorkerId, msg);
                 scheduleCleanup(run, 50L);
             } else if (!"ERROR".equals(status)) {
                 scheduleCleanup(run, WORKER_EXIT_GRACE_MS);
@@ -376,23 +405,8 @@ public final class LocalWorkerPipeline implements JobDispatcher, AutoCloseable {
         recordDiagnostic(run, line);
     }
 
-    private void handleReaderFinished(RunningSession run, Process process) {
-        if (run.cancelled) {
-            return;
-        }
-        boolean anyAlive = false;
-        synchronized (run.processes) {
-            for (Process p : run.processes) {
-                if (p.isAlive()) {
-                    anyAlive = true;
-                    break;
-                }
-            }
-        }
-        if (anyAlive || run.readersDone.get() < run.expectedProcesses) {
-            return;
-        }
-        if (run.failureReported.get() || run.finished.get()) {
+    private void handleReaderFinished(RunningSession run, Process process, String workerId) {
+        if (run.cancelled || run.failureReported.get() || run.finished.get()) {
             return;
         }
         SessionState state = orchestrator.getSessionState(run.sessionId).orElse(null);
@@ -402,15 +416,45 @@ public final class LocalWorkerPipeline implements JobDispatcher, AutoCloseable {
                 || state == SessionState.EXPIRED) {
             return;
         }
+        String failedWorkerId = run.processWorkerIds.getOrDefault(process, workerId);
+        if (failedWorkerId == null && !run.stageWorkerIds.isEmpty()) {
+            failedWorkerId = run.stageWorkerIds.getFirst();
+        }
         String detail = snapshotDiagnostics(run);
         int exitCode = process.isAlive() ? -1 : process.exitValue();
         if (run.failureReported.compareAndSet(false, true)) {
-            orchestrator.failSession(run.sessionId, FinishReason.WORKER_LOST,
-                    "Worker process exited before the session completed"
-                            + (exitCode >= 0 ? " (exit code " + exitCode + ")" : "")
-                            + (detail.isEmpty() ? "" : ": " + detail));
+            String message = "Worker " + failedWorkerId + " exited before the session completed"
+                    + (exitCode >= 0 ? " (exit code " + exitCode + ")" : "")
+                    + (detail.isEmpty() ? "" : ": " + detail);
+            reportFailureOrFallback(run, failedWorkerId, message);
         }
         scheduleCleanup(run, 0L);
+    }
+
+    private String findDeadWorkerId(RunningSession run) {
+        synchronized (run.processes) {
+            for (Process p : run.processes) {
+                if (!p.isAlive()) {
+                    String mapped = run.processWorkerIds.get(p);
+                    if (mapped != null) {
+                        return mapped;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private void reportFailureOrFallback(RunningSession run, String failedWorkerId, String message) {
+        if (failedWorkerId != null) {
+            try {
+                orchestrator.reportWorkerFailure(failedWorkerId, message);
+                return;
+            } catch (RuntimeException ex) {
+                recordDiagnostic(run, "Worker failure recovery failed: " + ex.getMessage());
+            }
+        }
+        orchestrator.failSession(run.sessionId, FinishReason.WORKER_LOST, message);
     }
 
     private void scheduleCleanup(RunningSession run, long graceMs) {
@@ -483,6 +527,26 @@ public final class LocalWorkerPipeline implements JobDispatcher, AutoCloseable {
         run.cancelled = true;
         run.finished.set(true);
         cleanup(run, true);
+    }
+
+    /** Forcibly terminates the live worker process for {@code workerId} in {@code sessionId}. */
+    public boolean terminateWorkerProcess(String sessionId, String workerId) {
+        RunningSession run = running.get(sessionId);
+        if (run == null || workerId == null || workerId.isBlank()) {
+            return false;
+        }
+        synchronized (run.processes) {
+            for (Map.Entry<Process, String> entry : run.processWorkerIds.entrySet()) {
+                if (workerId.equals(entry.getValue())) {
+                    Process process = entry.getKey();
+                    if (process.isAlive()) {
+                        process.destroyForcibly();
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     @Override

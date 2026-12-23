@@ -187,7 +187,10 @@ public final class TokenizerControlPlaneTest {
 
     private static void testLiveCppSidecar() throws Exception {
         Path repoRoot = findRepoRoot();
-        Path sidecarExe = repoRoot.resolve("backend/gpumesh-server/native-tokenizer/build/gpumesh_tokenizer_sidecar.exe");
+        String sidecarOverride = System.getProperty("gpumesh.sidecar.exe");
+        Path sidecarExe = (sidecarOverride != null && !sidecarOverride.isBlank())
+                ? Path.of(sidecarOverride.trim())
+                : repoRoot.resolve("backend/gpumesh-server/native-tokenizer/build/gpumesh_tokenizer_sidecar.exe");
         Path modelGguf = repoRoot.resolve("models/test-models/Llama-3.2-1B-Instruct-Q4_K_M.gguf");
 
         if (!Files.isRegularFile(sidecarExe) || !Files.isRegularFile(modelGguf)) {
@@ -196,7 +199,9 @@ public final class TokenizerControlPlaneTest {
             return;
         }
 
+        SidecarTokenizerService closedSidecar;
         try (SidecarTokenizerService sidecar = new SidecarTokenizerService(sidecarExe, modelGguf)) {
+            closedSidecar = sidecar;
             assertTrue(sidecar.isNativeSidecar(), "isNativeSidecar must be true");
             sidecar.ping();
 
@@ -209,6 +214,20 @@ public final class TokenizerControlPlaneTest {
 
             String roundTrip = sidecar.detokenize("Llama-3.2-1B", promptTokens);
             assertEquals(prompt, roundTrip, "tokenize -> detokenize round-trip");
+
+            int[] templatePromptTokens = sidecar.tokenizePrompt("Llama-3.2-1B", prompt);
+            assertTrue(templatePromptTokens.length > promptTokens.length,
+                    "Coordinator prompt tokens must include the model chat template, got "
+                            + templatePromptTokens.length + " vs raw " + promptTokens.length);
+            assertEquals(promptTokens[0], templatePromptTokens[0], "template prompt preserves BOS token");
+            assertTrue(templatePromptTokens[1] != promptTokens[0],
+                    "template prompt must not emit a duplicate BOS token");
+
+            // Embedded NUL in chat text is rejected by the sidecar; tokenizePrompt falls back cleanly.
+            int[] rawNulTokens = sidecar.tokenize("Llama-3.2-1B", "hello\0world", true);
+            int[] nulFallbackTokens = sidecar.tokenizePrompt("Llama-3.2-1B", "hello\0world");
+            assertArrayEquals(rawNulTokens, nulFallbackTokens,
+                    "embedded NUL prompt falls back cleanly without truncation");
 
             int[] completionTokens = sidecar.tokenize("Llama-3.2-1B", " Paris.", false);
             assertTrue(completionTokens.length >= 2, "expected >= 2 completion tokens for ' Paris.'");
@@ -227,9 +246,9 @@ public final class TokenizerControlPlaneTest {
                     SamplingConfig.greedyDefault(),
                     new StopConfig(List.of(128009), 32, List.of(".")));
 
-            assertEquals(promptTokens.length,
+            assertEquals(templatePromptTokens.length,
                     orchestrator.getPromptTokenCount(sub.sessionId()).orElseThrow(),
-                    "live promptTokenCount matches sidecar output");
+                    "live promptTokenCount matches sidecar chat-template output");
 
             List<TokenChunkPayload> chunks = new ArrayList<>();
             AtomicBoolean streamClosed = new AtomicBoolean(false);
@@ -254,10 +273,18 @@ public final class TokenizerControlPlaneTest {
             assertEquals(FinishReason.STOP_SEQUENCE, chunks.getLast().finishReason(), "live finishReason");
 
             ExecutionSummary summary = orchestrator.getExecutionSummary(sub.sessionId()).orElseThrow();
-            assertEquals(promptTokens.length, summary.promptTokens(), "live ExecutionSummary promptTokens");
+            assertEquals(templatePromptTokens.length, summary.promptTokens(), "live ExecutionSummary promptTokens");
             assertEquals(completionTokens.length, summary.generatedTokens(), "live ExecutionSummary generatedTokens");
             assertEquals(ExecutionStatus.COMPLETED, summary.status(), "live ExecutionSummary status");
         }
+
+        boolean threwClosed = false;
+        try {
+            closedSidecar.tokenizePrompt("Llama-3.2-1B", "after close");
+        } catch (IllegalStateException ex) {
+            threwClosed = ex.getMessage() != null && ex.getMessage().contains("closed");
+        }
+        assertTrue(threwClosed, "tokenizePrompt on closed sidecar throws IllegalStateException");
     }
 
     private static void registerWorker(JobOrchestrator orchestrator, String workerId) {

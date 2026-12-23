@@ -11,6 +11,14 @@ public interface TokenizerService extends AutoCloseable {
     int[] tokenize(String modelId, String rawPrompt, boolean addSpecial);
 
     /**
+     * Converts a raw user prompt into prompt token IDs. Implementations that have a
+     * model chat template render it first (Coordinator owns chat templates, ADR-013).
+     */
+    default int[] tokenizePrompt(String modelId, String rawPrompt) {
+        return tokenize(modelId, rawPrompt, true);
+    }
+
+    /**
      * Detokenizes one or more signed 32-bit token IDs into UTF-8 text.
      */
     String detokenize(String modelId, int[] tokenIds);

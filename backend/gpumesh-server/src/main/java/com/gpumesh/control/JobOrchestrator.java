@@ -46,13 +46,13 @@ public final class JobOrchestrator {
 
     private static final String DEFAULT_MODEL_VERSION = "1.0.0";
     private static final long MAX_DEFAULT_SAFETY_MARGIN_BYTES = 256L * 1024L * 1024L;
+    private static final int DEFAULT_MAX_RECOVERY_ATTEMPTS = 2;
 
     private static final Set<SessionState> TERMINAL_STATES = EnumSet.of(
             SessionState.COMPLETED,
             SessionState.EVICTED,
             SessionState.ALLOCATION_FAILED,
             SessionState.PREFILL_FAILED,
-            SessionState.WORKER_LOST,
             SessionState.CANCELLED,
             SessionState.EXPIRED);
     private static final Map<SessionState, Set<SessionState>> ALLOWED_TRANSITIONS = buildTransitionTable();
@@ -122,8 +122,21 @@ public final class JobOrchestrator {
             int[] promptTokens,
             SamplingConfig sampling,
             StopConfig stop,
-            PipelineAssignment pipeline
+            PipelineAssignment pipeline,
+            int sequencePosOffset
     ) {
+        public JobDispatch(
+                String sessionId,
+                String jobId,
+                String modelId,
+                int[] promptTokens,
+                SamplingConfig sampling,
+                StopConfig stop,
+                PipelineAssignment pipeline
+        ) {
+            this(sessionId, jobId, modelId, promptTokens, sampling, stop, pipeline, 0);
+        }
+
         public JobDispatch {
             requireNonBlank(sessionId, "sessionId");
             requireNonBlank(jobId, "jobId");
@@ -132,11 +145,31 @@ public final class JobOrchestrator {
             Objects.requireNonNull(sampling, "sampling must not be null");
             Objects.requireNonNull(stop, "stop must not be null");
             Objects.requireNonNull(pipeline, "pipeline must not be null");
+            if (sequencePosOffset < 0) {
+                throw new IllegalArgumentException("sequencePosOffset must be >= 0");
+            }
         }
 
         @Override
         public int[] promptTokens() {
             return promptTokens.clone();
+        }
+    }
+
+    /** Result of reporting a worker failure and attempting ADR-010 session recovery. */
+    public record WorkerFailureReport(
+            String workerId,
+            WorkerState workerState,
+            List<String> affectedSessionIds,
+            List<String> recoveredSessionIds,
+            List<String> failedSessionIds
+    ) {
+        public WorkerFailureReport {
+            requireNonBlank(workerId, "workerId");
+            Objects.requireNonNull(workerState, "workerState must not be null");
+            affectedSessionIds = List.copyOf(Objects.requireNonNull(affectedSessionIds, "affectedSessionIds must not be null"));
+            recoveredSessionIds = List.copyOf(Objects.requireNonNull(recoveredSessionIds, "recoveredSessionIds must not be null"));
+            failedSessionIds = List.copyOf(Objects.requireNonNull(failedSessionIds, "failedSessionIds must not be null"));
         }
     }
 
@@ -226,14 +259,16 @@ public final class JobOrchestrator {
         final String modelId;
         @SuppressWarnings("unused")
         final String rawPrompt;
-        @SuppressWarnings("unused")
         final SamplingConfig sampling;
         final StopConfig stop;
         final int[] promptTokens;
         final int promptTokenCount;
+        final ModelRequirements requirements;
+        final int maxRecoveryAttempts;
         final Instant startedAt;
         final CopyOnWriteArrayList<TokenSubscriber> subscribers = new CopyOnWriteArrayList<>();
         final List<TokenChunkPayload> emittedChunks = new ArrayList<>();
+        final List<Integer> committedTokenIds = new ArrayList<>();
         final StringBuilder generatedText = new StringBuilder();
 
         SessionState state = SessionState.CREATED;
@@ -241,6 +276,7 @@ public final class JobOrchestrator {
         Instant firstTokenAt;
         Instant completedAt;
         int generatedTokens;
+        int recoveryCount;
         FinishReason finishReason = FinishReason.UNSPECIFIED;
         ExecutionSummary finalSummary;
 
@@ -252,6 +288,8 @@ public final class JobOrchestrator {
                 SamplingConfig sampling,
                 StopConfig stop,
                 int[] promptTokens,
+                ModelRequirements requirements,
+                int maxRecoveryAttempts,
                 Instant startedAt
         ) {
             this.sessionId = sessionId;
@@ -262,6 +300,8 @@ public final class JobOrchestrator {
             this.stop = stop;
             this.promptTokens = promptTokens != null ? promptTokens.clone() : new int[0];
             this.promptTokenCount = this.promptTokens.length;
+            this.requirements = requirements;
+            this.maxRecoveryAttempts = maxRecoveryAttempts;
             this.startedAt = startedAt;
         }
 
@@ -301,7 +341,7 @@ public final class JobOrchestrator {
                     prefillMs,
                     decodeMs,
                     avgTokPerSec,
-                    0,
+                    recoveryCount,
                     startedAt,
                     safeCompleted);
         }
@@ -533,11 +573,12 @@ public final class JobOrchestrator {
         Instant now = Instant.now();
 
         int[] promptTokens = tokenizerService != null
-                ? tokenizerService.tokenize(modelId, rawPrompt, true)
+                ? tokenizerService.tokenizePrompt(modelId, rawPrompt)
                 : new int[0];
 
         SessionRecord record = new SessionRecord(
-                sessionId, jobId, modelId, rawPrompt, sampling, stop, promptTokens, now);
+                sessionId, jobId, modelId, rawPrompt, sampling, stop, promptTokens,
+                requirements, DEFAULT_MAX_RECOVERY_ATTEMPTS, now);
         PipelineAssignment pipeline;
 
         synchronized (record) {
@@ -590,13 +631,18 @@ public final class JobOrchestrator {
             if (record.isTerminal()) {
                 return;
             }
-            SessionState failureState;
             if (record.state == SessionState.PREFILLING || record.state == SessionState.READY) {
-                failureState = SessionState.PREFILL_FAILED;
+                record.transitionTo(SessionState.PREFILL_FAILED);
+            } else if (record.state == SessionState.ALLOCATING || record.state == SessionState.DECODING) {
+                record.transitionTo(SessionState.WORKER_LOST);
+                record.transitionTo(SessionState.RECOVERY_REQUIRED);
+                record.transitionTo(SessionState.EXPIRED);
+            } else if (record.state == SessionState.WORKER_LOST) {
+                record.transitionTo(SessionState.RECOVERY_REQUIRED);
+                record.transitionTo(SessionState.EXPIRED);
             } else {
-                failureState = SessionState.WORKER_LOST;
+                record.transitionTo(SessionState.EXPIRED);
             }
-            record.transitionTo(failureState);
             record.finishReason = reason;
             record.completedAt = Instant.now();
             record.finalSummary = record.buildSummary(
@@ -616,6 +662,185 @@ public final class JobOrchestrator {
             sub.deliver(payload);
             sub.close();
         }
+    }
+
+    /**
+     * Marks {@code workerId} as {@link WorkerState#ERROR}, cancels any active pipeline using it,
+     * and attempts ADR-010 recovery (replaying prompt + committed tokens on remaining workers)
+     * while keeping stream subscribers open.
+     */
+    public WorkerFailureReport reportWorkerFailure(String workerId, String reason) {
+        requireNonBlank(workerId, "workerId");
+        WorkerEntry entry = workers.get(workerId);
+        if (entry == null) {
+            throw new NoSuchElementException("Unknown worker: " + workerId);
+        }
+
+        synchronized (entry) {
+            WorkerSnapshot current = entry.snapshot;
+            entry.snapshot = new WorkerSnapshot(
+                    current.workerId(),
+                    WorkerState.ERROR,
+                    current.vramTotalBytes(),
+                    current.vramUsedBytes(),
+                    current.ramTotalBytes(),
+                    current.ramAvailableBytes(),
+                    current.activeSessions(),
+                    current.maxConcurrentSessions(),
+                    current.p2pHost(),
+                    current.p2pPort(),
+                    Instant.now());
+        }
+        telemetryHub.updateWorkerState(workerId, WorkerState.ERROR);
+
+        List<SessionRecord> candidates = new ArrayList<>(sessions.values());
+        candidates.sort(Comparator.comparing(r -> r.sessionId));
+
+        List<String> affectedSessionIds = new ArrayList<>();
+        List<String> recoveredSessionIds = new ArrayList<>();
+        List<String> failedSessionIds = new ArrayList<>();
+        JobDispatcher activeDispatcher = this.dispatcher;
+
+        for (SessionRecord record : candidates) {
+            String sessionId = record.sessionId;
+            boolean claimed = false;
+            synchronized (record) {
+                if (!record.isTerminal()
+                        && record.state != SessionState.WORKER_LOST
+                        && record.state != SessionState.RECOVERY_REQUIRED
+                        && record.pipeline != null
+                        && pipelineIncludesWorker(record.pipeline, workerId)) {
+                    record.transitionTo(SessionState.WORKER_LOST);
+                    record.transitionTo(SessionState.RECOVERY_REQUIRED);
+                    claimed = true;
+                }
+            }
+            if (!claimed) {
+                continue;
+            }
+
+            affectedSessionIds.add(sessionId);
+
+            if (activeDispatcher != null) {
+                try {
+                    activeDispatcher.cancel(sessionId);
+                } catch (RuntimeException ignored) {
+                    // Best-effort cancellation of failing pipeline before re-dispatch.
+                }
+            }
+
+            JobDispatch recoveryDispatch = null;
+            TokenChunkPayload terminalPayload = null;
+            List<TokenSubscriber> notifyList = List.of();
+            boolean completedInPlace = false;
+
+            synchronized (record) {
+                if (record.isTerminal() || record.state != SessionState.RECOVERY_REQUIRED) {
+                    failedSessionIds.add(sessionId);
+                    continue;
+                }
+                if (record.committedTokenIds.size() >= record.stop.maxTokens()) {
+                    record.transitionTo(SessionState.DECODING);
+                    record.transitionTo(SessionState.COMPLETED);
+                    record.finishReason = FinishReason.MAX_TOKENS;
+                    record.completedAt = Instant.now();
+                    record.finalSummary = record.buildSummary(
+                            record.completedAt, ExecutionStatus.COMPLETED, FinishReason.MAX_TOKENS);
+                    terminalPayload = new TokenChunkPayload(
+                            sessionId,
+                            Math.max(0, record.generatedTokens),
+                            "",
+                            true,
+                            FinishReason.MAX_TOKENS);
+                    record.emittedChunks.add(terminalPayload);
+                    notifyList = new ArrayList<>(record.subscribers);
+                    record.subscribers.clear();
+                    completedInPlace = true;
+                } else if (record.recoveryCount < record.maxRecoveryAttempts) {
+                    try {
+                        PipelineAssignment newPipeline = scheduler.plan(
+                                sessionId,
+                                record.recoveryCount + 1,
+                                record.requirements,
+                                listWorkers());
+                        record.transitionTo(SessionState.ALLOCATING);
+                        record.pipeline = newPipeline;
+                        record.recoveryCount++;
+                        record.transitionTo(SessionState.PREFILLING);
+
+                        int committedCount = record.committedTokenIds.size();
+                        int[] combinedPrompt = concatPromptAndCommitted(
+                                record.promptTokens, record.committedTokenIds);
+                        int remainingMaxTokens = Math.max(1, record.stop.maxTokens() - committedCount);
+                        StopConfig remainingStop = new StopConfig(
+                                record.stop.eosTokenIds(),
+                                remainingMaxTokens,
+                                record.stop.stopSequences());
+                        recoveryDispatch = new JobDispatch(
+                                sessionId,
+                                record.jobId,
+                                record.modelId,
+                                combinedPrompt,
+                                record.sampling,
+                                remainingStop,
+                                newPipeline,
+                                committedCount);
+                    } catch (RuntimeException ex) {
+                        terminalPayload = expireUnrecoverableLocked(record);
+                        notifyList = new ArrayList<>(record.subscribers);
+                        record.subscribers.clear();
+                    }
+                } else {
+                    terminalPayload = expireUnrecoverableLocked(record);
+                    notifyList = new ArrayList<>(record.subscribers);
+                    record.subscribers.clear();
+                }
+            }
+
+            if (completedInPlace) {
+                deliverTerminalAndClose(notifyList, terminalPayload);
+                recoveredSessionIds.add(sessionId);
+                continue;
+            }
+
+            if (recoveryDispatch != null) {
+                boolean dispatchSucceeded = true;
+                if (activeDispatcher != null) {
+                    try {
+                        activeDispatcher.dispatch(recoveryDispatch);
+                    } catch (RuntimeException ex) {
+                        dispatchSucceeded = false;
+                        synchronized (record) {
+                            if (!record.isTerminal()) {
+                                terminalPayload = expireUnrecoverableLocked(record);
+                                notifyList = new ArrayList<>(record.subscribers);
+                                record.subscribers.clear();
+                            }
+                        }
+                        if (terminalPayload != null) {
+                            deliverTerminalAndClose(notifyList, terminalPayload);
+                        }
+                    }
+                }
+                if (dispatchSucceeded) {
+                    recoveredSessionIds.add(sessionId);
+                } else {
+                    failedSessionIds.add(sessionId);
+                }
+            } else {
+                if (terminalPayload != null) {
+                    deliverTerminalAndClose(notifyList, terminalPayload);
+                }
+                failedSessionIds.add(sessionId);
+            }
+        }
+
+        return new WorkerFailureReport(
+                workerId,
+                WorkerState.ERROR,
+                affectedSessionIds,
+                recoveredSessionIds,
+                failedSessionIds);
     }
 
     /**
@@ -708,7 +933,10 @@ public final class JobOrchestrator {
         List<TokenSubscriber> notifyList;
 
         synchronized (record) {
-            if (record.isTerminal()) {
+            if (record.isTerminal()
+                    || record.state == SessionState.WORKER_LOST
+                    || record.state == SessionState.RECOVERY_REQUIRED
+                    || record.state == SessionState.ALLOCATING) {
                 return;
             }
             Instant effectiveTs = event.timestamp().isBefore(record.startedAt)
@@ -717,15 +945,16 @@ public final class JobOrchestrator {
 
             if (record.firstTokenAt == null) {
                 record.firstTokenAt = effectiveTs;
-                if (record.state == SessionState.PREFILLING) {
-                    record.transitionTo(SessionState.READY);
-                    record.transitionTo(SessionState.DECODING);
-                } else if (record.state == SessionState.READY) {
-                    record.transitionTo(SessionState.DECODING);
-                }
+            }
+            if (record.state == SessionState.PREFILLING) {
+                record.transitionTo(SessionState.READY);
+                record.transitionTo(SessionState.DECODING);
+            } else if (record.state == SessionState.READY) {
+                record.transitionTo(SessionState.DECODING);
             }
 
             record.generatedTokens++;
+            record.committedTokenIds.add(event.tokenId());
 
             int prevLen = record.generatedText.length();
             record.generatedText.append(resolvedChunk);
@@ -855,6 +1084,17 @@ public final class JobOrchestrator {
         }
         synchronized (record) {
             return Optional.of(record.state);
+        }
+    }
+
+    public Optional<PipelineAssignment> getSessionPipeline(String sessionId) {
+        requireNonBlank(sessionId, "sessionId");
+        SessionRecord record = sessions.get(sessionId);
+        if (record == null) {
+            return Optional.empty();
+        }
+        synchronized (record) {
+            return Optional.ofNullable(record.pipeline);
         }
     }
 
@@ -1011,10 +1251,54 @@ public final class JobOrchestrator {
                 SessionState.CANCELLED,
                 SessionState.EXPIRED,
                 SessionState.EVICTED));
+        table.put(SessionState.WORKER_LOST, EnumSet.of(
+                SessionState.RECOVERY_REQUIRED));
         for (SessionState terminal : TERMINAL_STATES) {
             table.put(terminal, EnumSet.noneOf(SessionState.class));
         }
         return Map.copyOf(table);
+    }
+
+    private static boolean pipelineIncludesWorker(PipelineAssignment pipeline, String workerId) {
+        for (ShardAssignment stage : pipeline.stages()) {
+            if (stage.workerId().equals(workerId)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static int[] concatPromptAndCommitted(int[] promptTokens, List<Integer> committedTokenIds) {
+        int baseLen = promptTokens.length;
+        int[] combined = new int[baseLen + committedTokenIds.size()];
+        System.arraycopy(promptTokens, 0, combined, 0, baseLen);
+        for (int i = 0; i < committedTokenIds.size(); i++) {
+            combined[baseLen + i] = committedTokenIds.get(i);
+        }
+        return combined;
+    }
+
+    private static TokenChunkPayload expireUnrecoverableLocked(SessionRecord record) {
+        record.transitionTo(SessionState.EXPIRED);
+        record.finishReason = FinishReason.WORKER_LOST;
+        record.completedAt = Instant.now();
+        record.finalSummary = record.buildSummary(
+                record.completedAt, ExecutionStatus.FAILED, FinishReason.WORKER_LOST);
+        TokenChunkPayload payload = new TokenChunkPayload(
+                record.sessionId,
+                Math.max(0, record.generatedTokens),
+                "",
+                true,
+                FinishReason.WORKER_LOST);
+        record.emittedChunks.add(payload);
+        return payload;
+    }
+
+    private static void deliverTerminalAndClose(List<TokenSubscriber> notifyList, TokenChunkPayload payload) {
+        for (TokenSubscriber sub : notifyList) {
+            sub.deliver(payload);
+            sub.close();
+        }
     }
 
     private static String requireNonBlank(String value, String field) {

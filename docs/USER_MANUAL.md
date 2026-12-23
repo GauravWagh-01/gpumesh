@@ -84,7 +84,7 @@ dotnet build apps\desktop\GPUmesh.App.WinUI\GPUmesh.App.WinUI.csproj --no-restor
 %LOCALAPPDATA%\GPUmesh\settings.json
 ```
 
-> **Note:** Saving a new `Coordinator Base URL` persists to `settings.json` and takes effect on the next app launch.
+> **Note:** Saving a new `Coordinator Base URL` persists to `settings.json` and updates the live client and local worker agent endpoints immediately (no restart required).
 
 ---
 
@@ -123,8 +123,9 @@ $SRCS = Get-ChildItem "$ROOT\src\main\java","$ROOT\src\test\java" -Recurse -Filt
 & "$JDK\java.exe" -cp $OUT com.gpumesh.RemoteWorkerSecurityTest
 & "$JDK\java.exe" -cp $OUT com.gpumesh.SchedulerOptimizationTest
 
-# End-to-end mock chain (starts CoordinatorMain + 4 mock C++ workers, submits a job, reads SSE)
+# End-to-end mock chain & ADR-010 session recovery (starts CoordinatorMain + mock C++ workers)
 & "$JDK\java.exe" -cp $OUT com.gpumesh.EndToEndCoordinatorMockTest
+& "$JDK\java.exe" -cp $OUT com.gpumesh.SessionRecoveryControlPlaneTest
 ```
 
 ### C. `.NET 10` Desktop Unit Tests

@@ -25,6 +25,8 @@ internal static class Program
             ("CoordinatorStreamTokensConsumesSse", TestCoordinatorStreamTokensConsumesSseAsync),
             ("CoordinatorStreamTokensValidatesSessionId", Sync(TestCoordinatorStreamTokensValidatesSessionId)),
             ("CoordinatorBaseAddressValidation", Sync(TestCoordinatorBaseAddressValidation)),
+            ("CoordinatorUpdateBaseAddress", TestCoordinatorUpdateBaseAddressAsync),
+            ("CoordinatorGetSession", TestCoordinatorGetSessionAsync),
             ("NoTokenizationClassesInNetworkAssembly", Sync(TestNoTokenizationClassesInNetworkAssembly))
         };
 
@@ -393,6 +395,81 @@ internal static class Program
 
         AssertThrows<ArgumentException>(() => _ = new CoordinatorClient(http, new Uri("/relative", UriKind.Relative)), "Relative URI");
         AssertThrows<ArgumentException>(() => _ = new CoordinatorClient(http, new Uri("ftp://localhost:21")), "Unsupported scheme");
+    }
+
+    private static async Task TestCoordinatorUpdateBaseAddressAsync()
+    {
+        Uri? seenUri = null;
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            seenUri = req.RequestUri;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("[]", Encoding.UTF8, "application/json")
+            });
+        });
+
+        using var http = new HttpClient(handler);
+        var client = new CoordinatorClient(http, new Uri("http://localhost:8080"));
+        AssertEqual("http://localhost:8080/", client.BaseAddress.ToString(), "Initial normalized BaseAddress");
+
+        var updatedUri = new Uri("https://cluster.example.local:9443/control");
+        client.UpdateBaseAddress(updatedUri);
+        AssertEqual("https://cluster.example.local:9443/control/", client.BaseAddress.ToString(), "Updated normalized BaseAddress");
+
+        _ = await client.GetWorkersAsync().ConfigureAwait(false);
+        AssertEqual("https://cluster.example.local:9443/control/api/v1/workers", seenUri?.ToString(), "GetWorkers uses updated BaseAddress");
+
+        AssertThrows<ArgumentException>(() => client.UpdateBaseAddress(new Uri("/relative", UriKind.Relative)), "Relative URI update");
+        AssertThrows<ArgumentException>(() => client.UpdateBaseAddress(new Uri("ftp://localhost:21")), "Unsupported scheme update");
+        AssertEqual("https://cluster.example.local:9443/control/", client.BaseAddress.ToString(), "Invalid UpdateBaseAddress preserves previous BaseAddress");
+    }
+
+    private static async Task TestCoordinatorGetSessionAsync()
+    {
+        var timestamp = new DateTimeOffset(2026, 12, 22, 12, 0, 0, TimeSpan.Zero);
+        var expected = new ExecutionSummaryDto(
+            SessionId: "sess/100",
+            JobId: "job-200",
+            ModelId: "llama-3.2-3b",
+            Status: ExecutionStatus.Completed,
+            SessionState: SessionState.Completed,
+            PromptTokens: 16,
+            GeneratedTokens: 32,
+            PrefillDurationMs: 45.2,
+            DecodeDurationMs: 510.8,
+            TokensPerSecond: 62.6,
+            FinishReason: "EOS_TOKEN",
+            ErrorCode: null,
+            ErrorMessage: null,
+            StartedAtUtc: timestamp,
+            CompletedAtUtc: timestamp.AddSeconds(1));
+
+        var callCount = 0;
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            callCount++;
+            AssertEqual(HttpMethod.Get, req.Method, "GetSession HTTP method");
+            if (callCount == 1)
+            {
+                AssertEqual("http://localhost:8080/api/v1/sessions/sess%2F100", req.RequestUri?.ToString(), "GetSession 200 URI");
+                return Task.FromResult(JsonResponse(HttpStatusCode.OK, expected));
+            }
+
+            AssertEqual("http://localhost:8080/api/v1/sessions/missing-session", req.RequestUri?.ToString(), "GetSession 404 URI");
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        });
+
+        using var http = new HttpClient(handler);
+        var client = new CoordinatorClient(http, new Uri("http://localhost:8080"));
+
+        var actual = await client.GetSessionAsync("sess/100").ConfigureAwait(false);
+        AssertEqual(expected, actual, "GetSession 200 summary");
+
+        var missing = await client.GetSessionAsync("missing-session").ConfigureAwait(false);
+        AssertTrue(missing is null, "GetSession 404 must return null");
+
+        await AssertThrowsAsync<ArgumentException>(() => client.GetSessionAsync("   ")).ConfigureAwait(false);
     }
 
     private static void TestNoTokenizationClassesInNetworkAssembly()

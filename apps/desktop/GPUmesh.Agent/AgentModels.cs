@@ -110,27 +110,20 @@ public interface IWorkerAgentClient
 public sealed class HttpWorkerAgentClient : IWorkerAgentClient
 {
     private readonly HttpClient _httpClient;
-    private readonly Uri _baseAddress;
+    private Uri _baseAddress;
 
     public HttpWorkerAgentClient(HttpClient httpClient, Uri baseAddress)
     {
         ArgumentNullException.ThrowIfNull(httpClient);
-        ArgumentNullException.ThrowIfNull(baseAddress);
-
-        if (!baseAddress.IsAbsoluteUri)
-        {
-            throw new ArgumentException("Base address must be an absolute URI.", nameof(baseAddress));
-        }
-
-        if (!baseAddress.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
-            !baseAddress.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
-        {
-            throw new ArgumentException("Base address scheme must be http or https.", nameof(baseAddress));
-        }
 
         _httpClient = httpClient;
-        _baseAddress = NormalizeBaseAddress(baseAddress);
+        _baseAddress = ValidateAndNormalizeBaseAddress(baseAddress);
     }
+
+    public Uri BaseAddress => Volatile.Read(ref _baseAddress);
+
+    public void UpdateBaseAddress(Uri baseAddress) =>
+        Volatile.Write(ref _baseAddress, ValidateAndNormalizeBaseAddress(baseAddress));
 
     public async Task<WorkerSnapshot> RegisterWorkerAsync(
         WorkerRegistrationPayload payload,
@@ -140,7 +133,7 @@ public sealed class HttpWorkerAgentClient : IWorkerAgentClient
         ArgumentNullException.ThrowIfNull(payload);
         ArgumentException.ThrowIfNullOrWhiteSpace(bearerToken);
 
-        var endpoint = new Uri(_baseAddress, "api/v1/workers/register");
+        var endpoint = new Uri(BaseAddress, "api/v1/workers/register");
         var json = JsonSerializer.Serialize(payload, GpumeshJson.Options);
 
         using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
@@ -169,7 +162,7 @@ public sealed class HttpWorkerAgentClient : IWorkerAgentClient
         ArgumentNullException.ThrowIfNull(payload);
         ArgumentException.ThrowIfNullOrWhiteSpace(bearerToken);
 
-        var endpoint = new Uri(_baseAddress, $"api/v1/workers/{Uri.EscapeDataString(workerId)}/heartbeat");
+        var endpoint = new Uri(BaseAddress, $"api/v1/workers/{Uri.EscapeDataString(workerId)}/heartbeat");
         var json = JsonSerializer.Serialize(payload, GpumeshJson.Options);
 
         using var request = new HttpRequestMessage(HttpMethod.Post, endpoint)
@@ -188,8 +181,21 @@ public sealed class HttpWorkerAgentClient : IWorkerAgentClient
         return snapshot ?? throw new InvalidOperationException("Coordinator returned an empty response body for worker heartbeat.");
     }
 
-    private static Uri NormalizeBaseAddress(Uri baseAddress)
+    private static Uri ValidateAndNormalizeBaseAddress(Uri baseAddress)
     {
+        ArgumentNullException.ThrowIfNull(baseAddress);
+
+        if (!baseAddress.IsAbsoluteUri)
+        {
+            throw new ArgumentException("Base address must be an absolute URI.", nameof(baseAddress));
+        }
+
+        if (!baseAddress.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) &&
+            !baseAddress.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new ArgumentException("Base address scheme must be http or https.", nameof(baseAddress));
+        }
+
         if (baseAddress.AbsolutePath.EndsWith('/'))
         {
             return baseAddress;

@@ -371,7 +371,7 @@ std::string make_text_json(std::string_view text) {
     return std::string("{\"ok\":true,\"text\":") + json_escape(text) + "}";
 }
 
-std::string handle_request(const llama_vocab* vocab, std::string_view line) {
+std::string handle_request(const llama_model* model, const llama_vocab* vocab, std::string_view line) {
     JsonValue root;
     try {
         root = JsonParser(line).parse();
@@ -409,6 +409,15 @@ std::string handle_request(const llama_vocab* vocab, std::string_view line) {
             add_special = std::get<bool>(special_it->second.data);
         }
 
+        bool parse_special = false;
+        auto parse_special_it = obj.find("parse_special");
+        if (parse_special_it != obj.end() && !parse_special_it->second.is_null()) {
+            if (!parse_special_it->second.is_bool()) {
+                return make_error_json("field 'parse_special' must be a boolean");
+            }
+            parse_special = std::get<bool>(parse_special_it->second.data);
+        }
+
         if (text.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
             return make_error_json("input text exceeds int32 length limit");
         }
@@ -422,7 +431,7 @@ std::string handle_request(const llama_vocab* vocab, std::string_view line) {
             tokens.data(),
             cap,
             add_special,
-            false);
+            parse_special);
 
         if (n == std::numeric_limits<int32_t>::min()) {
             return make_error_json("tokenization output exceeds int32 limit");
@@ -437,13 +446,54 @@ std::string handle_request(const llama_vocab* vocab, std::string_view line) {
                 tokens.data(),
                 cap,
                 add_special,
-                false);
+                parse_special);
             if (n < 0) {
                 return make_error_json("llama_tokenize failed after buffer resize");
             }
         }
         tokens.resize(static_cast<size_t>(n));
         return make_tokens_json(tokens);
+    }
+
+    if (op == "chat") {
+        auto text_it = obj.find("text");
+        if (text_it == obj.end() || !text_it->second.is_string()) {
+            return make_error_json("missing string field 'text'");
+        }
+        const std::string& text = std::get<std::string>(text_it->second.data);
+        if (text.find('\0') != std::string::npos) {
+            return make_error_json("field 'text' must not contain null bytes");
+        }
+
+        const char* tmpl = llama_model_chat_template(model, nullptr);
+        if (tmpl == nullptr) {
+            return make_error_json("model does not define a chat template");
+        }
+
+        llama_chat_message msg{};
+        msg.role = "user";
+        msg.content = text.c_str();
+        int32_t needed = llama_chat_apply_template(tmpl, &msg, 1, true, nullptr, 0);
+        if (needed < 0) {
+            return make_error_json("llama_chat_apply_template failed");
+        }
+        if (needed == 0) {
+            return make_text_json("");
+        }
+        std::string formatted(static_cast<size_t>(needed), '\0');
+        int32_t written = llama_chat_apply_template(tmpl, &msg, 1, true, formatted.data(), needed);
+        if (written < 0) {
+            return make_error_json("llama_chat_apply_template failed");
+        }
+        if (written > needed) {
+            formatted.resize(static_cast<size_t>(written));
+            written = llama_chat_apply_template(tmpl, &msg, 1, true, formatted.data(), written);
+            if (written < 0 || written > static_cast<int32_t>(formatted.size())) {
+                return make_error_json("llama_chat_apply_template failed after buffer resize");
+            }
+        }
+        formatted.resize(static_cast<size_t>(written));
+        return make_text_json(formatted);
     }
 
     if (op == "detokenize") {
@@ -575,7 +625,7 @@ int main(int argc, char** argv) {
         if (line.empty()) {
             continue;
         }
-        std::string response = handle_request(vocab, line);
+        std::string response = handle_request(model, vocab, line);
         std::cout << response << '\n' << std::flush;
     }
 

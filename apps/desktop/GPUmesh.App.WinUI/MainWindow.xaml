@@ -6,260 +6,722 @@
     xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
     xmlns:models="using:GPUmesh.Network.Models"
-    Title="GPUmesh Desktop"
+    Title="GPUmesh"
     mc:Ignorable="d">
 
-    <NavigationView
-        x:Name="RootNavigationView"
-        IsBackButtonVisible="Collapsed"
-        IsSettingsVisible="False"
-        PaneDisplayMode="Left"
-        SelectionChanged="OnNavigationSelectionChanged">
-        <NavigationView.MenuItems>
-            <NavigationViewItem Content="Prompt Workspace" Tag="prompt" IsSelected="True">
-                <NavigationViewItem.Icon>
-                    <SymbolIcon Symbol="Message" />
-                </NavigationViewItem.Icon>
-            </NavigationViewItem>
-            <NavigationViewItem Content="Cluster Monitor" Tag="cluster">
-                <NavigationViewItem.Icon>
-                    <SymbolIcon Symbol="AllApps" />
-                </NavigationViewItem.Icon>
-            </NavigationViewItem>
-            <NavigationViewItem Content="Settings &amp; Worker Agent" Tag="settings">
-                <NavigationViewItem.Icon>
-                    <SymbolIcon Symbol="Setting" />
-                </NavigationViewItem.Icon>
-            </NavigationViewItem>
-        </NavigationView.MenuItems>
+    <Grid x:Name="Root" RequestedTheme="Dark" Background="#0F1012">
+        <Grid.Resources>
+            <SolidColorBrush x:Key="AppBgBrush" Color="#0F1012" />
+            <SolidColorBrush x:Key="SidebarBrush" Color="#151618" />
+            <SolidColorBrush x:Key="SurfaceBrush" Color="#181A1D" />
+            <SolidColorBrush x:Key="ElevatedBrush" Color="#1E2024" />
+            <SolidColorBrush x:Key="BorderBrush" Color="#2A2D32" />
+            <SolidColorBrush x:Key="TextPrimaryBrush" Color="#ECEDEE" />
+            <SolidColorBrush x:Key="TextMutedBrush" Color="#9BA1A6" />
+            <SolidColorBrush x:Key="TextFaintBrush" Color="#6B7280" />
+            <SolidColorBrush x:Key="AccentBrush" Color="#10A37F" />
+            <SolidColorBrush x:Key="AccentHoverBrush" Color="#14B38A" />
+            <SolidColorBrush x:Key="UserBubbleBrush" Color="#1F2329" />
+            <SolidColorBrush x:Key="CardBrush" Color="#181A1D" />
 
-        <Grid Padding="24">
-            <!-- Prompt Workspace Tab -->
-            <ScrollViewer x:Name="PromptWorkspacePanel" Visibility="Visible">
-                <StackPanel Spacing="16">
-                    <TextBlock Text="Prompt Workspace" Style="{ThemeResource TitleTextBlockStyle}" />
+            <Style x:Key="NavItemStyle" TargetType="RadioButton">
+                <Setter Property="Foreground" Value="{StaticResource TextMutedBrush}" />
+                <Setter Property="FontSize" Value="14" />
+                <Setter Property="MinWidth" Value="0" />
+                <Setter Property="MinHeight" Value="0" />
+                <Setter Property="Padding" Value="10,9" />
+                <Setter Property="HorizontalAlignment" Value="Stretch" />
+                <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="RadioButton">
+                            <Border x:Name="RootBorder"
+                                    Background="Transparent"
+                                    CornerRadius="8"
+                                    Padding="{TemplateBinding Padding}">
+                                <VisualStateManager.VisualStateGroups>
+                                    <VisualStateGroup x:Name="CommonStates">
+                                        <VisualState x:Name="Normal" />
+                                        <VisualState x:Name="PointerOver">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Background" Value="#1E2126" />
+                                                <Setter Target="ContentPresenter.Foreground" Value="{StaticResource TextPrimaryBrush}" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Pressed">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Background" Value="#262A31" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Disabled">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Opacity" Value="0.5" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Checked">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Background" Value="#22262E" />
+                                                <Setter Target="ContentPresenter.Foreground" Value="#FFFFFF" />
+                                                <Setter Target="Indicator.Opacity" Value="1" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="CheckedPointerOver">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Background" Value="#2A2F38" />
+                                                <Setter Target="ContentPresenter.Foreground" Value="#FFFFFF" />
+                                                <Setter Target="Indicator.Opacity" Value="1" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="CheckedPressed">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Background" Value="#2A2F38" />
+                                                <Setter Target="Indicator.Opacity" Value="1" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="CheckedDisabled">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Opacity" Value="0.5" />
+                                                <Setter Target="Indicator.Opacity" Value="1" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Indeterminate" />
+                                    </VisualStateGroup>
+                                </VisualStateManager.VisualStateGroups>
 
-                    <Grid ColumnSpacing="12">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="2*" />
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="*" />
-                        </Grid.ColumnDefinitions>
+                                <Grid ColumnDefinitions="Auto,*">
+                                    <Border x:Name="Indicator"
+                                            Width="3"
+                                            Height="16"
+                                            CornerRadius="1.5"
+                                            Background="{StaticResource AccentBrush}"
+                                            HorizontalAlignment="Left"
+                                            VerticalAlignment="Center"
+                                            Margin="0,0,9,0"
+                                            Opacity="0" />
+                                    <ContentPresenter x:Name="ContentPresenter"
+                                                      Grid.Column="1"
+                                                      Content="{TemplateBinding Content}"
+                                                      ContentTemplate="{TemplateBinding ContentTemplate}"
+                                                      Foreground="{TemplateBinding Foreground}"
+                                                      VerticalAlignment="Center"
+                                                      HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}" />
+                                </Grid>
+                            </Border>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
 
-                        <TextBox
-                            Grid.Column="0"
-                            Header="Model ID"
-                            Text="{x:Bind PromptViewModel.ModelId, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+            <Style x:Key="GhostButtonStyle" TargetType="Button">
+                <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}" />
+                <Setter Property="Background" Value="Transparent" />
+                <Setter Property="BorderBrush" Value="{StaticResource BorderBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="CornerRadius" Value="10" />
+                <Setter Property="Padding" Value="14,8" />
+                <Setter Property="FontSize" Value="13" />
+            </Style>
 
-                        <NumberBox
-                            Grid.Column="1"
-                            Header="Max Tokens"
-                            Minimum="1"
-                            Maximum="32768"
-                            SpinButtonPlacementMode="Compact"
-                            Value="{x:Bind MaxTokensValue, Mode=TwoWay}" />
+            <Style x:Key="PrimaryButtonStyle" TargetType="Button">
+                <Setter Property="Foreground" Value="#FFFFFF" />
+                <Setter Property="Background" Value="{StaticResource AccentBrush}" />
+                <Setter Property="BorderThickness" Value="0" />
+                <Setter Property="CornerRadius" Value="10" />
+                <Setter Property="Padding" Value="16,8" />
+                <Setter Property="FontSize" Value="13" />
+                <Setter Property="FontWeight" Value="SemiBold" />
+            </Style>
 
-                        <NumberBox
-                            Grid.Column="2"
-                            Header="Temperature"
-                            Minimum="0"
-                            Maximum="2"
-                            SmallChange="0.1"
-                            SpinButtonPlacementMode="Compact"
-                            Value="{x:Bind TemperatureValue, Mode=TwoWay}" />
+            <Style x:Key="CardStyle" TargetType="Border">
+                <Setter Property="Background" Value="{StaticResource CardBrush}" />
+                <Setter Property="BorderBrush" Value="{StaticResource BorderBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="CornerRadius" Value="14" />
+                <Setter Property="Padding" Value="16" />
+            </Style>
 
-                        <NumberBox
-                            Grid.Column="3"
-                            Header="Top P"
-                            Minimum="0.01"
-                            Maximum="1"
-                            SmallChange="0.05"
-                            SpinButtonPlacementMode="Compact"
-                            Value="{x:Bind TopPValue, Mode=TwoWay}" />
+            <Style x:Key="SectionHeaderStyle" TargetType="TextBlock">
+                <Setter Property="FontSize" Value="12" />
+                <Setter Property="FontWeight" Value="SemiBold" />
+                <Setter Property="Foreground" Value="{StaticResource TextMutedBrush}" />
+                <Setter Property="CharacterSpacing" Value="60" />
+                <Setter Property="Margin" Value="0,0,0,10" />
+            </Style>
+        </Grid.Resources>
 
-                        <NumberBox
-                            Grid.Column="4"
-                            Header="Top K"
-                            Minimum="0"
-                            Maximum="1000"
-                            SpinButtonPlacementMode="Compact"
-                            Value="{x:Bind TopKValue, Mode=TwoWay}" />
+        <Grid ColumnDefinitions="248,*">
+            <!-- Sidebar -->
+            <Border Grid.Column="0"
+                    Background="{StaticResource SidebarBrush}"
+                    BorderBrush="{StaticResource BorderBrush}"
+                    BorderThickness="0,0,1,0">
+                <Grid RowDefinitions="Auto,Auto,*,Auto" Padding="12,14,12,14">
+                    <StackPanel Grid.Row="0" Orientation="Horizontal" Spacing="10" Margin="8,0,8,18">
+                        <Border Width="26"
+                                Height="26"
+                                CornerRadius="7"
+                                Background="{StaticResource AccentBrush}">
+                            <TextBlock Text="G"
+                                       Foreground="#FFFFFF"
+                                       FontSize="14"
+                                       FontWeight="SemiBold"
+                                       HorizontalAlignment="Center"
+                                       VerticalAlignment="Center" />
+                        </Border>
+                        <StackPanel Spacing="0">
+                            <TextBlock Text="GPUmesh"
+                                       FontSize="15"
+                                       FontWeight="SemiBold"
+                                       Foreground="{StaticResource TextPrimaryBrush}" />
+                            <TextBlock Text="v1.2-frozen"
+                                       FontSize="11"
+                                       Foreground="{StaticResource TextFaintBrush}" />
+                        </StackPanel>
+                    </StackPanel>
+
+                    <TextBlock Grid.Row="1"
+                               Text="WORKSPACE"
+                               Style="{StaticResource SectionHeaderStyle}"
+                               Margin="8,0,8,6" />
+
+                    <StackPanel Grid.Row="2" Spacing="2">
+                        <RadioButton x:Name="NavPrompt"
+                                     GroupName="Nav"
+                                     IsChecked="True"
+                                     Style="{StaticResource NavItemStyle}"
+                                     Tag="prompt"
+                                     Checked="OnNavChecked">
+                            <StackPanel Orientation="Horizontal" Spacing="10">
+                                <SymbolIcon Symbol="Message" />
+                                <TextBlock Text="Prompt Workspace" />
+                            </StackPanel>
+                        </RadioButton>
+                        <RadioButton x:Name="NavCluster"
+                                     GroupName="Nav"
+                                     Style="{StaticResource NavItemStyle}"
+                                     Tag="cluster"
+                                     Checked="OnNavChecked">
+                            <StackPanel Orientation="Horizontal" Spacing="10">
+                                <SymbolIcon Symbol="AllApps" />
+                                <TextBlock Text="Cluster Monitor" />
+                            </StackPanel>
+                        </RadioButton>
+                        <RadioButton x:Name="NavSettings"
+                                     GroupName="Nav"
+                                     Style="{StaticResource NavItemStyle}"
+                                     Tag="settings"
+                                     Checked="OnNavChecked">
+                            <StackPanel Orientation="Horizontal" Spacing="10">
+                                <SymbolIcon Symbol="Setting" />
+                                <TextBlock Text="Settings" />
+                            </StackPanel>
+                        </RadioButton>
+                    </StackPanel>
+
+                    <StackPanel Grid.Row="3" Spacing="4" Margin="8,0,8,0">
+                        <TextBlock Text="{x:Bind SettingsViewModel.CoordinatorUrl, Mode=OneWay}"
+                                   FontSize="11"
+                                   Foreground="{StaticResource TextFaintBrush}"
+                                   TextTrimming="CharacterEllipsis" />
+                        <TextBlock Text="GPUmesh Coordinator"
+                                   FontSize="11"
+                                   Foreground="{StaticResource TextFaintBrush}" />
+                    </StackPanel>
+                </Grid>
+            </Border>
+
+            <!-- Content area -->
+            <Grid Grid.Column="1" RowDefinitions="Auto,*">
+                <Grid x:Name="TitleBarDragRegion"
+                      Grid.Row="0"
+                      Height="44"
+                      Padding="24,0,150,0"
+                      Background="Transparent">
+                    <TextBlock x:Name="PageTitleText"
+                               Text="Prompt Workspace"
+                               FontSize="14"
+                               FontWeight="SemiBold"
+                               Foreground="{StaticResource TextPrimaryBrush}"
+                               VerticalAlignment="Center" />
+                </Grid>
+
+                <Grid Grid.Row="1">
+                    <!-- Prompt Workspace -->
+                    <Grid x:Name="PromptWorkspacePanel" Visibility="Visible" RowDefinitions="*,Auto">
+                        <ScrollViewer x:Name="TranscriptScrollViewer"
+                                      Grid.Row="0"
+                                      VerticalScrollBarVisibility="Auto"
+                                      Padding="32,12,32,8">
+                            <StackPanel Spacing="20" MaxWidth="820" HorizontalAlignment="Stretch">
+                                <StackPanel x:Name="EmptyState"
+                                            Visibility="{x:Bind InverseBoolToVisibility(PromptViewModel.HasSubmittedPrompt), Mode=OneWay}"
+                                            Spacing="8"
+                                            HorizontalAlignment="Center"
+                                            Margin="0,120,0,0">
+                                    <TextBlock Text="What should GPUmesh run?"
+                                               FontSize="26"
+                                               FontWeight="SemiBold"
+                                               Foreground="{StaticResource TextPrimaryBrush}"
+                                               HorizontalAlignment="Center" />
+                                    <TextBlock Text="Send a raw prompt. The Coordinator owns tokenization and detokenization."
+                                               FontSize="13"
+                                               Foreground="{StaticResource TextMutedBrush}"
+                                               HorizontalAlignment="Center" />
+                                </StackPanel>
+
+                                <Border x:Name="UserBubble"
+                                        Visibility="{x:Bind BoolToVisibility(PromptViewModel.HasSubmittedPrompt), Mode=OneWay}"
+                                        HorizontalAlignment="Right"
+                                        MaxWidth="620"
+                                        Background="{StaticResource UserBubbleBrush}"
+                                        CornerRadius="16"
+                                        Padding="14,10">
+                                    <StackPanel Spacing="4">
+                                        <TextBlock Text="You"
+                                                   FontSize="11"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{StaticResource TextMutedBrush}" />
+                                        <TextBlock Text="{x:Bind PromptViewModel.SubmittedPrompt, Mode=OneWay}"
+                                                   TextWrapping="Wrap"
+                                                   FontSize="14"
+                                                   Foreground="{StaticResource TextPrimaryBrush}"
+                                                   IsTextSelectionEnabled="True" />
+                                    </StackPanel>
+                                </Border>
+
+                                <StackPanel x:Name="AssistantBlock"
+                                            Visibility="{x:Bind BoolToVisibility(PromptViewModel.HasSubmittedPrompt), Mode=OneWay}"
+                                            Spacing="10">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Border Width="24"
+                                                Height="24"
+                                                CornerRadius="6"
+                                                Background="{StaticResource AccentBrush}">
+                                            <TextBlock Text="G"
+                                                       Foreground="#FFFFFF"
+                                                       FontSize="12"
+                                                       FontWeight="SemiBold"
+                                                       HorizontalAlignment="Center"
+                                                       VerticalAlignment="Center" />
+                                        </Border>
+                                        <TextBlock Text="GPUmesh"
+                                                   FontSize="13"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{StaticResource TextPrimaryBrush}"
+                                                   VerticalAlignment="Center" />
+                                        <TextBlock Text="{x:Bind PromptViewModel.ModelId, Mode=OneWay}"
+                                                   FontSize="12"
+                                                   Foreground="{StaticResource TextMutedBrush}"
+                                                   VerticalAlignment="Center" />
+                                    </StackPanel>
+
+                                    <Border Background="{StaticResource CardBrush}"
+                                            BorderBrush="{StaticResource BorderBrush}"
+                                            BorderThickness="1"
+                                            CornerRadius="16"
+                                            Padding="16,14">
+                                        <TextBlock Text="{x:Bind PromptViewModel.StreamedResponse, Mode=OneWay}"
+                                                   TextWrapping="Wrap"
+                                                   FontSize="14"
+                                                   LineHeight="22"
+                                                   Foreground="{StaticResource TextPrimaryBrush}"
+                                                   IsTextSelectionEnabled="True" />
+                                    </Border>
+                                </StackPanel>
+                            </StackPanel>
+                        </ScrollViewer>
+
+                        <Border Grid.Row="1" Padding="32,0,32,24">
+                            <StackPanel Spacing="12" MaxWidth="820" HorizontalAlignment="Stretch">
+                                <Expander HorizontalAlignment="Stretch"
+                                          HorizontalContentAlignment="Stretch"
+                                          Background="{StaticResource ElevatedBrush}"
+                                          BorderBrush="{StaticResource BorderBrush}"
+                                          BorderThickness="1"
+                                          CornerRadius="12"
+                                          Padding="14,8,14,8">
+                                    <Expander.Header>
+                                        <TextBlock Text="Model &amp; sampling"
+                                                   FontSize="13"
+                                                   Foreground="{StaticResource TextMutedBrush}" />
+                                    </Expander.Header>
+                                    <Grid ColumnSpacing="10" RowSpacing="10" Margin="0,10,0,4">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="2*" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                        </Grid.RowDefinitions>
+
+                                        <TextBox Grid.Column="0"
+                                                 Header="Model ID"
+                                                 CornerRadius="8"
+                                                 Background="{StaticResource SurfaceBrush}"
+                                                 Text="{x:Bind PromptViewModel.ModelId, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+
+                                        <NumberBox Grid.Column="1"
+                                                   Header="Max Tokens"
+                                                   Minimum="1"
+                                                   Maximum="32768"
+                                                   SpinButtonPlacementMode="Compact"
+                                                   CornerRadius="8"
+                                                   Background="{StaticResource SurfaceBrush}"
+                                                   Value="{x:Bind MaxTokensValue, Mode=TwoWay}" />
+
+                                        <NumberBox Grid.Column="2"
+                                                   Header="Temperature"
+                                                   Minimum="0"
+                                                   Maximum="2"
+                                                   SmallChange="0.1"
+                                                   SpinButtonPlacementMode="Compact"
+                                                   CornerRadius="8"
+                                                   Background="{StaticResource SurfaceBrush}"
+                                                   Value="{x:Bind TemperatureValue, Mode=TwoWay}" />
+
+                                        <NumberBox Grid.Column="3"
+                                                   Header="Top P"
+                                                   Minimum="0.01"
+                                                   Maximum="1"
+                                                   SmallChange="0.05"
+                                                   SpinButtonPlacementMode="Compact"
+                                                   CornerRadius="8"
+                                                   Background="{StaticResource SurfaceBrush}"
+                                                   Value="{x:Bind TopPValue, Mode=TwoWay}" />
+
+                                        <NumberBox Grid.Column="4"
+                                                   Header="Top K"
+                                                   Minimum="0"
+                                                   Maximum="1000"
+                                                   SpinButtonPlacementMode="Compact"
+                                                   CornerRadius="8"
+                                                   Background="{StaticResource SurfaceBrush}"
+                                                   Value="{x:Bind TopKValue, Mode=TwoWay}" />
+
+                                        <TextBox Grid.Row="1"
+                                                 Grid.ColumnSpan="5"
+                                                 Header="Stop Sequences (one per line)"
+                                                 AcceptsReturn="True"
+                                                 TextWrapping="Wrap"
+                                                 MinHeight="56"
+                                                 CornerRadius="8"
+                                                 Background="{StaticResource SurfaceBrush}"
+                                                 Text="{x:Bind PromptViewModel.StopSequencesText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                    </Grid>
+                                </Expander>
+
+                                <Border Background="{StaticResource ElevatedBrush}"
+                                        BorderBrush="{StaticResource BorderBrush}"
+                                        BorderThickness="1"
+                                        CornerRadius="16"
+                                        Padding="12,10,10,10">
+                                    <Grid RowDefinitions="Auto,Auto" RowSpacing="8">
+                                        <TextBox x:Name="PromptInputBox"
+                                                 PlaceholderText="Message GPUmesh…  (Enter for newline, click Send)"
+                                                 AcceptsReturn="True"
+                                                 TextWrapping="Wrap"
+                                                 MinHeight="56"
+                                                 MaxHeight="160"
+                                                 BorderThickness="0"
+                                                 Background="Transparent"
+                                                 Foreground="{StaticResource TextPrimaryBrush}"
+                                                 Text="{x:Bind PromptViewModel.RawPrompt, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+
+                                        <Grid Grid.Row="1" ColumnDefinitions="*,Auto,Auto">
+                                            <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                                <Border Width="8" Height="8" CornerRadius="4" Background="{StaticResource AccentBrush}" />
+                                                <TextBlock Text="{x:Bind PromptViewModel.SessionStatusText, Mode=OneWay}"
+                                                           FontSize="12"
+                                                           Foreground="{StaticResource TextMutedBrush}" />
+                                            </StackPanel>
+
+                                            <Button Grid.Column="1"
+                                                    Content="Stop"
+                                                    Style="{StaticResource GhostButtonStyle}"
+                                                    Command="{x:Bind PromptViewModel.CancelCommand}"
+                                                    Margin="8,0,0,0" />
+
+                                            <Button Grid.Column="2"
+                                                    Style="{StaticResource PrimaryButtonStyle}"
+                                                    Command="{x:Bind PromptViewModel.SubmitCommand}"
+                                                    Margin="8,0,0,0">
+                                                <StackPanel Orientation="Horizontal" Spacing="6">
+                                                    <SymbolIcon Symbol="Send" Foreground="#FFFFFF" />
+                                                    <TextBlock Text="Send" Foreground="#FFFFFF" />
+                                                </StackPanel>
+                                            </Button>
+                                        </Grid>
+                                    </Grid>
+                                </Border>
+                            </StackPanel>
+                        </Border>
                     </Grid>
 
-                    <TextBox
-                        Header="Raw Prompt (sent verbatim to Coordinator; no client-side tokenization)"
-                        AcceptsReturn="True"
-                        TextWrapping="Wrap"
-                        MinHeight="140"
-                        Text="{x:Bind PromptViewModel.RawPrompt, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                    <!-- Cluster Monitor -->
+                    <ScrollViewer x:Name="ClusterMonitorPanel"
+                                  Visibility="Collapsed"
+                                  VerticalScrollBarVisibility="Auto"
+                                  Padding="32,16,32,24">
+                        <StackPanel Spacing="18" MaxWidth="960" HorizontalAlignment="Stretch">
+                            <StackPanel Spacing="4">
+                                <TextBlock Text="Cluster Monitor"
+                                           FontSize="24"
+                                           FontWeight="SemiBold"
+                                           Foreground="{StaticResource TextPrimaryBrush}" />
+                                <TextBlock Text="Workers, sessions, and telemetry."
+                                           FontSize="13"
+                                           Foreground="{StaticResource TextMutedBrush}" />
+                            </StackPanel>
 
-                    <TextBox
-                        Header="Stop Sequences (one per line)"
-                        AcceptsReturn="True"
-                        MinHeight="64"
-                        Text="{x:Bind PromptViewModel.StopSequencesText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-
-                    <StackPanel Orientation="Horizontal" Spacing="12">
-                        <Button
-                            Content="Submit Prompt"
-                            Style="{ThemeResource AccentButtonStyle}"
-                            Command="{x:Bind PromptViewModel.SubmitCommand}" />
-                        <Button
-                            Content="Cancel Session"
-                            Command="{x:Bind PromptViewModel.CancelCommand}" />
-                        <TextBlock
-                            VerticalAlignment="Center"
-                            Text="{x:Bind PromptViewModel.SessionStatusText, Mode=OneWay}" />
-                    </StackPanel>
-
-                    <TextBox
-                        Header="Streamed UTF-8 Response"
-                        IsReadOnly="True"
-                        AcceptsReturn="True"
-                        TextWrapping="Wrap"
-                        MinHeight="220"
-                        Text="{x:Bind PromptViewModel.StreamedResponse, Mode=OneWay}" />
-                </StackPanel>
-            </ScrollViewer>
-
-            <!-- Cluster Monitor Tab -->
-            <ScrollViewer x:Name="ClusterMonitorPanel" Visibility="Collapsed">
-                <StackPanel Spacing="16">
-                    <TextBlock Text="Cluster Monitor" Style="{ThemeResource TitleTextBlockStyle}" />
-
-                    <StackPanel Orientation="Horizontal" Spacing="12">
-                        <Button
-                            Content="Refresh Workers"
-                            Style="{ThemeResource AccentButtonStyle}"
-                            Command="{x:Bind ClusterViewModel.RefreshCommand}" />
-                        <Button
-                            Content="Start Telemetry Stream"
-                            Command="{x:Bind ClusterViewModel.StartTelemetryStreamCommand}" />
-                        <Button
-                            Content="Stop Telemetry Stream"
-                            Command="{x:Bind ClusterViewModel.StopTelemetryStreamCommand}" />
-                        <TextBlock
-                            VerticalAlignment="Center"
-                            Text="{x:Bind ClusterViewModel.StatusText, Mode=OneWay}" />
-                        <TextBlock
-                            VerticalAlignment="Center"
-                            Opacity="0.7"
-                            Text="{x:Bind ClusterViewModel.LastUpdatedText, Mode=OneWay}" />
-                    </StackPanel>
-
-                    <TextBlock Text="Workers" Style="{ThemeResource SubtitleTextBlockStyle}" />
-                    <ListView ItemsSource="{x:Bind ClusterViewModel.Workers, Mode=OneWay}">
-                        <ListView.ItemTemplate>
-                            <DataTemplate x:DataType="models:WorkerSnapshot">
-                                <StackPanel Orientation="Horizontal" Spacing="16" Padding="4">
-                                    <TextBlock Text="{x:Bind WorkerId}" FontWeight="SemiBold" />
-                                    <TextBlock Text="{x:Bind Hostname}" />
-                                    <TextBlock Text="{x:Bind State}" />
-                                    <TextBlock Text="{x:Bind ComputeBackend}" />
+                            <Border Style="{StaticResource CardStyle}">
+                                <StackPanel Spacing="12">
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Button Content="Refresh Workers"
+                                                Style="{StaticResource PrimaryButtonStyle}"
+                                                Command="{x:Bind ClusterViewModel.RefreshCommand}" />
+                                        <Button Content="Start Telemetry Stream"
+                                                Style="{StaticResource GhostButtonStyle}"
+                                                Command="{x:Bind ClusterViewModel.StartTelemetryStreamCommand}" />
+                                        <Button Content="Stop Telemetry Stream"
+                                                Style="{StaticResource GhostButtonStyle}"
+                                                Command="{x:Bind ClusterViewModel.StopTelemetryStreamCommand}" />
+                                        <TextBlock Text="{x:Bind ClusterViewModel.StatusText, Mode=OneWay}"
+                                                   FontSize="12"
+                                                   Foreground="{StaticResource TextMutedBrush}"
+                                                   VerticalAlignment="Center"
+                                                   Margin="8,0,0,0" />
+                                        <TextBlock Text="{x:Bind ClusterViewModel.LastUpdatedText, Mode=OneWay}"
+                                                   FontSize="11"
+                                                   Foreground="{StaticResource TextFaintBrush}"
+                                                   VerticalAlignment="Center" />
+                                    </StackPanel>
                                 </StackPanel>
-                            </DataTemplate>
-                        </ListView.ItemTemplate>
-                    </ListView>
+                            </Border>
 
-                    <TextBlock Text="Sessions" Style="{ThemeResource SubtitleTextBlockStyle}" />
-                    <ListView ItemsSource="{x:Bind ClusterViewModel.Sessions, Mode=OneWay}">
-                        <ListView.ItemTemplate>
-                            <DataTemplate x:DataType="models:ExecutionSummaryDto">
-                                <StackPanel Orientation="Horizontal" Spacing="16" Padding="4">
-                                    <TextBlock Text="{x:Bind SessionId}" FontWeight="SemiBold" />
-                                    <TextBlock Text="{x:Bind ModelId}" />
-                                    <TextBlock Text="{x:Bind Status}" />
-                                    <TextBlock Text="{x:Bind TokensPerSecond}" />
+                            <StackPanel Spacing="8">
+                                <TextBlock Text="WORKERS" Style="{StaticResource SectionHeaderStyle}" />
+                                <Border Style="{StaticResource CardStyle}" Padding="0">
+                                    <Grid ColumnSpacing="0">
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                        </Grid.RowDefinitions>
+                                        <Grid Grid.Row="0"
+                                              Padding="14,10"
+                                              Background="{StaticResource ElevatedBrush}"
+                                              ColumnDefinitions="160,*,120,120">
+                                            <TextBlock Text="ID" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" />
+                                            <TextBlock Grid.Column="1" Text="HOST / BACKEND" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" />
+                                            <TextBlock Grid.Column="2" Text="STATE" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" />
+                                            <TextBlock Grid.Column="3" Text="ACTIVE SESSIONS" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" />
+                                        </Grid>
+                                        <ListView Grid.Row="1"
+                                                  ItemsSource="{x:Bind ClusterViewModel.Workers, Mode=OneWay}"
+                                                  SelectionMode="None"
+                                                  Background="Transparent"
+                                                  BorderThickness="0">
+                                            <ListView.ItemTemplate>
+                                                <DataTemplate x:DataType="models:WorkerSnapshot">
+                                                    <Grid Padding="14,10" ColumnDefinitions="160,*,120,120">
+                                                        <TextBlock Text="{x:Bind WorkerId}"
+                                                                   FontSize="13"
+                                                                   FontWeight="SemiBold"
+                                                                   Foreground="{StaticResource TextPrimaryBrush}" />
+                                                        <StackPanel Grid.Column="1" Spacing="2">
+                                                            <TextBlock Text="{x:Bind Hostname}" FontSize="13" Foreground="{StaticResource TextPrimaryBrush}" />
+                                                            <TextBlock Text="{x:Bind ComputeBackend}" FontSize="11" Foreground="{StaticResource TextMutedBrush}" />
+                                                        </StackPanel>
+                                                        <TextBlock Grid.Column="2" Text="{x:Bind State}" FontSize="12" Foreground="{StaticResource AccentBrush}" />
+                                                        <TextBlock Grid.Column="3" Text="{x:Bind ActiveSessions}" FontSize="13" Foreground="{StaticResource TextPrimaryBrush}" />
+                                                    </Grid>
+                                                </DataTemplate>
+                                            </ListView.ItemTemplate>
+                                        </ListView>
+                                    </Grid>
+                                </Border>
+                            </StackPanel>
+
+                            <StackPanel Spacing="8">
+                                <TextBlock Text="SESSIONS" Style="{StaticResource SectionHeaderStyle}" />
+                                <Border Style="{StaticResource CardStyle}" Padding="0">
+                                    <Grid>
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                        </Grid.RowDefinitions>
+                                        <Grid Grid.Row="0"
+                                              Padding="14,10"
+                                              Background="{StaticResource ElevatedBrush}"
+                                              ColumnDefinitions="150,*,110,110,90">
+                                            <TextBlock Text="SESSION" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" />
+                                            <TextBlock Grid.Column="1" Text="MODEL" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" />
+                                            <TextBlock Grid.Column="2" Text="STATUS" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" />
+                                            <TextBlock Grid.Column="3" Text="TOKENS/S" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" />
+                                            <TextBlock Grid.Column="4" Text="GENERATED" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" />
+                                        </Grid>
+                                        <ListView Grid.Row="1"
+                                                  ItemsSource="{x:Bind ClusterViewModel.Sessions, Mode=OneWay}"
+                                                  SelectionMode="None"
+                                                  Background="Transparent"
+                                                  BorderThickness="0">
+                                            <ListView.ItemTemplate>
+                                                <DataTemplate x:DataType="models:ExecutionSummaryDto">
+                                                    <Grid Padding="14,10" ColumnDefinitions="150,*,110,110,90">
+                                                        <TextBlock Text="{x:Bind SessionId}"
+                                                                   FontSize="12"
+                                                                   Foreground="{StaticResource TextPrimaryBrush}"
+                                                                   TextTrimming="CharacterEllipsis" />
+                                                        <TextBlock Grid.Column="1" Text="{x:Bind ModelId}" FontSize="12" Foreground="{StaticResource TextMutedBrush}" />
+                                                        <TextBlock Grid.Column="2" Text="{x:Bind Status}" FontSize="12" Foreground="{StaticResource AccentBrush}" />
+                                                        <TextBlock Grid.Column="3" Text="{x:Bind TokensPerSecond}" FontSize="12" Foreground="{StaticResource TextPrimaryBrush}" />
+                                                        <TextBlock Grid.Column="4" Text="{x:Bind GeneratedTokens}" FontSize="12" Foreground="{StaticResource TextPrimaryBrush}" />
+                                                    </Grid>
+                                                </DataTemplate>
+                                            </ListView.ItemTemplate>
+                                        </ListView>
+                                    </Grid>
+                                </Border>
+                            </StackPanel>
+
+                            <StackPanel Spacing="8">
+                                <TextBlock Text="TELEMETRY" Style="{StaticResource SectionHeaderStyle}" />
+                                <Border Style="{StaticResource CardStyle}" Padding="0">
+                                    <Grid>
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
+                                        </Grid.RowDefinitions>
+                                        <Grid Grid.Row="0"
+                                              Padding="14,10"
+                                              Background="{StaticResource ElevatedBrush}"
+                                              ColumnDefinitions="150,90,90,110">
+                                            <TextBlock Text="CAPTURED" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" />
+                                            <TextBlock Grid.Column="1" Text="WORKERS" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" />
+                                            <TextBlock Grid.Column="2" Text="ACTIVE" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" />
+                                            <TextBlock Grid.Column="3" Text="AVG GPU %" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextMutedBrush}" />
+                                        </Grid>
+                                        <ListView Grid.Row="1"
+                                                  ItemsSource="{x:Bind ClusterViewModel.TelemetryEvents, Mode=OneWay}"
+                                                  SelectionMode="None"
+                                                  Background="Transparent"
+                                                  BorderThickness="0">
+                                            <ListView.ItemTemplate>
+                                                <DataTemplate x:DataType="models:ClusterTelemetrySnapshot">
+                                                    <Grid Padding="14,10" ColumnDefinitions="150,90,90,110">
+                                                        <TextBlock Text="{x:Bind CapturedAtUtc}" FontSize="12" Foreground="{StaticResource TextPrimaryBrush}" />
+                                                        <TextBlock Grid.Column="1" Text="{x:Bind TotalWorkers}" FontSize="12" Foreground="{StaticResource TextPrimaryBrush}" />
+                                                        <TextBlock Grid.Column="2" Text="{x:Bind ActiveSessions}" FontSize="12" Foreground="{StaticResource TextPrimaryBrush}" />
+                                                        <TextBlock Grid.Column="3" Text="{x:Bind AverageGpuUtilizationPct}" FontSize="12" Foreground="{StaticResource TextPrimaryBrush}" />
+                                                    </Grid>
+                                                </DataTemplate>
+                                            </ListView.ItemTemplate>
+                                        </ListView>
+                                    </Grid>
+                                </Border>
+                            </StackPanel>
+                        </StackPanel>
+                    </ScrollViewer>
+
+                    <!-- Settings -->
+                    <ScrollViewer x:Name="SettingsPanel"
+                                  Visibility="Collapsed"
+                                  VerticalScrollBarVisibility="Auto"
+                                  Padding="32,16,32,24">
+                        <StackPanel Spacing="18" MaxWidth="720" HorizontalAlignment="Stretch">
+                            <StackPanel Spacing="4">
+                                <TextBlock Text="Settings &amp; Worker Agent"
+                                           FontSize="24"
+                                           FontWeight="SemiBold"
+                                           Foreground="{StaticResource TextPrimaryBrush}" />
+                                <TextBlock Text="Coordinator connection, defaults, and local worker agent."
+                                           FontSize="13"
+                                           Foreground="{StaticResource TextMutedBrush}" />
+                            </StackPanel>
+
+                            <Border Style="{StaticResource CardStyle}">
+                                <StackPanel Spacing="12">
+                                    <TextBlock Text="CONNECTION" Style="{StaticResource SectionHeaderStyle}" />
+                                    <TextBox Header="Coordinator Base URL"
+                                             CornerRadius="8"
+                                             Background="{StaticResource SurfaceBrush}"
+                                             Text="{x:Bind SettingsViewModel.CoordinatorUrl, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                    <TextBox Header="Default Model ID"
+                                             CornerRadius="8"
+                                             Background="{StaticResource SurfaceBrush}"
+                                             Text="{x:Bind SettingsViewModel.DefaultModelId, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
                                 </StackPanel>
-                            </DataTemplate>
-                        </ListView.ItemTemplate>
-                    </ListView>
+                            </Border>
 
-                    <TextBlock Text="Telemetry Events" Style="{ThemeResource SubtitleTextBlockStyle}" />
-                    <ListView ItemsSource="{x:Bind ClusterViewModel.TelemetryEvents, Mode=OneWay}">
-                        <ListView.ItemTemplate>
-                            <DataTemplate x:DataType="models:ClusterTelemetrySnapshot">
-                                <StackPanel Orientation="Horizontal" Spacing="16" Padding="4">
-                                    <TextBlock Text="{x:Bind CapturedAtUtc}" />
-                                    <TextBlock Text="{x:Bind TotalWorkers}" />
-                                    <TextBlock Text="{x:Bind ActiveSessions}" />
-                                    <TextBlock Text="{x:Bind AverageGpuUtilizationPct}" />
+                            <Border Style="{StaticResource CardStyle}">
+                                <StackPanel Spacing="12">
+                                    <TextBlock Text="DEFAULTS" Style="{StaticResource SectionHeaderStyle}" />
+                                    <Grid ColumnSpacing="12">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="*" />
+                                            <ColumnDefinition Width="*" />
+                                        </Grid.ColumnDefinitions>
+                                        <NumberBox Header="Default Max Tokens"
+                                                   Minimum="1"
+                                                   Maximum="32768"
+                                                   SpinButtonPlacementMode="Compact"
+                                                   CornerRadius="8"
+                                                   Background="{StaticResource SurfaceBrush}"
+                                                   Value="{x:Bind DefaultMaxTokensValue, Mode=TwoWay}" />
+                                        <NumberBox Grid.Column="1"
+                                                   Header="Default Temperature"
+                                                   Minimum="0"
+                                                   Maximum="2"
+                                                   SmallChange="0.1"
+                                                   SpinButtonPlacementMode="Compact"
+                                                   CornerRadius="8"
+                                                   Background="{StaticResource SurfaceBrush}"
+                                                   Value="{x:Bind DefaultTemperatureValue, Mode=TwoWay}" />
+                                    </Grid>
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Button Content="Save Settings"
+                                                Style="{StaticResource PrimaryButtonStyle}"
+                                                Command="{x:Bind SettingsViewModel.SaveCommand}" />
+                                        <Button Content="Load Settings"
+                                                Style="{StaticResource GhostButtonStyle}"
+                                                Command="{x:Bind SettingsViewModel.LoadCommand}" />
+                                        <TextBlock Text="{x:Bind SettingsViewModel.StatusMessage, Mode=OneWay}"
+                                                   FontSize="12"
+                                                   Foreground="{StaticResource TextMutedBrush}"
+                                                   VerticalAlignment="Center" />
+                                    </StackPanel>
                                 </StackPanel>
-                            </DataTemplate>
-                        </ListView.ItemTemplate>
-                    </ListView>
-                </StackPanel>
-            </ScrollViewer>
+                            </Border>
 
-            <!-- Settings & Local Worker Tab -->
-            <ScrollViewer x:Name="SettingsPanel" Visibility="Collapsed">
-                <StackPanel Spacing="16">
-                    <TextBlock Text="Settings &amp; Local Worker Agent" Style="{ThemeResource TitleTextBlockStyle}" />
-
-                    <TextBox
-                        Header="Coordinator Base URL"
-                        Text="{x:Bind SettingsViewModel.CoordinatorUrl, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-
-                    <TextBox
-                        Header="Default Model ID"
-                        Text="{x:Bind SettingsViewModel.DefaultModelId, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-
-                    <Grid ColumnSpacing="12">
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="*" />
-                        </Grid.ColumnDefinitions>
-
-                        <NumberBox
-                            Grid.Column="0"
-                            Header="Default Max Tokens"
-                            Minimum="1"
-                            Maximum="32768"
-                            SpinButtonPlacementMode="Compact"
-                            Value="{x:Bind DefaultMaxTokensValue, Mode=TwoWay}" />
-
-                        <NumberBox
-                            Grid.Column="1"
-                            Header="Default Temperature"
-                            Minimum="0"
-                            Maximum="2"
-                            SmallChange="0.1"
-                            SpinButtonPlacementMode="Compact"
-                            Value="{x:Bind DefaultTemperatureValue, Mode=TwoWay}" />
-                    </Grid>
-
-                    <StackPanel Orientation="Horizontal" Spacing="12">
-                        <Button
-                            Content="Save Settings"
-                            Style="{ThemeResource AccentButtonStyle}"
-                            Command="{x:Bind SettingsViewModel.SaveCommand}" />
-                        <Button
-                            Content="Load Settings"
-                            Command="{x:Bind SettingsViewModel.LoadCommand}" />
-                        <TextBlock
-                            VerticalAlignment="Center"
-                            Text="{x:Bind SettingsViewModel.StatusMessage, Mode=OneWay}" />
-                    </StackPanel>
-
-                    <TextBlock Text="Local Worker Agent" Style="{ThemeResource SubtitleTextBlockStyle}" />
-                    <StackPanel Orientation="Horizontal" Spacing="12">
-                        <Button
-                            Content="Start Worker Agent"
-                            Command="{x:Bind SettingsViewModel.StartAgentCommand}" />
-                        <Button
-                            Content="Stop Worker Agent"
-                            Command="{x:Bind SettingsViewModel.StopAgentCommand}" />
-                        <TextBlock
-                            VerticalAlignment="Center"
-                            Text="{x:Bind SettingsViewModel.AgentStatusText, Mode=OneWay}" />
-                        <TextBlock
-                            VerticalAlignment="Center"
-                            Text="{x:Bind SettingsViewModel.AgentHeartbeatCount, Mode=OneWay}" />
-                    </StackPanel>
-                </StackPanel>
-            </ScrollViewer>
+                            <Border Style="{StaticResource CardStyle}">
+                                <StackPanel Spacing="12">
+                                    <TextBlock Text="LOCAL WORKER AGENT" Style="{StaticResource SectionHeaderStyle}" />
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Button Content="Start Worker Agent"
+                                                Style="{StaticResource GhostButtonStyle}"
+                                                Command="{x:Bind SettingsViewModel.StartAgentCommand}" />
+                                        <Button Content="Stop Worker Agent"
+                                                Style="{StaticResource GhostButtonStyle}"
+                                                Command="{x:Bind SettingsViewModel.StopAgentCommand}" />
+                                    </StackPanel>
+                                    <StackPanel Orientation="Horizontal" Spacing="8">
+                                        <Border Width="8" Height="8" CornerRadius="4" Background="{StaticResource AccentBrush}" />
+                                        <TextBlock Text="{x:Bind SettingsViewModel.AgentStatusText, Mode=OneWay}"
+                                                   FontSize="12"
+                                                   Foreground="{StaticResource TextMutedBrush}" />
+                                        <TextBlock Text="{x:Bind SettingsViewModel.AgentHeartbeatCount, Mode=OneWay}"
+                                                   FontSize="12"
+                                                   Foreground="{StaticResource TextFaintBrush}" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </Border>
+                        </StackPanel>
+                    </ScrollViewer>
+                </Grid>
+            </Grid>
         </Grid>
-    </NavigationView>
+    </Grid>
 </Window>
