@@ -6,6 +6,15 @@ import com.gpumesh.control.JobOrchestrator.SessionSummaryView;
 import com.gpumesh.control.JobOrchestrator.TokenChunkPayload;
 import com.gpumesh.control.JobOrchestrator.WorkerFailureReport;
 import com.gpumesh.control.JobOrchestrator.WorkerView;
+import com.gpumesh.control.NodeManager;
+import com.gpumesh.control.NodeManager.CachedArtifact;
+import com.gpumesh.control.NodeManager.EnrollmentTokenResult;
+import com.gpumesh.control.NodeManager.NodeCapabilities;
+import com.gpumesh.control.NodeManager.NodeStateTransition;
+import com.gpumesh.control.NodeManager.NodeView;
+import com.gpumesh.control.NodeManager.ProtocolVersions;
+import com.gpumesh.control.NodeManager.ResourceSnapshot;
+import com.gpumesh.control.NodeManager.WorkerStatus;
 import com.gpumesh.model.DomainTypes.ExecutionSummary;
 import com.gpumesh.model.DomainTypes.FinishReason;
 import com.gpumesh.model.DomainTypes.SamplingConfig;
@@ -14,6 +23,8 @@ import com.gpumesh.model.DomainTypes.StopConfig;
 import com.gpumesh.model.DomainTypes.WorkerMetrics;
 import com.gpumesh.model.DomainTypes.WorkerSnapshot;
 import com.gpumesh.model.DomainTypes.WorkerState;
+import com.gpumesh.model.ModelCatalogRegistry;
+import com.gpumesh.model.ModelCatalogRegistry.ModelCatalogEntry;
 import com.gpumesh.scheduler.PipelineScheduler.InsufficientVramException;
 import com.gpumesh.security.ControlPlaneAuth;
 import com.gpumesh.security.ControlPlaneAuth.AuthConfig;
@@ -66,17 +77,50 @@ public final class CoordinatorHttpServer {
     private static final int DEFAULT_P2P_PORT = 5000;
     private static final long DEFAULT_SWEEP_MAX_AGE_MS = 15_000L;
 
+    /** Callback used by {@code POST /api/v1/nodes/enrollment-tokens} to mint one-time join codes. */
+    @FunctionalInterface
+    public interface EnrollmentTokenIssuer {
+        JoinCodePayload issue();
+    }
+
+    /** Bootstrap join-code payload returned by {@code POST /api/v1/nodes/enrollment-tokens} (§14.2). */
+    public record JoinCodePayload(
+            String coordinatorAddress,
+            String token,
+            String caFingerprintSha256,
+            Instant expiresAt
+    ) {
+        public JoinCodePayload {
+            if (coordinatorAddress == null || coordinatorAddress.isBlank()) {
+                throw new IllegalArgumentException("coordinatorAddress must not be null or blank");
+            }
+            if (token == null || token.isBlank()) {
+                throw new IllegalArgumentException("token must not be null or blank");
+            }
+            if (caFingerprintSha256 == null || caFingerprintSha256.isBlank()) {
+                throw new IllegalArgumentException("caFingerprintSha256 must not be null or blank");
+            }
+            Objects.requireNonNull(expiresAt, "expiresAt must not be null");
+        }
+    }
+
     private final JobOrchestrator orchestrator;
     private final String bindHost;
     private final int requestedPort;
     private final AuthConfig authConfig;
     private final AtomicBoolean running = new AtomicBoolean(false);
 
+    private volatile ModelCatalogRegistry modelCatalog;
+    private volatile NodeManager nodeManager;
+    private volatile EnrollmentTokenIssuer enrollmentTokenIssuer;
+    private volatile boolean useNodeManagerEnrollmentFallback;
+    private final java.util.concurrent.ConcurrentHashMap<String, String> modelManifests = new java.util.concurrent.ConcurrentHashMap<>();
+
     private volatile HttpServer server;
     private volatile ExecutorService executor;
 
     public CoordinatorHttpServer(JobOrchestrator orchestrator, String bindHost, int port) {
-        this(orchestrator, bindHost, port, null);
+        this(orchestrator, bindHost, port, null, null, null, null, false);
     }
 
     public CoordinatorHttpServer(
@@ -84,6 +128,30 @@ public final class CoordinatorHttpServer {
             String bindHost,
             int port,
             AuthConfig authConfig
+    ) {
+        this(orchestrator, bindHost, port, authConfig, null, null, null, false);
+    }
+
+    public CoordinatorHttpServer(
+            JobOrchestrator orchestrator,
+            String bindHost,
+            int port,
+            AuthConfig authConfig,
+            ModelCatalogRegistry modelCatalog,
+            NodeManager nodeManager
+    ) {
+        this(orchestrator, bindHost, port, authConfig, modelCatalog, nodeManager, null, true);
+    }
+
+    private CoordinatorHttpServer(
+            JobOrchestrator orchestrator,
+            String bindHost,
+            int port,
+            AuthConfig authConfig,
+            ModelCatalogRegistry modelCatalog,
+            NodeManager nodeManager,
+            EnrollmentTokenIssuer enrollmentTokenIssuer,
+            boolean useNodeManagerEnrollmentFallback
     ) {
         this.orchestrator = Objects.requireNonNull(orchestrator, "orchestrator must not be null");
         if (bindHost == null || bindHost.isBlank()) {
@@ -95,10 +163,22 @@ public final class CoordinatorHttpServer {
         this.bindHost = bindHost;
         this.requestedPort = port;
         this.authConfig = authConfig != null ? authConfig : AuthConfig.disabled();
+        this.modelCatalog = modelCatalog != null ? modelCatalog : new ModelCatalogRegistry();
+        this.nodeManager = nodeManager != null ? nodeManager : new NodeManager();
+        this.enrollmentTokenIssuer = enrollmentTokenIssuer;
+        this.useNodeManagerEnrollmentFallback = useNodeManagerEnrollmentFallback;
     }
 
     public JobOrchestrator orchestrator() {
         return orchestrator;
+    }
+
+    public ModelCatalogRegistry modelCatalog() {
+        return modelCatalog;
+    }
+
+    public NodeManager nodeManager() {
+        return nodeManager;
     }
 
     public synchronized void start() throws IOException {
@@ -291,11 +371,104 @@ public final class CoordinatorHttpServer {
                 return;
             }
 
+            if ("/api/v1/models".equals(path)) {
+                if ("GET".equals(method)) {
+                    handleListModels(exchange);
+                    return;
+                }
+                if ("POST".equals(method)) {
+                    handleRegisterModel(exchange);
+                    return;
+                }
+                sendMethodNotAllowed(exchange, "GET, POST");
+                return;
+            }
+
+            String manifestModelId = matchSingleSegment(path, "/api/v1/models/", "/manifest");
+            if (manifestModelId != null) {
+                if (!"GET".equals(method)) {
+                    sendMethodNotAllowed(exchange, "GET");
+                    return;
+                }
+                handleGetModelManifest(exchange, manifestModelId);
+                return;
+            }
+
+            String modelId = matchSingleSegment(path, "/api/v1/models/", "");
+            if (modelId != null) {
+                if (!"GET".equals(method)) {
+                    sendMethodNotAllowed(exchange, "GET");
+                    return;
+                }
+                handleGetModel(exchange, modelId);
+                return;
+            }
+
+            if ("/api/v1/nodes".equals(path)) {
+                if (!"GET".equals(method)) {
+                    sendMethodNotAllowed(exchange, "GET");
+                    return;
+                }
+                handleListNodes(exchange);
+                return;
+            }
+
+            if ("/api/v1/nodes/enrollment-tokens".equals(path)) {
+                if (!"POST".equals(method)) {
+                    sendMethodNotAllowed(exchange, "POST");
+                    return;
+                }
+                handleCreateEnrollmentToken(exchange);
+                return;
+            }
+
+            String drainNodeId = matchSingleSegment(path, "/api/v1/nodes/", "/drain");
+            if (drainNodeId != null) {
+                if (!"POST".equals(method)) {
+                    sendMethodNotAllowed(exchange, "POST");
+                    return;
+                }
+                handleDrainNode(exchange, drainNodeId);
+                return;
+            }
+
+            String resumeNodeId = matchSingleSegment(path, "/api/v1/nodes/", "/resume");
+            if (resumeNodeId != null) {
+                if (!"POST".equals(method)) {
+                    sendMethodNotAllowed(exchange, "POST");
+                    return;
+                }
+                handleResumeNode(exchange, resumeNodeId);
+                return;
+            }
+
+            String revokeNodeId = matchSingleSegment(path, "/api/v1/nodes/", "/revoke");
+            if (revokeNodeId != null) {
+                if (!"POST".equals(method)) {
+                    sendMethodNotAllowed(exchange, "POST");
+                    return;
+                }
+                handleRevokeNode(exchange, revokeNodeId);
+                return;
+            }
+
+            String nodeId = matchSingleSegment(path, "/api/v1/nodes/", "");
+            if (nodeId != null) {
+                if (!"GET".equals(method)) {
+                    sendMethodNotAllowed(exchange, "GET");
+                    return;
+                }
+                handleGetNode(exchange, nodeId);
+                return;
+            }
+
             sendError(exchange, 404, "NOT_FOUND", "Unknown path: " + path);
         } catch (InsufficientVramException ex) {
             sendError(exchange, 503, "INSUFFICIENT_VRAM", ex.getMessage());
         } catch (NoSuchElementException ex) {
             sendError(exchange, 404, "NOT_FOUND", ex.getMessage());
+        } catch (IllegalStateException ex) {
+            sendError(exchange, 409, "CONFLICT", ex.getMessage());
         } catch (IllegalArgumentException | JsonParseException ex) {
             sendError(exchange, 400, "BAD_REQUEST", ex.getMessage());
         } catch (Exception ex) {
@@ -546,6 +719,411 @@ public final class CoordinatorHttpServer {
         JsonWriter w = new JsonWriter();
         writeSessionSummaryJson(w, summaryOpt.get());
         sendJson(exchange, 200, w.toString());
+    }
+
+    private void handleListModels(HttpExchange exchange) throws IOException {
+        JsonWriter w = new JsonWriter();
+        w.beginObject().fieldRaw("models", serializeModelsArray(modelCatalog.list())).endObject();
+        sendJson(exchange, 200, w.toString());
+    }
+
+    private void handleRegisterModel(HttpExchange exchange) throws IOException {
+        Map<String, Object> body = requireJsonObject(readBodyUtf8(exchange));
+        String modelId = requireString(body, "modelId");
+
+        String modelVersion = optionalString(body, "modelVersion");
+        if (modelVersion == null || modelVersion.isBlank()) {
+            modelVersion = optionalString(body, "version");
+        }
+        if (modelVersion == null || modelVersion.isBlank()) {
+            modelVersion = "1.0.0";
+        }
+
+        String architecture = optionalString(body, "architecture");
+        if (architecture == null) {
+            architecture = "llama";
+        } else if (architecture.isBlank()) {
+            throw new IllegalArgumentException("Field 'architecture' must not be blank");
+        }
+
+        int numLayers = body.containsKey("numLayers")
+                ? requireInt(body, "numLayers")
+                : requireInt(body, "totalLayers");
+        boolean tiedEmbeddings = optionalBoolean(body, "tiedEmbeddings", false);
+        long sizeBytes = optionalLong(body, "sizeBytes", 0L);
+
+        String manifestJson = extractManifestJson(body);
+        String manifestSha256 = optionalString(body, "manifestSha256");
+        if (manifestSha256 == null || manifestSha256.isBlank()) {
+            manifestSha256 = "0".repeat(64);
+        }
+        String runtimeMode = optionalString(body, "runtimeMode");
+        if (runtimeMode == null || runtimeMode.isBlank()) {
+            runtimeMode = "V2_DAEMON";
+        }
+        Instant registeredAt = optionalInstant(body, "registeredAt");
+        if (registeredAt == null) {
+            registeredAt = Instant.now();
+        }
+
+        ModelCatalogEntry entry = modelCatalog.register(new ModelCatalogEntry(
+                modelId,
+                architecture,
+                modelVersion,
+                numLayers,
+                tiedEmbeddings,
+                sizeBytes,
+                manifestSha256,
+                runtimeMode,
+                registeredAt));
+        if (manifestJson != null && !manifestJson.isBlank()) {
+            modelManifests.put(modelId, manifestJson);
+        }
+
+        JsonWriter w = new JsonWriter();
+        writeModelJson(w, entry);
+        sendJson(exchange, 201, w.toString());
+    }
+
+    private void handleGetModel(HttpExchange exchange, String modelId) throws IOException {
+        ModelCatalogEntry entry = modelCatalog.get(modelId)
+                .orElseThrow(() -> new NoSuchElementException("Unknown model: " + modelId));
+        JsonWriter w = new JsonWriter();
+        writeModelJson(w, entry);
+        sendJson(exchange, 200, w.toString());
+    }
+
+    private void handleGetModelManifest(HttpExchange exchange, String modelId) throws IOException {
+        String manifestJson = modelManifests.get(modelId);
+        if (manifestJson == null) {
+            throw new NoSuchElementException("Manifest not found for model: " + modelId);
+        }
+        sendJson(exchange, 200, manifestJson);
+    }
+
+    private void handleListNodes(HttpExchange exchange) throws IOException {
+        List<NodeView> views = nodeManager.listNodes();
+        JsonWriter w = new JsonWriter();
+        w.beginObject().fieldRaw("nodes", serializeNodesArray(views)).endObject();
+        sendJson(exchange, 200, w.toString());
+    }
+
+    private void handleGetNode(HttpExchange exchange, String nodeId) throws IOException {
+        NodeView view = nodeManager.requireNodeView(nodeId);
+        List<NodeStateTransition> transitions = nodeManager.getTransitions(nodeId);
+        JsonWriter w = new JsonWriter();
+        writeNodeJson(w, view, transitions);
+        sendJson(exchange, 200, w.toString());
+    }
+
+    private void handleCreateEnrollmentToken(HttpExchange exchange) throws IOException {
+        EnrollmentTokenIssuer issuer = this.enrollmentTokenIssuer;
+        if (issuer != null) {
+            JoinCodePayload payload = issuer.issue();
+            JsonWriter w = new JsonWriter();
+            w.beginObject()
+                    .field("coordinatorAddress", payload.coordinatorAddress())
+                    .field("token", payload.token())
+                    .field("caFingerprintSha256", payload.caFingerprintSha256())
+                    .field("expiresAt", payload.expiresAt().toString())
+                    .endObject();
+            sendJson(exchange, 201, w.toString());
+            return;
+        }
+        if (useNodeManagerEnrollmentFallback) {
+            String raw = readBodyUtf8(exchange);
+            Map<String, Object> body = raw.isBlank() ? Map.of() : requireJsonObject(raw);
+            String createdBy = optionalString(body, "createdBy");
+            long ttlSeconds = optionalLong(body, "ttlSeconds", NodeManager.DEFAULT_ENROLLMENT_TTL.toSeconds());
+            EnrollmentTokenResult issued = nodeManager.createEnrollmentToken(createdBy, Duration.ofSeconds(ttlSeconds));
+            JsonWriter w = new JsonWriter();
+            w.beginObject()
+                    .field("tokenId", issued.tokenId())
+                    .field("secret", issued.rawSecret())
+                    .field("createdBy", issued.createdBy())
+                    .field("createdAtUtc", issued.createdAt().toString())
+                    .field("expiresAtUtc", issued.expiresAt().toString())
+                    .endObject();
+            sendJson(exchange, 201, w.toString());
+            return;
+        }
+        sendError(exchange, 501, "NOT_IMPLEMENTED", "Enrollment token issuer is not configured");
+    }
+
+    private void handleDrainNode(HttpExchange exchange, String nodeId) throws IOException {
+        String raw = readBodyUtf8(exchange);
+        Map<String, Object> body = raw.isBlank() ? Map.of() : requireJsonObject(raw);
+        int deadlineSeconds = optionalInt(body, "deadlineSeconds", 120);
+        boolean force = optionalBoolean(body, "force", false);
+        NodeView updated = nodeManager.drainNode(nodeId, deadlineSeconds, force);
+        JsonWriter w = new JsonWriter();
+        writeNodeJson(w, updated, null);
+        sendJson(exchange, 202, w.toString());
+    }
+
+    private void handleResumeNode(HttpExchange exchange, String nodeId) throws IOException {
+        NodeView updated = nodeManager.resumeNode(nodeId);
+        JsonWriter w = new JsonWriter();
+        writeNodeJson(w, updated, null);
+        sendJson(exchange, 200, w.toString());
+    }
+
+    private void handleRevokeNode(HttpExchange exchange, String nodeId) throws IOException {
+        NodeView updated = nodeManager.revokeNode(nodeId);
+        JsonWriter w = new JsonWriter();
+        writeNodeJson(w, updated, null);
+        sendJson(exchange, 200, w.toString());
+    }
+
+    private static String serializeModelsArray(List<ModelCatalogEntry> entries) {
+        JsonWriter w = new JsonWriter();
+        w.beginArray();
+        for (ModelCatalogEntry entry : entries) {
+            writeModelJson(w, entry);
+        }
+        w.endArray();
+        return w.toString();
+    }
+
+    private static void writeModelJson(JsonWriter w, ModelCatalogEntry entry) {
+        w.beginObject()
+                .field("modelId", entry.modelId())
+                .field("modelVersion", entry.version())
+                .field("version", entry.version())
+                .field("architecture", entry.architecture())
+                .field("numLayers", entry.totalLayers())
+                .field("totalLayers", entry.totalLayers())
+                .field("tiedEmbeddings", entry.tiedEmbeddings())
+                .field("sizeBytes", entry.sizeBytes())
+                .field("manifestSha256", entry.manifestSha256())
+                .field("runtimeMode", entry.runtimeMode())
+                .field("registeredAt", entry.registeredAt().toString())
+                .field("registeredAtUtc", entry.registeredAt().toString())
+                .endObject();
+    }
+
+    private static String serializeNodesArray(List<NodeView> nodes) {
+        JsonWriter w = new JsonWriter();
+        w.beginArray();
+        for (NodeView view : nodes) {
+            writeNodeJson(w, view, null);
+        }
+        w.endArray();
+        return w.toString();
+    }
+
+    private static void writeNodeJson(JsonWriter w, NodeView view, List<NodeStateTransition> transitions) {
+        w.beginObject()
+                .field("nodeId", view.nodeId())
+                .field("name", view.nodeName())
+                .field("nodeName", view.nodeName())
+                .field("platform", view.platform())
+                .field("state", view.state().name())
+                .field("transientState", view.transientState().name())
+                .field("schedulable", view.isSchedulable())
+                .field("revoked", view.certificateRevoked())
+                .field("certificateRevoked", view.certificateRevoked())
+                .field("quarantined", view.quarantined())
+                .field("enrolledAt", view.enrolledAt().toString())
+                .field("enrolledAtUtc", view.enrolledAt().toString())
+                .field("stateChangedAt", view.stateChangedAt().toString())
+                .field("stateChangedAtUtc", view.stateChangedAt().toString())
+                .fieldNullable("lastHeartbeatAt", view.lastHeartbeat() == null ? null : view.lastHeartbeat().toString())
+                .fieldNullable("lastHeartbeatUtc", view.lastHeartbeat() == null ? null : view.lastHeartbeat().toString())
+                .field("lastHeartbeatSeq", view.lastHeartbeatSeq())
+                .field("consecutiveGoodHeartbeats", view.consecutiveGoodHeartbeats())
+                .field("drainDeadlineSeconds", view.drainDeadlineSeconds())
+                .field("drainForce", view.drainForce())
+                .fieldRaw("capabilities", serializeCapabilities(view.capabilities()))
+                .fieldRaw("protocolVersions", serializeProtocolVersions(view.protocolVersions()))
+                .fieldRaw("cachedArtifacts", serializeCachedArtifacts(view.cachedArtifacts()))
+                .fieldRaw("latestResources", serializeResources(view.latestResources()))
+                .fieldRaw("workers", serializeWorkerStatuses(view.workerStatuses()));
+        if (transitions != null) {
+            w.fieldRaw("stateTransitions", serializeStateTransitions(transitions));
+        }
+        w.endObject();
+    }
+
+    private static String serializeCapabilities(NodeCapabilities caps) {
+        if (caps == null) {
+            return "null";
+        }
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .fieldNullable("os", caps.os())
+                .fieldNullable("arch", caps.arch())
+                .field("cpuCores", caps.cpuCores())
+                .field("ramTotalBytes", caps.ramTotalBytes())
+                .field("ramAvailableBytes", caps.ramAvailableBytes())
+                .fieldNullable("gpuName", caps.gpuName())
+                .fieldNullable("gpuVendor", caps.gpuVendor())
+                .fieldNullable("computeBackend", caps.computeBackend())
+                .field("vramTotalBytes", caps.vramTotalBytes())
+                .field("vramAvailableBytes", caps.vramAvailableBytes())
+                .field("networkBandwidthBps", caps.networkBandwidthBps())
+                .field("diskCacheTotalBytes", caps.diskCacheTotalBytes())
+                .field("diskCacheAvailableBytes", caps.diskCacheAvailableBytes())
+                .fieldRaw("supportedDataTypes", serializeStringArray(caps.supportedDataTypes()))
+                .field("maxConcurrentSessions", caps.maxConcurrentSessions())
+                .endObject();
+        return w.toString();
+    }
+
+    private static String serializeProtocolVersions(ProtocolVersions v) {
+        if (v == null) {
+            return "null";
+        }
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .fieldNullable("daemonVersion", v.daemonVersion())
+                .fieldNullable("engineVersion", v.engineVersion())
+                .fieldNullable("llamaCppCommit", v.llamaCppCommit())
+                .field("ipcVersion", v.ipcVersion())
+                .field("controlVersion", v.controlVersion())
+                .field("gpmsVersion", v.gpmsVersion())
+                .endObject();
+        return w.toString();
+    }
+
+    private static String serializeCachedArtifacts(List<CachedArtifact> artifacts) {
+        JsonWriter w = new JsonWriter();
+        w.beginArray();
+        for (CachedArtifact a : artifacts) {
+            JsonWriter layers = new JsonWriter();
+            layers.beginArray();
+            for (Integer layer : a.cachedLayers()) {
+                layers.intValue(layer);
+            }
+            layers.endArray();
+            w.beginObject()
+                    .field("modelId", a.modelId())
+                    .fieldNullable("modelVersion", a.modelVersion())
+                    .fieldNullable("manifestSha256", a.manifestSha256())
+                    .field("hasGlobalTensors", a.hasGlobalTensors())
+                    .fieldRaw("cachedLayers", layers.toString())
+                    .field("cacheBytesUsed", a.cacheBytesUsed())
+                    .endObject();
+        }
+        w.endArray();
+        return w.toString();
+    }
+
+    private static String serializeResources(ResourceSnapshot r) {
+        if (r == null) {
+            return "null";
+        }
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .field("cpuUtilizationPct", r.cpuUtilizationPct())
+                .field("ramUsedBytes", r.ramUsedBytes())
+                .field("gpuUtilizationPct", r.gpuUtilizationPct())
+                .field("vramUsedBytes", r.vramUsedBytes())
+                .field("gpuTemperatureC", r.gpuTemperatureC())
+                .field("networkTxBps", r.networkTxBps())
+                .field("networkRxBps", r.networkRxBps())
+                .endObject();
+        return w.toString();
+    }
+
+    private static String serializeWorkerStatuses(List<WorkerStatus> statuses) {
+        JsonWriter w = new JsonWriter();
+        w.beginArray();
+        for (WorkerStatus ws : statuses) {
+            w.beginObject()
+                    .field("workerId", ws.workerId())
+                    .fieldNullable("pipelineId", ws.pipelineId())
+                    .field("pipelineGenerationId", ws.pipelineGenerationId())
+                    .field("activeSessions", ws.activeSessions())
+                    .field("queueDepth", ws.queueDepth())
+                    .field("kvUsedBytes", ws.kvUsedBytes())
+                    .field("restartCount", ws.restartCount())
+                    .field("quarantined", ws.quarantined())
+                    .endObject();
+        }
+        w.endArray();
+        return w.toString();
+    }
+
+    private static String serializeStateTransitions(List<NodeStateTransition> transitions) {
+        JsonWriter w = new JsonWriter();
+        w.beginArray();
+        for (NodeStateTransition t : transitions) {
+            w.beginObject()
+                    .field("id", t.id())
+                    .field("nodeId", t.nodeId())
+                    .fieldNullable("fromState", t.fromState() == null ? null : t.fromState().name())
+                    .field("toState", t.toState().name())
+                    .fieldNullable("reason", t.reason())
+                    .field("at", t.at().toString())
+                    .endObject();
+        }
+        w.endArray();
+        return w.toString();
+    }
+
+    private static String extractManifestJson(Map<String, Object> body) {
+        Object rawJson = body.get("manifestJson");
+        if (rawJson instanceof String str) {
+            return str;
+        }
+        if (rawJson != null) {
+            throw new IllegalArgumentException("Field 'manifestJson' must be a string");
+        }
+        Object manifestObj = body.get("manifest");
+        if (manifestObj == null) {
+            return null;
+        }
+        if (manifestObj instanceof String str) {
+            return str;
+        }
+        JsonWriter w = new JsonWriter();
+        writeDynamicJson(w, manifestObj);
+        return w.toString();
+    }
+
+    private static void writeDynamicJson(JsonWriter w, Object value) {
+        switch (value) {
+            case null -> w.nullValue();
+            case Map<?, ?> map -> {
+                w.beginObject();
+                for (Map.Entry<?, ?> entry : map.entrySet()) {
+                    w.keyOnly(String.valueOf(entry.getKey()));
+                    writeDynamicJsonValue(w, entry.getValue());
+                }
+                w.endObject();
+            }
+            case List<?> list -> {
+                w.beginArray();
+                for (Object item : list) {
+                    writeDynamicJson(w, item);
+                }
+                w.endArray();
+            }
+            case String s -> w.stringValue(s);
+            case Long l -> w.longValue(l);
+            case Integer i -> w.intValue(i);
+            case Number n -> w.doubleValue(n.doubleValue());
+            case Boolean b -> w.booleanValue(b);
+            default -> w.stringValue(String.valueOf(value));
+        }
+    }
+
+    private static void writeDynamicJsonValue(JsonWriter w, Object value) {
+        switch (value) {
+            case null -> w.rawValue("null");
+            case Map<?, ?> _, List<?> _ -> {
+                JsonWriter nested = new JsonWriter();
+                writeDynamicJson(nested, value);
+                w.rawValue(nested.toString());
+            }
+            case String s -> w.rawString(s);
+            case Long l -> w.rawValue(Long.toString(l));
+            case Integer i -> w.rawValue(Integer.toString(i));
+            case Number n -> w.rawValue(Double.isFinite(n.doubleValue()) ? Double.toString(n.doubleValue()) : "0.0");
+            case Boolean b -> w.rawValue(Boolean.toString(b));
+            default -> w.rawString(String.valueOf(value));
+        }
     }
 
     private static String serializeSessionsArray(List<SessionSummaryView> sessions) {
@@ -999,6 +1577,14 @@ public final class CoordinatorHttpServer {
         return requireLong(map, key);
     }
 
+    private static int requireInt(Map<String, Object> map, String key) {
+        long l = requireLong(map, key);
+        if (l < Integer.MIN_VALUE || l > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("Field '" + key + "' out of int32 range");
+        }
+        return (int) l;
+    }
+
     private static int optionalInt(Map<String, Object> map, String key, int fallback) {
         Object value = map.get(key);
         if (value == null) {
@@ -1137,6 +1723,58 @@ public final class CoordinatorHttpServer {
 
         JsonWriter stringValue(String value) {
             commaIfNeeded();
+            writeString(value);
+            needsComma = true;
+            return this;
+        }
+
+        JsonWriter intValue(int value) {
+            commaIfNeeded();
+            sb.append(value);
+            needsComma = true;
+            return this;
+        }
+
+        JsonWriter longValue(long value) {
+            commaIfNeeded();
+            sb.append(value);
+            needsComma = true;
+            return this;
+        }
+
+        JsonWriter doubleValue(double value) {
+            commaIfNeeded();
+            sb.append(Double.isFinite(value) ? Double.toString(value) : "0.0");
+            needsComma = true;
+            return this;
+        }
+
+        JsonWriter booleanValue(boolean value) {
+            commaIfNeeded();
+            sb.append(value);
+            needsComma = true;
+            return this;
+        }
+
+        JsonWriter nullValue() {
+            commaIfNeeded();
+            sb.append("null");
+            needsComma = true;
+            return this;
+        }
+
+        JsonWriter keyOnly(String name) {
+            writeKey(name);
+            return this;
+        }
+
+        JsonWriter rawValue(String raw) {
+            sb.append(raw);
+            needsComma = true;
+            return this;
+        }
+
+        JsonWriter rawString(String value) {
             writeString(value);
             needsComma = true;
             return this;

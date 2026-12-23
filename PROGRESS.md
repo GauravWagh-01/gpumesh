@@ -85,6 +85,16 @@
 - [ ] **v2-M4 — Continuous Batching & Desktop v2:** `FIRST`-owned `BatchScheduler`, chunked prefill, batched decode, preemption, paged KV, Desktop SQLite history + model selector + live topology
 
 ## Latest Run Log
+### 2026-12-23 — v2-M1 Slice 1: C++20 Worker Daemon + Local IPC & Java v2 Node/Model Catalog
+- **C++20 `gpumesh-worker-daemon` & Local IPC (`compute-engine/daemon/`, `tests/unit/test_worker_daemon.cpp`, `CMakeLists.txt`)**:
+  - Added `gpumesh_daemon_lib` and `gpumesh-worker-daemon` (`worker_daemon.hpp/.cpp`, `main.cpp`) implementing `IpcMessageType` (`HELLO=1`..`HEALTH=13`), 6-byte LE framed `LocalWorkerIpc` / `LocalWorkerIpcClient` over `AF_UNIX` with 256-bit launch-token `constant_time_equal` auth (reusing `peer_auth.hpp` and `wire_protocol.hpp` helpers), and `CrashSupervisor` (5-crash/5-min quarantine, `1,2,4,8,16,30s` backoff, 15s Coordinator lease self-fencing, 60s GPU / 300s CPU hang detection).
+  - `gpumesh_test_worker_daemon`: **PASS** in sandbox (framing + `CrashSupervisor` + launch-token auth) and **PASS** on host (`BypassSandbox: true`, full `AF_UNIX` round-trip). C++20 fast CTest (`-E "gpumesh_test_llama_cpp_|gpumesh_test_win_uds"`): **12/12 PASSED** (`0.95s`).
+- **Java 25 v2 Model Catalog & Node Manager (`ModelCatalogRegistry.java`, `NodeManager.java`, `CoordinatorHttpServer.java`, `V2ControlPlaneSelfTest.java`)**:
+  - Added thread-safe `ModelCatalogRegistry` (`GET /api/v1/models`, `POST /api/v1/models`, `GET /api/v1/models/{id}`).
+  - Added `NodeManager` (single writer of `OFFLINE`, `READY`, `UNHEALTHY`, `DRAINING`), single-use SHA-256 enrollment tokens (`POST /api/v1/nodes/enrollment-tokens`), 6s `UNHEALTHY` / 30s `OFFLINE` sweep, 3-heartbeat anti-flapping recovery, and admin endpoints (`GET /api/v1/nodes`, `GET /api/v1/nodes/{id}`, `POST /api/v1/nodes/{id}/drain` `202`, `/resume`, `/revoke`).
+  - Java 25 (`-Xlint:all -Werror`): **7/7 suites, 49/49 PASSED** (`ControlPlaneSelfTest` 14/14, `HttpControlPlaneSelfTest` 9/9, `RemoteWorkerSecurityTest` 7/7, `SchedulerOptimizationTest` 7/7, `EndToEndCoordinatorMockTest` 3/3, `SessionRecoveryControlPlaneTest` 5/5, `V2ControlPlaneSelfTest` 4/4).
+- **Spec & Python Integration**: `validate_specs.py` **5/5 PASS**, `test_artifact_range_cache.py` **7/7 PASS**, `test_artifact_auth.py` **4/4 PASS**.
+
 ### 2026-12-23 — v2.1 Freeze Checklist (§22.1), `GPMS` v2 Wire Codec, Windows UDS Qualification & v2-M1 Proto/SQL
 - **GPMS v2 Wire Protocol & Windows `AF_UNIX` UDS (`wire_protocol_v2.hpp`, `test_wire_v2.cpp`, `test_win_uds.cpp`, `CMakeLists.txt`)**:
   - Implemented §12 64-byte `FrameHeaderV2` + 64-byte `BatchEntryV2` little-endian codec, pre-allocation validation (`body_len <= 64 MiB`, 64-byte payload alignment, bounds & non-overlap checks, `TOKEN_ID`/`ACTIVATIONS` length checks), and `detect_gpms_version` (v1 54B vs v2 64B).

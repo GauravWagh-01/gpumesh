@@ -167,6 +167,63 @@ target_link_libraries(gpumesh_mock_worker PRIVATE gpumesh_worker_lib gpumesh_moc
 target_compile_features(gpumesh_mock_worker PRIVATE cxx_std_20)
 gpumesh_apply_warnings(gpumesh_mock_worker)
 
+# GPUmesh v2.1 Worker Daemon library & executable (local AF_UNIX IPC, process supervision, OpenSSL identity)
+find_package(OpenSSL QUIET)
+if(NOT OpenSSL_FOUND AND WIN32)
+    get_filename_component(_gpumesh_cxx_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    get_filename_component(_ucrt_root "${_gpumesh_cxx_bin}/.." ABSOLUTE)
+    if(EXISTS "${_ucrt_root}/include/openssl/ssl.h")
+        set(OPENSSL_ROOT_DIR "${_ucrt_root}")
+        find_package(OpenSSL QUIET HINTS "${_ucrt_root}")
+    endif()
+endif()
+
+add_library(gpumesh_daemon_lib STATIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/daemon/src/local_ipc.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/daemon/src/process_supervisor.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/daemon/src/node_identity.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/daemon/src/worker_daemon.cpp"
+)
+target_include_directories(gpumesh_daemon_lib
+    PUBLIC
+        "${CMAKE_CURRENT_SOURCE_DIR}/daemon/include"
+)
+target_link_libraries(gpumesh_daemon_lib
+    PUBLIC
+        gpumesh_core
+        gpumesh_transport
+        Threads::Threads
+)
+if(OpenSSL_FOUND)
+    target_link_libraries(gpumesh_daemon_lib PUBLIC OpenSSL::SSL OpenSSL::Crypto)
+else()
+    get_filename_component(_gpumesh_cxx_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    get_filename_component(_ucrt_root "${_gpumesh_cxx_bin}/.." ABSOLUTE)
+    find_path(GPUMESH_OPENSSL_INCLUDE_DIR NAMES openssl/ssl.h HINTS "${_ucrt_root}/include")
+    find_library(GPUMESH_OPENSSL_SSL_LIBRARY NAMES ssl libssl HINTS "${_ucrt_root}/lib")
+    find_library(GPUMESH_OPENSSL_CRYPTO_LIBRARY NAMES crypto libcrypto HINTS "${_ucrt_root}/lib")
+    if(NOT GPUMESH_OPENSSL_INCLUDE_DIR OR NOT GPUMESH_OPENSSL_SSL_LIBRARY OR NOT GPUMESH_OPENSSL_CRYPTO_LIBRARY)
+        message(FATAL_ERROR "OpenSSL is required to build gpumesh_daemon_lib")
+    endif()
+    target_include_directories(gpumesh_daemon_lib PUBLIC "${GPUMESH_OPENSSL_INCLUDE_DIR}")
+    target_link_libraries(gpumesh_daemon_lib PUBLIC
+        "${GPUMESH_OPENSSL_SSL_LIBRARY}"
+        "${GPUMESH_OPENSSL_CRYPTO_LIBRARY}"
+    )
+endif()
+if(WIN32)
+    target_link_libraries(gpumesh_daemon_lib PUBLIC ws2_32 bcrypt crypt32)
+endif()
+target_compile_features(gpumesh_daemon_lib PUBLIC cxx_std_20)
+gpumesh_apply_warnings(gpumesh_daemon_lib)
+
+add_executable(gpumesh-worker-daemon
+    "${CMAKE_CURRENT_SOURCE_DIR}/daemon/src/worker_daemon_main.cpp"
+)
+target_link_libraries(gpumesh-worker-daemon PRIVATE gpumesh_daemon_lib)
+target_compile_features(gpumesh-worker-daemon PRIVATE cxx_std_20)
+gpumesh_apply_warnings(gpumesh-worker-daemon)
+
 if(GPUMESH_BUILD_TESTS)
     enable_testing()
 
@@ -193,6 +250,13 @@ if(GPUMESH_BUILD_TESTS)
     endif()
     gpumesh_apply_warnings(gpumesh_test_win_uds)
     add_test(NAME gpumesh_test_win_uds COMMAND gpumesh_test_win_uds)
+
+    add_executable(gpumesh_test_worker_daemon
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_worker_daemon.cpp"
+    )
+    target_link_libraries(gpumesh_test_worker_daemon PRIVATE gpumesh_daemon_lib Threads::Threads)
+    gpumesh_apply_warnings(gpumesh_test_worker_daemon)
+    add_test(NAME gpumesh_test_worker_daemon COMMAND gpumesh_test_worker_daemon)
 
     add_executable(gpumesh_test_mock_backend
         "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_mock_backend.cpp"
