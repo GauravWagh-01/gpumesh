@@ -11,7 +11,10 @@ namespace GPUmesh.App.WinUI;
 /// </summary>
 public sealed partial class MainWindow : Window, INotifyPropertyChanged
 {
+    private enum LayoutTier { Wide, Medium, Compact }
+
     private bool _isClosed;
+    private LayoutTier? _currentTier;
 
     public MainWindow(
         PromptWorkspaceViewModel promptViewModel,
@@ -34,6 +37,7 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(TitleBarDragRegion);
 
+        Root.SizeChanged += OnRootSizeChanged;
         Closed += OnClosed;
     }
 
@@ -159,6 +163,82 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         }
     }
 
+    public double DefaultTopPValue
+    {
+        get => SettingsViewModel.DefaultTopP;
+        set
+        {
+            if (!double.IsFinite(value))
+            {
+                OnPropertyChanged();
+                return;
+            }
+
+            var converted = (float)Math.Clamp(value, 0.01, 1.0);
+            if (Math.Abs(SettingsViewModel.DefaultTopP - converted) > float.Epsilon)
+            {
+                SettingsViewModel.DefaultTopP = converted;
+            }
+        }
+    }
+
+    public double DefaultTopKValue
+    {
+        get => SettingsViewModel.DefaultTopK;
+        set
+        {
+            if (!double.IsFinite(value))
+            {
+                OnPropertyChanged();
+                return;
+            }
+
+            var converted = (int)Math.Clamp(Math.Round(value), 0, 1000);
+            if (SettingsViewModel.DefaultTopK != converted)
+            {
+                SettingsViewModel.DefaultTopK = converted;
+            }
+        }
+    }
+
+    public double WorkerP2pPortValue
+    {
+        get => SettingsViewModel.WorkerP2pPort;
+        set
+        {
+            if (!double.IsFinite(value))
+            {
+                OnPropertyChanged();
+                return;
+            }
+
+            var converted = (int)Math.Clamp(Math.Round(value), 1, 65535);
+            if (SettingsViewModel.WorkerP2pPort != converted)
+            {
+                SettingsViewModel.WorkerP2pPort = converted;
+            }
+        }
+    }
+
+    public double WorkerMaxConcurrentSessionsValue
+    {
+        get => SettingsViewModel.WorkerMaxConcurrentSessions;
+        set
+        {
+            if (!double.IsFinite(value))
+            {
+                OnPropertyChanged();
+                return;
+            }
+
+            var converted = (int)Math.Clamp(Math.Round(value), 1, 64);
+            if (SettingsViewModel.WorkerMaxConcurrentSessions != converted)
+            {
+                SettingsViewModel.WorkerMaxConcurrentSessions = converted;
+            }
+        }
+    }
+
     public Visibility BoolToVisibility(bool value) => value ? Visibility.Visible : Visibility.Collapsed;
 
     public Visibility InverseBoolToVisibility(bool value) => value ? Visibility.Collapsed : Visibility.Visible;
@@ -205,7 +285,177 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
             case nameof(SettingsViewModel.DefaultTemperature):
                 OnPropertyChanged(nameof(DefaultTemperatureValue));
                 break;
+            case nameof(SettingsViewModel.DefaultTopP):
+                OnPropertyChanged(nameof(DefaultTopPValue));
+                break;
+            case nameof(SettingsViewModel.DefaultTopK):
+                OnPropertyChanged(nameof(DefaultTopKValue));
+                break;
+            case nameof(SettingsViewModel.WorkerP2pPort):
+                OnPropertyChanged(nameof(WorkerP2pPortValue));
+                break;
+            case nameof(SettingsViewModel.WorkerMaxConcurrentSessions):
+                OnPropertyChanged(nameof(WorkerMaxConcurrentSessionsValue));
+                break;
         }
+    }
+
+    private void OnRootSizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        ApplyResponsiveLayout(e.NewSize.Width);
+    }
+
+    private void ApplyResponsiveLayout(double width)
+    {
+        var nextTier = width >= 980.0
+            ? LayoutTier.Wide
+            : width >= 660.0
+                ? LayoutTier.Medium
+                : LayoutTier.Compact;
+
+        if (_currentTier == nextTier)
+        {
+            return;
+        }
+
+        var previousTier = _currentTier;
+        _currentTier = nextTier;
+
+        if (nextTier == LayoutTier.Wide)
+        {
+            RootSplitView.DisplayMode = SplitViewDisplayMode.Inline;
+            RootSplitView.IsPaneOpen = true;
+            NavToggleButton.Visibility = Visibility.Collapsed;
+            TranscriptScrollViewer.Padding = new Thickness(28, 12, 28, 8);
+            ComposerOuterBorder.Padding = new Thickness(28, 0, 28, 20);
+            ClusterMonitorPanel.Padding = new Thickness(28, 16, 28, 24);
+            SettingsPanel.Padding = new Thickness(28, 16, 28, 24);
+            EmptyState.Margin = new Thickness(0, 84, 0, 0);
+
+            SamplingCol0.Width = new GridLength(2, GridUnitType.Star);
+            SamplingCol1.Width = new GridLength(1, GridUnitType.Star);
+            SamplingCol2.Width = new GridLength(1, GridUnitType.Star);
+            SamplingCol3.Width = new GridLength(1, GridUnitType.Star);
+            SamplingCol4.Width = new GridLength(1, GridUnitType.Star);
+            SetGridCell(ModelIdBox, 0, 0, 1);
+            SetGridCell(MaxTokensBox, 0, 1);
+            SetGridCell(TemperatureBox, 0, 2);
+            SetGridCell(TopPBox, 0, 3);
+            SetGridCell(TopKBox, 0, 4);
+            SetGridCell(StopSeqBox, 1, 0, 5);
+
+            SetClusterAndSettingsWideOrMedium();
+            return;
+        }
+
+        RootSplitView.DisplayMode = SplitViewDisplayMode.Overlay;
+        if (previousTier is null or LayoutTier.Wide)
+        {
+            RootSplitView.IsPaneOpen = false;
+        }
+        NavToggleButton.Visibility = Visibility.Visible;
+
+        if (nextTier == LayoutTier.Medium)
+        {
+            TranscriptScrollViewer.Padding = new Thickness(20, 12, 20, 8);
+            ComposerOuterBorder.Padding = new Thickness(20, 0, 20, 16);
+            ClusterMonitorPanel.Padding = new Thickness(20, 14, 20, 20);
+            SettingsPanel.Padding = new Thickness(20, 14, 20, 20);
+            EmptyState.Margin = new Thickness(0, 72, 0, 0);
+
+            SamplingCol0.Width = new GridLength(1, GridUnitType.Star);
+            SamplingCol1.Width = new GridLength(1, GridUnitType.Star);
+            SamplingCol2.Width = new GridLength(0);
+            SamplingCol3.Width = new GridLength(0);
+            SamplingCol4.Width = new GridLength(0);
+            SetGridCell(ModelIdBox, 0, 0, 2);
+            SetGridCell(MaxTokensBox, 1, 0);
+            SetGridCell(TemperatureBox, 1, 1);
+            SetGridCell(TopPBox, 2, 0);
+            SetGridCell(TopKBox, 2, 1);
+            SetGridCell(StopSeqBox, 3, 0, 2);
+
+            SetClusterAndSettingsWideOrMedium();
+            return;
+        }
+
+        TranscriptScrollViewer.Padding = new Thickness(14, 10, 14, 8);
+        ComposerOuterBorder.Padding = new Thickness(14, 0, 14, 14);
+        ClusterMonitorPanel.Padding = new Thickness(14, 12, 14, 18);
+        SettingsPanel.Padding = new Thickness(14, 12, 14, 18);
+        EmptyState.Margin = new Thickness(0, 48, 0, 0);
+
+        SamplingCol0.Width = new GridLength(1, GridUnitType.Star);
+        SamplingCol1.Width = new GridLength(0);
+        SamplingCol2.Width = new GridLength(0);
+        SamplingCol3.Width = new GridLength(0);
+        SamplingCol4.Width = new GridLength(0);
+        SetGridCell(ModelIdBox, 0, 0, 1);
+        SetGridCell(MaxTokensBox, 1, 0);
+        SetGridCell(TemperatureBox, 2, 0);
+        SetGridCell(TopPBox, 3, 0);
+        SetGridCell(TopKBox, 4, 0);
+        SetGridCell(StopSeqBox, 5, 0, 1);
+
+        ClusterKpiCol1.Width = new GridLength(0);
+        ClusterKpiCol2.Width = new GridLength(0);
+        SetGridCell(KpiWorkersCard, 0, 0);
+        SetGridCell(KpiSessionsCard, 1, 0);
+        SetGridCell(KpiUpdatedCard, 2, 0);
+
+        ClusterBtnCol1.Width = new GridLength(0);
+        ClusterBtnCol2.Width = new GridLength(0);
+        SetGridCell(StartTelemetryBtn, 1, 0);
+        SetGridCell(StopTelemetryBtn, 2, 0);
+
+        SettingsDefaultsCol1.Width = new GridLength(0);
+        SetGridCell(DefaultTempBox, 1, 0);
+        SetGridCell(DefaultTopPBox, 2, 0);
+        SetGridCell(DefaultTopKBox, 3, 0);
+
+        WorkerGridCol1.Width = new GridLength(0);
+        WorkerGridCol2.Width = new GridLength(0);
+        SetGridCell(WorkerP2pPortBox, 1, 0);
+        SetGridCell(WorkerMaxSessionsBox, 2, 0);
+    }
+
+    private void SetClusterAndSettingsWideOrMedium()
+    {
+        ClusterKpiCol1.Width = new GridLength(1, GridUnitType.Star);
+        ClusterKpiCol2.Width = new GridLength(1, GridUnitType.Star);
+        SetGridCell(KpiWorkersCard, 0, 0);
+        SetGridCell(KpiSessionsCard, 0, 1);
+        SetGridCell(KpiUpdatedCard, 0, 2);
+
+        ClusterBtnCol1.Width = GridLength.Auto;
+        ClusterBtnCol2.Width = GridLength.Auto;
+        SetGridCell(StartTelemetryBtn, 0, 1);
+        SetGridCell(StopTelemetryBtn, 0, 2);
+
+        SettingsDefaultsCol1.Width = new GridLength(1, GridUnitType.Star);
+        SetGridCell(DefaultTempBox, 0, 1);
+        SetGridCell(DefaultTopPBox, 1, 0);
+        SetGridCell(DefaultTopKBox, 1, 1);
+
+        WorkerGridCol1.Width = new GridLength(1, GridUnitType.Star);
+        WorkerGridCol2.Width = new GridLength(1, GridUnitType.Star);
+        SetGridCell(WorkerP2pPortBox, 0, 1);
+        SetGridCell(WorkerMaxSessionsBox, 0, 2);
+    }
+
+    private static void SetGridCell(FrameworkElement element, int row, int column, int? columnSpan = null)
+    {
+        Grid.SetRow(element, row);
+        Grid.SetColumn(element, column);
+        if (columnSpan.HasValue)
+        {
+            Grid.SetColumnSpan(element, columnSpan.Value);
+        }
+    }
+
+    private void OnTogglePaneClicked(object sender, RoutedEventArgs e)
+    {
+        RootSplitView.IsPaneOpen = !RootSplitView.IsPaneOpen;
     }
 
     private void OnNavChecked(object sender, RoutedEventArgs e)
@@ -233,11 +483,17 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
                 _ => "Prompt Workspace"
             };
         }
+
+        if (RootSplitView.DisplayMode == SplitViewDisplayMode.Overlay)
+        {
+            RootSplitView.IsPaneOpen = false;
+        }
     }
 
     private void OnClosed(object sender, WindowEventArgs args)
     {
         _isClosed = true;
+        Root.SizeChanged -= OnRootSizeChanged;
         PromptViewModel.PropertyChanged -= OnPromptViewModelPropertyChanged;
         SettingsViewModel.PropertyChanged -= OnSettingsViewModelPropertyChanged;
         Closed -= OnClosed;

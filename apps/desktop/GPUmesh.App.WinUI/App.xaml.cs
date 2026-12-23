@@ -45,11 +45,11 @@ public partial class App : Application
             "settings.json");
 
         var settingsStore = new JsonFileSettingsStore(settingsPath);
-        var settings = LoadInitialSettings(settingsStore);
+        var settings = LoadInitialSettings(settingsStore).Normalize();
         var coordinatorUri = ResolveCoordinatorUri(settings.CoordinatorBaseUrl);
 
         _httpClient = new HttpClient();
-        var coordinatorClient = new CoordinatorClient(_httpClient, coordinatorUri);
+        var coordinatorClient = new CoordinatorClient(_httpClient, coordinatorUri, settings.BearerToken);
         var streamController = new SessionStreamController(coordinatorClient);
         var hardwareProbe = new SystemHardwareProbe();
         var workerAgentClient = new HttpWorkerAgentClient(_httpClient, coordinatorUri);
@@ -59,7 +59,11 @@ public partial class App : Application
             agentClient: workerAgentClient,
             options: new WorkerAgentOptions
             {
-                StagingDirectory = settings.LocalCacheDirectory
+                WorkerId = string.IsNullOrWhiteSpace(settings.WorkerId) ? Environment.MachineName : settings.WorkerId,
+                P2pPort = settings.WorkerP2pPort,
+                MaxConcurrentSessions = settings.WorkerMaxConcurrentSessions,
+                StagingDirectory = settings.LocalCacheDirectory,
+                BearerToken = string.IsNullOrWhiteSpace(settings.BearerToken) ? null : settings.BearerToken
             },
             coordinatorClient: coordinatorClient);
 
@@ -68,14 +72,8 @@ public partial class App : Application
 
         _clusterViewModel = new ClusterMonitorViewModel(coordinatorClient, dispatch: DispatchToUi);
 
-        var settingsViewModel = new SettingsViewModel(settingsStore, _agentSupervisor, DispatchToUi)
-        {
-            CoordinatorUrl = settings.CoordinatorBaseUrl,
-            DefaultModelId = settings.DefaultModelId,
-            DefaultMaxTokens = settings.DefaultMaxTokens,
-            DefaultTemperature = settings.DefaultTemperature,
-            LocalCacheDirectory = settings.LocalCacheDirectory
-        };
+        var settingsViewModel = new SettingsViewModel(settingsStore, _agentSupervisor, DispatchToUi);
+        settingsViewModel.ApplySettings(settings);
         settingsViewModel.SettingsLoadedOrSaved += (_, updated) =>
         {
             if (TryResolveCoordinatorUri(updated.CoordinatorBaseUrl, out var resolvedUri))
@@ -83,6 +81,7 @@ public partial class App : Application
                 coordinatorClient.UpdateBaseAddress(resolvedUri);
                 workerAgentClient.UpdateBaseAddress(resolvedUri);
             }
+            coordinatorClient.UpdateBearerToken(updated.BearerToken);
 
             DispatchToUi(() => promptViewModel.ApplyDefaults(updated));
         };
@@ -90,6 +89,16 @@ public partial class App : Application
         _mainWindow = new MainWindow(promptViewModel, _clusterViewModel, settingsViewModel);
         _mainWindow.Closed += OnMainWindowClosed;
         _mainWindow.Activate();
+
+        if (settings.AutoStartWorkerAgent)
+        {
+            _ = settingsViewModel.StartAgentCommand.ExecuteAsync();
+        }
+
+        if (settings.AutoStartTelemetry)
+        {
+            _ = _clusterViewModel.StartTelemetryStreamCommand.ExecuteAsync();
+        }
     }
 
     private void OnMainWindowClosed(object sender, WindowEventArgs args)

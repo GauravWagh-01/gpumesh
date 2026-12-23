@@ -18,7 +18,16 @@ public sealed class SettingsViewModel : ObservableObject
     private string _defaultModelId = "default";
     private int _defaultMaxTokens = 512;
     private float _defaultTemperature = 0.7f;
+    private float _defaultTopP = 0.9f;
+    private int _defaultTopK = 40;
+    private string _defaultStopSequences = string.Empty;
+    private string _bearerToken = string.Empty;
     private string _localCacheDirectory = DesktopSettings.CreateDefault().LocalCacheDirectory;
+    private string _workerId = Environment.MachineName;
+    private int _workerP2pPort = 5000;
+    private int _workerMaxConcurrentSessions = 2;
+    private bool _autoStartWorkerAgent;
+    private bool _autoStartTelemetry;
     private string _statusMessage = "Ready";
     private AgentStatus _agentStatus = AgentStatus.Stopped;
     private string _agentStatusText = "Stopped";
@@ -37,6 +46,7 @@ public sealed class SettingsViewModel : ObservableObject
 
         SaveCommand = new AsyncRelayCommand(SaveAsync, CanSave);
         LoadCommand = new AsyncRelayCommand(LoadAsync);
+        ResetDefaultsCommand = new AsyncRelayCommand(ResetDefaultsAsync);
         StartAgentCommand = new AsyncRelayCommand(StartAgentAsync, CanStartAgent);
         StopAgentCommand = new AsyncRelayCommand(StopAgentAsync, CanStopAgent);
 
@@ -90,10 +100,82 @@ public sealed class SettingsViewModel : ObservableObject
         set => SetProperty(ref _defaultTemperature, value);
     }
 
+    public float DefaultTopP
+    {
+        get => _defaultTopP;
+        set => SetProperty(ref _defaultTopP, value);
+    }
+
+    public int DefaultTopK
+    {
+        get => _defaultTopK;
+        set => SetProperty(ref _defaultTopK, value);
+    }
+
+    public string DefaultStopSequences
+    {
+        get => _defaultStopSequences;
+        set => SetProperty(ref _defaultStopSequences, value);
+    }
+
+    public string BearerToken
+    {
+        get => _bearerToken;
+        set => SetProperty(ref _bearerToken, value);
+    }
+
     public string LocalCacheDirectory
     {
         get => _localCacheDirectory;
         set => SetProperty(ref _localCacheDirectory, value);
+    }
+
+    public string WorkerId
+    {
+        get => _workerId;
+        set
+        {
+            if (SetProperty(ref _workerId, value))
+            {
+                SaveCommand.RaiseCanExecuteChanged();
+            }
+        }
+    }
+
+    public int WorkerP2pPort
+    {
+        get => _workerP2pPort;
+        set
+        {
+            if (SetProperty(ref _workerP2pPort, value))
+            {
+                SaveCommand.RaiseCanExecuteChanged();
+            }
+        }
+    }
+
+    public int WorkerMaxConcurrentSessions
+    {
+        get => _workerMaxConcurrentSessions;
+        set
+        {
+            if (SetProperty(ref _workerMaxConcurrentSessions, value))
+            {
+                SaveCommand.RaiseCanExecuteChanged();
+            }
+        }
+    }
+
+    public bool AutoStartWorkerAgent
+    {
+        get => _autoStartWorkerAgent;
+        set => SetProperty(ref _autoStartWorkerAgent, value);
+    }
+
+    public bool AutoStartTelemetry
+    {
+        get => _autoStartTelemetry;
+        set => SetProperty(ref _autoStartTelemetry, value);
     }
 
     public string StatusMessage
@@ -141,16 +223,43 @@ public sealed class SettingsViewModel : ObservableObject
 
     public AsyncRelayCommand LoadCommand { get; }
 
+    public AsyncRelayCommand ResetDefaultsCommand { get; }
+
     public AsyncRelayCommand StartAgentCommand { get; }
 
     public AsyncRelayCommand StopAgentCommand { get; }
 
     public event EventHandler<DesktopSettings>? SettingsLoadedOrSaved;
 
+    /// <summary>
+    /// Populates all bound ViewModel properties from a <see cref="DesktopSettings"/> instance.
+    /// </summary>
+    public void ApplySettings(DesktopSettings settings)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        var normalized = settings.Normalize();
+        CoordinatorUrl = normalized.CoordinatorBaseUrl;
+        DefaultModelId = normalized.DefaultModelId;
+        DefaultMaxTokens = normalized.DefaultMaxTokens;
+        DefaultTemperature = normalized.DefaultTemperature;
+        DefaultTopP = normalized.DefaultTopP;
+        DefaultTopK = normalized.DefaultTopK;
+        DefaultStopSequences = normalized.DefaultStopSequences;
+        BearerToken = normalized.BearerToken;
+        LocalCacheDirectory = normalized.LocalCacheDirectory;
+        WorkerId = normalized.WorkerId;
+        WorkerP2pPort = normalized.WorkerP2pPort;
+        WorkerMaxConcurrentSessions = normalized.WorkerMaxConcurrentSessions;
+        AutoStartWorkerAgent = normalized.AutoStartWorkerAgent;
+        AutoStartTelemetry = normalized.AutoStartTelemetry;
+    }
+
     private bool CanSave() =>
         IsValidCoordinatorUrl(CoordinatorUrl) &&
         !string.IsNullOrWhiteSpace(DefaultModelId) &&
-        DefaultMaxTokens > 0;
+        DefaultMaxTokens > 0 &&
+        WorkerP2pPort is >= 1 and <= 65535 &&
+        WorkerMaxConcurrentSessions > 0;
 
     private static bool IsValidCoordinatorUrl(string? url) =>
         !string.IsNullOrWhiteSpace(url) &&
@@ -168,14 +277,10 @@ public sealed class SettingsViewModel : ObservableObject
 
     private async Task LoadAsync()
     {
-        var loaded = await _settingsStore.LoadAsync().ConfigureAwait(false);
+        var loaded = (await _settingsStore.LoadAsync().ConfigureAwait(false)).Normalize();
         _dispatch(() =>
         {
-            CoordinatorUrl = loaded.CoordinatorBaseUrl;
-            DefaultModelId = loaded.DefaultModelId;
-            DefaultMaxTokens = loaded.DefaultMaxTokens;
-            DefaultTemperature = loaded.DefaultTemperature;
-            LocalCacheDirectory = loaded.LocalCacheDirectory;
+            ApplySettings(loaded);
             StatusMessage = "Settings loaded.";
         });
         SettingsLoadedOrSaved?.Invoke(this, loaded);
@@ -183,25 +288,47 @@ public sealed class SettingsViewModel : ObservableObject
 
     private async Task SaveAsync()
     {
+        var defaults = DesktopSettings.CreateDefault();
         var normalizedUrl = CoordinatorUrl.Trim();
         var cacheDir = string.IsNullOrWhiteSpace(LocalCacheDirectory)
-            ? DesktopSettings.CreateDefault().LocalCacheDirectory
-            : LocalCacheDirectory;
+            ? defaults.LocalCacheDirectory
+            : LocalCacheDirectory.Trim();
 
         var settings = new DesktopSettings(
             CoordinatorBaseUrl: normalizedUrl,
             DefaultModelId: DefaultModelId.Trim(),
             DefaultMaxTokens: DefaultMaxTokens,
             DefaultTemperature: DefaultTemperature,
-            LocalCacheDirectory: cacheDir);
+            LocalCacheDirectory: cacheDir,
+            DefaultTopP: DefaultTopP,
+            DefaultTopK: DefaultTopK,
+            DefaultStopSequences: DefaultStopSequences ?? string.Empty,
+            BearerToken: BearerToken?.Trim() ?? string.Empty,
+            WorkerId: string.IsNullOrWhiteSpace(WorkerId) ? defaults.WorkerId : WorkerId.Trim(),
+            WorkerP2pPort: WorkerP2pPort,
+            WorkerMaxConcurrentSessions: WorkerMaxConcurrentSessions,
+            AutoStartWorkerAgent: AutoStartWorkerAgent,
+            AutoStartTelemetry: AutoStartTelemetry).Normalize();
 
         await _settingsStore.SaveAsync(settings).ConfigureAwait(false);
         _dispatch(() =>
         {
-            CoordinatorUrl = normalizedUrl;
+            ApplySettings(settings);
             StatusMessage = "Settings saved.";
         });
         SettingsLoadedOrSaved?.Invoke(this, settings);
+    }
+
+    private async Task ResetDefaultsAsync()
+    {
+        var defaults = DesktopSettings.CreateDefault();
+        await _settingsStore.SaveAsync(defaults).ConfigureAwait(false);
+        _dispatch(() =>
+        {
+            ApplySettings(defaults);
+            StatusMessage = "Restored default settings.";
+        });
+        SettingsLoadedOrSaved?.Invoke(this, defaults);
     }
 
     private async Task StartAgentAsync()

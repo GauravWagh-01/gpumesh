@@ -78,6 +78,17 @@
 - [x] Resource-aware scheduling & benchmarks (`PipelineScheduler.planWithMetrics`, `SchedulingWeights`, `WorkerScore`, `rankWorkers`; `SchedulerOptimizationTest` at 125,062 plans/sec; `gpumesh_bench_pipeline` + `run_benchmarks.py` + `docs/architecture/M7_OPTIMIZATION_NOTES.md`)
 
 ## Latest Run Log
+### 2026-12-23 — Responsive WinUI 3 Redesign, Full Settings Menu & v2 Architecture Reference
+- **Responsive WinUI 3 Desktop UI (`MainWindow.xaml`, `MainWindow.xaml.cs`)**:
+  - Replaced non-firing `Window`-grid `VisualStateManager` triggers with a deterministic `Root.SizeChanged` responsive handler (`ApplyResponsiveLayout`) across `Wide` (`>= 980px`), `Medium` (`660–979px`), and `Compact` (`< 660px`) tiers: collapsible `SplitView` overlay drawer + hamburger toggle (`NavToggleButton`), adaptive `Model & sampling` (`5 -> 2 -> 1` cols), Cluster Monitor KPIs/buttons (`3 -> 1` cols), and Settings grids (`2/3 -> 1` cols).
+  - Fixed WinUI 3 horizontal overflow by constraining all outer `ScrollViewer`s (`HorizontalScrollMode="Disabled"`, `HorizontalScrollBarVisibility="Disabled"`), removing fixed `MaxWidth` on `ScrollViewer` child `StackPanel`s, and adding `Padding="0,0,16,12"` for the vertical overlay scrollbar gutter.
+- **Complete Settings Menu & Runtime Config (`LocalSettingsStore.cs`, `CoordinatorClient.cs`, `SettingsViewModel.cs`, `PromptWorkspaceViewModel.cs`, `App.xaml.cs`)**:
+  - Expanded `DesktopSettings` with `DefaultTopP`, `DefaultTopK`, `DefaultStopSequences`, `BearerToken`, `WorkerId`, `WorkerP2pPort`, `WorkerMaxConcurrentSessions`, `AutoStartWorkerAgent`, and `AutoStartTelemetry`, plus `Normalize()` for backward-compatible `settings.json` loading and `ResetDefaultsCommand`.
+  - Added `CoordinatorClient.UpdateBearerToken(...)` (`Authorization: Bearer` on REST/SSE), `PromptWorkspaceViewModel.ApplyDefaults(...)` for TopP/TopK/StopSequences, and startup auto-start hooks in `App.xaml.cs`.
+  - `.NET 10` (`--no-restore --disable-build-servers -m:1 -p:UseSharedCompilation=false`): `GPUmesh.Contracts.Tests` **15/15**, `GPUmesh.Modules.Tests` **15/15**, `GPUmesh.App.Tests` **14/14 PASSED**; `GPUmesh.App.WinUI` (`Release`, `win-x64` scratch `OutDir`) **0 Warning(s), 0 Error(s)**.
+- **v2 Architecture Reference (`docs/architecture/ARCHITECTURE_v2-draft.md`)**:
+  - Captured v1.2-frozen implementation baseline, field-discovered gaps (remote worker dispatch vs `LocalWorkerPipeline`, native TLS/Wi-Fi security, dual Java server/Spring Boot consolidation, multi-arch/GPU/batching), and proposed v2 architecture & ADRs (`ADR-023+`) for designing GPUmesh v2.
+
 ### 2026-12-23 — ADR-010 Control-Plane Recovery, Chat Template Sidecar, Live Desktop URL & WinUI Polish
 - **ADR-010 Control-Plane Session Recovery (`JobOrchestrator`, `LocalWorkerPipeline`, `CoordinatorHttpServer`, `SessionRecoveryControlPlaneTest`)**:
   - Updated `JobOrchestrator` session state machine to match `docs/api/PROTOCOLS.md` (`WORKER_LOST -> RECOVERY_REQUIRED -> ALLOCATING -> PREFILLING`, and `RECOVERY_REQUIRED -> EXPIRED` when recovery attempts or healthy VRAM capacity are exhausted), retaining `committedTokenIds`, `recoveryCount` (surfaced in `ExecutionSummary.recoveryCount`), `ModelRequirements`, and keeping active SSE subscribers open across recovery.

@@ -3,14 +3,23 @@ using System.Text.Json;
 namespace GPUmesh.Runtime;
 
 /// <summary>
-/// Persisted desktop client settings.
+/// Persisted desktop client settings, including static defaults and runtime options needed to run GPUmesh.
 /// </summary>
 public sealed record DesktopSettings(
     string CoordinatorBaseUrl,
     string DefaultModelId,
     int DefaultMaxTokens,
     float DefaultTemperature,
-    string LocalCacheDirectory)
+    string LocalCacheDirectory,
+    float DefaultTopP = 0.9f,
+    int DefaultTopK = 40,
+    string DefaultStopSequences = "",
+    string BearerToken = "",
+    string WorkerId = "",
+    int WorkerP2pPort = 5000,
+    int WorkerMaxConcurrentSessions = 2,
+    bool AutoStartWorkerAgent = false,
+    bool AutoStartTelemetry = false)
 {
     public static DesktopSettings CreateDefault(string? localCacheDirectory = null) => new(
         CoordinatorBaseUrl: "http://127.0.0.1:8080",
@@ -22,7 +31,39 @@ public sealed record DesktopSettings(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "GPUmesh",
                 "cache")
-            : localCacheDirectory);
+            : localCacheDirectory,
+        DefaultTopP: 0.9f,
+        DefaultTopK: 40,
+        DefaultStopSequences: string.Empty,
+        BearerToken: string.Empty,
+        WorkerId: string.Empty,
+        WorkerP2pPort: 5000,
+        WorkerMaxConcurrentSessions: 2,
+        AutoStartWorkerAgent: false,
+        AutoStartTelemetry: false);
+
+    /// <summary>
+    /// Fills safe defaults for omitted fields when loading older <c>settings.json</c> files.
+    /// </summary>
+    public DesktopSettings Normalize()
+    {
+        var fallback = CreateDefault();
+        return this with
+        {
+            CoordinatorBaseUrl = string.IsNullOrWhiteSpace(CoordinatorBaseUrl) ? fallback.CoordinatorBaseUrl : CoordinatorBaseUrl.Trim(),
+            DefaultModelId = string.IsNullOrWhiteSpace(DefaultModelId) ? fallback.DefaultModelId : DefaultModelId.Trim(),
+            DefaultMaxTokens = DefaultMaxTokens > 0 ? DefaultMaxTokens : fallback.DefaultMaxTokens,
+            DefaultTemperature = float.IsFinite(DefaultTemperature) && DefaultTemperature >= 0f ? DefaultTemperature : fallback.DefaultTemperature,
+            LocalCacheDirectory = string.IsNullOrWhiteSpace(LocalCacheDirectory) ? fallback.LocalCacheDirectory : LocalCacheDirectory.Trim(),
+            DefaultTopP = float.IsFinite(DefaultTopP) && DefaultTopP > 0f && DefaultTopP <= 1f ? DefaultTopP : fallback.DefaultTopP,
+            DefaultTopK = DefaultTopK >= 0 ? DefaultTopK : fallback.DefaultTopK,
+            DefaultStopSequences = DefaultStopSequences ?? string.Empty,
+            BearerToken = BearerToken ?? string.Empty,
+            WorkerId = WorkerId is null ? fallback.WorkerId : WorkerId.Trim(),
+            WorkerP2pPort = WorkerP2pPort is >= 1 and <= 65535 ? WorkerP2pPort : fallback.WorkerP2pPort,
+            WorkerMaxConcurrentSessions = WorkerMaxConcurrentSessions > 0 ? WorkerMaxConcurrentSessions : fallback.WorkerMaxConcurrentSessions
+        };
+    }
 }
 
 /// <summary>
@@ -78,7 +119,7 @@ public sealed class JsonFileSettingsStore : ISettingsStore
         var loaded = await JsonSerializer.DeserializeAsync<DesktopSettings>(stream, SerializerOptions, ct)
             .ConfigureAwait(false);
 
-        return loaded ?? _defaults;
+        return loaded is null ? _defaults : loaded.Normalize();
     }
 
     public async Task SaveAsync(DesktopSettings settings, CancellationToken ct = default)

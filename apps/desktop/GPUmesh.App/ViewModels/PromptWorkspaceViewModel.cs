@@ -183,6 +183,9 @@ public sealed class PromptWorkspaceViewModel : ObservableObject
         ModelId = settings.DefaultModelId;
         MaxTokens = settings.DefaultMaxTokens;
         Temperature = settings.DefaultTemperature;
+        TopP = settings.DefaultTopP;
+        TopK = settings.DefaultTopK;
+        StopSequencesText = settings.DefaultStopSequences;
     }
 
     private bool CanSubmit() =>

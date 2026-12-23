@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.Http.Headers;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
@@ -31,19 +32,26 @@ public sealed class CoordinatorClient : ICoordinatorClient
 {
     private readonly HttpClient _httpClient;
     private Uri _baseAddress;
+    private string? _bearerToken;
 
-    public CoordinatorClient(HttpClient httpClient, Uri baseAddress)
+    public CoordinatorClient(HttpClient httpClient, Uri baseAddress, string? bearerToken = null)
     {
         ArgumentNullException.ThrowIfNull(httpClient);
 
         _httpClient = httpClient;
         _baseAddress = ValidateAndNormalizeBaseAddress(baseAddress);
+        _bearerToken = string.IsNullOrWhiteSpace(bearerToken) ? null : bearerToken.Trim();
     }
 
     public Uri BaseAddress => Volatile.Read(ref _baseAddress);
 
+    public string? BearerToken => Volatile.Read(ref _bearerToken);
+
     public void UpdateBaseAddress(Uri baseAddress) =>
         Volatile.Write(ref _baseAddress, ValidateAndNormalizeBaseAddress(baseAddress));
+
+    public void UpdateBearerToken(string? bearerToken) =>
+        Volatile.Write(ref _bearerToken, string.IsNullOrWhiteSpace(bearerToken) ? null : bearerToken.Trim());
 
     public async Task<PromptSubmissionResponse> SubmitPromptAsync(PromptSubmissionRequest request, CancellationToken ct = default)
     {
@@ -57,6 +65,7 @@ public sealed class CoordinatorClient : ICoordinatorClient
         {
             Content = new StringContent(json, Encoding.UTF8, "application/json")
         };
+        ApplyBearerAuth(httpRequest);
 
         using var response = await _httpClient.SendAsync(httpRequest, ct).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
@@ -74,6 +83,7 @@ public sealed class CoordinatorClient : ICoordinatorClient
 
         var endpoint = BuildRestUri($"api/v1/sessions/{Uri.EscapeDataString(sessionId)}/cancel");
         using var httpRequest = new HttpRequestMessage(HttpMethod.Post, endpoint);
+        ApplyBearerAuth(httpRequest);
 
         using var response = await _httpClient.SendAsync(httpRequest, ct).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
@@ -83,6 +93,7 @@ public sealed class CoordinatorClient : ICoordinatorClient
     {
         var endpoint = BuildRestUri("api/v1/workers");
         using var httpRequest = new HttpRequestMessage(HttpMethod.Get, endpoint);
+        ApplyBearerAuth(httpRequest);
 
         using var response = await _httpClient.SendAsync(httpRequest, ct).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
@@ -98,6 +109,7 @@ public sealed class CoordinatorClient : ICoordinatorClient
     {
         var endpoint = BuildRestUri("api/v1/sessions");
         using var httpRequest = new HttpRequestMessage(HttpMethod.Get, endpoint);
+        ApplyBearerAuth(httpRequest);
 
         using var response = await _httpClient.SendAsync(httpRequest, ct).ConfigureAwait(false);
         response.EnsureSuccessStatusCode();
@@ -115,6 +127,7 @@ public sealed class CoordinatorClient : ICoordinatorClient
 
         var endpoint = BuildRestUri($"api/v1/sessions/{Uri.EscapeDataString(sessionId)}");
         using var httpRequest = new HttpRequestMessage(HttpMethod.Get, endpoint);
+        ApplyBearerAuth(httpRequest);
 
         using var response = await _httpClient.SendAsync(httpRequest, ct).ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.NotFound)
@@ -146,6 +159,7 @@ public sealed class CoordinatorClient : ICoordinatorClient
     {
         using var request = new HttpRequestMessage(HttpMethod.Get, BuildTokenStreamUri(sessionId));
         request.Headers.Accept.ParseAdd("text/event-stream");
+        ApplyBearerAuth(request);
 
         using var response = await _httpClient
             .SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
@@ -186,6 +200,15 @@ public sealed class CoordinatorClient : ICoordinatorClient
             {
                 yield break;
             }
+        }
+    }
+
+    private void ApplyBearerAuth(HttpRequestMessage request)
+    {
+        var token = BearerToken;
+        if (!string.IsNullOrEmpty(token))
+        {
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
         }
     }
 

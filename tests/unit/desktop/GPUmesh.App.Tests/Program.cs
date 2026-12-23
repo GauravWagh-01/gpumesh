@@ -23,7 +23,8 @@ var tests = new (string Name, Func<Task> Run)[]
     ("ClusterMonitorViewModel_RefreshPopulatesWorkersAndTelemetry", TestClusterMonitorRefreshAsync),
     ("ClusterMonitorViewModel_TelemetryStreamStartsUpdatesAndStopsCleanly", TestClusterMonitorStreamAsync),
     ("SettingsViewModel_RoundTripsSettingsAndControlsLocalAgent", TestSettingsViewModelRoundTripAndAgentAsync),
-    ("SettingsViewModel_SaveCommandValidatesCoordinatorUrl", () => Task.Run(TestSettingsViewModelSaveCommandUrlValidation))
+    ("SettingsViewModel_SaveCommandValidatesCoordinatorUrl", () => Task.Run(TestSettingsViewModelSaveCommandUrlValidation)),
+    ("SettingsViewModel_PersistsStaticRuntimeSettingsAndResetsDefaults", TestSettingsViewModelStaticRuntimeAndResetAsync)
 };
 
 var passed = 0;
@@ -532,6 +533,63 @@ static void TestSettingsViewModelSaveCommandUrlValidation()
     {
         vm.CoordinatorUrl = validUrl;
         Assert(vm.SaveCommand.CanExecute(null), $"Expected SaveCommand.CanExecute == true for '{validUrl}'");
+    }
+}
+
+static async Task TestSettingsViewModelStaticRuntimeAndResetAsync()
+{
+    var tempDir = Path.Combine(Path.GetTempPath(), $"gpumesh-app-settings-ext-{Guid.NewGuid():N}");
+    try
+    {
+        var settingsPath = Path.Combine(tempDir, "settings.json");
+        var store = new JsonFileSettingsStore(settingsPath);
+        var vm = new SettingsViewModel(store)
+        {
+            CoordinatorUrl = "http://192.168.1.50:8080",
+            DefaultModelId = "llama-3.2-1b-instruct",
+            DefaultMaxTokens = 256,
+            DefaultTemperature = 0.3f,
+            DefaultTopP = 0.85f,
+            DefaultTopK = 25,
+            DefaultStopSequences = "STOP\nEND",
+            BearerToken = "secret-token",
+            LocalCacheDirectory = Path.Combine(tempDir, "cache"),
+            WorkerId = "gpu-node-01",
+            WorkerP2pPort = 5010,
+            WorkerMaxConcurrentSessions = 4,
+            AutoStartWorkerAgent = true,
+            AutoStartTelemetry = true
+        };
+
+        await vm.SaveCommand.ExecuteAsync();
+        var loaded = await store.LoadAsync();
+        AssertEqual(0.85f, loaded.DefaultTopP, "Persisted DefaultTopP");
+        AssertEqual(25, loaded.DefaultTopK, "Persisted DefaultTopK");
+        AssertEqual("STOP\nEND", loaded.DefaultStopSequences, "Persisted DefaultStopSequences");
+        AssertEqual("secret-token", loaded.BearerToken, "Persisted BearerToken");
+        AssertEqual("gpu-node-01", loaded.WorkerId, "Persisted WorkerId");
+        AssertEqual(5010, loaded.WorkerP2pPort, "Persisted WorkerP2pPort");
+        AssertEqual(4, loaded.WorkerMaxConcurrentSessions, "Persisted WorkerMaxConcurrentSessions");
+        Assert(loaded.AutoStartWorkerAgent, "Persisted AutoStartWorkerAgent");
+        Assert(loaded.AutoStartTelemetry, "Persisted AutoStartTelemetry");
+
+        var promptVm = new PromptWorkspaceViewModel(new FakeAppCoordinatorClient([]));
+        promptVm.ApplyDefaults(loaded);
+        AssertEqual(0.85f, promptVm.TopP, "PromptWorkspaceViewModel TopP from ApplyDefaults");
+        AssertEqual(25, promptVm.TopK, "PromptWorkspaceViewModel TopK from ApplyDefaults");
+        AssertEqual("STOP\nEND", promptVm.StopSequencesText, "PromptWorkspaceViewModel StopSequencesText from ApplyDefaults");
+
+        await vm.ResetDefaultsCommand.ExecuteAsync();
+        AssertEqual("http://127.0.0.1:8080", vm.CoordinatorUrl, "Reset CoordinatorUrl");
+        AssertEqual(5000, vm.WorkerP2pPort, "Reset WorkerP2pPort");
+        Assert(!vm.AutoStartWorkerAgent, "Reset AutoStartWorkerAgent");
+    }
+    finally
+    {
+        if (Directory.Exists(tempDir))
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
     }
 }
 
