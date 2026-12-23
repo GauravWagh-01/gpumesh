@@ -1,0 +1,575 @@
+syntax = "proto3";
+
+package gpumesh.control.v2;
+
+option java_multiple_files = true;
+option java_package = "com.gpumesh.control.v2";
+option java_outer_classname = "GpumeshV2ControlProto";
+option csharp_namespace = "GPUmesh.Control.V2";
+
+// GPUmesh Control Plane & Local Worker IPC Protocol (v2.1)
+//
+// Architectural invariants:
+// - Control messages ONLY. No intermediate activation tensors, hidden states,
+//   logits, or KV-cache tensors may ever be carried in any RPC.
+// - Synchronous decode-loop token-ID return traffic (LAST -> FIRST) flows strictly
+//   over the Data Plane (GPMS).
+// - Tokens stream carries asynchronous TokenEvent notifications to the Coordinator
+//   for commit, detokenization, SSE publishing, and cumulative TokenAck.
+// - INV-4: Token IDs are signed 32-bit integers (sint32 / int32, matching llama_token).
+
+// ---------------------------------------------------------------------------
+// Core Enums
+// ---------------------------------------------------------------------------
+
+// Explicit pipeline stage roles.
+enum StageRole {
+  STAGE_ROLE_UNSPECIFIED = 0;
+  STAGE_ROLE_FIRST = 1;
+  STAGE_ROLE_MIDDLE = 2;
+  STAGE_ROLE_LAST = 3;
+  STAGE_ROLE_SINGLE = 4;
+}
+
+// Two-phase session KV-cache allocation phase (§6.1, §9.2).
+enum AllocatePhase {
+  ALLOCATE_PHASE_UNSPECIFIED = 0;
+  ALLOCATE_PHASE_PREPARE = 1;
+  ALLOCATE_PHASE_COMMIT = 2;
+  ALLOCATE_PHASE_ABORT = 3;
+}
+
+// Reason generation stopped for a turn or final TokenEvent (§6.2).
+enum FinishReason {
+  FINISH_REASON_UNSPECIFIED = 0;
+  FINISH_REASON_NONE = 1;
+  FINISH_REASON_STOP_EOS = 2;
+  FINISH_REASON_STOP_MAX_TOKENS = 3;
+  FINISH_REASON_STOP_SEQUENCE = 4;
+  FINISH_REASON_CANCELLED = 5;
+  FINISH_REASON_ERROR = 6;
+}
+
+// Persisted node states (§17).
+enum NodeState {
+  NODE_STATE_UNSPECIFIED = 0;
+  NODE_STATE_READY = 1;
+  NODE_STATE_UNHEALTHY = 2;
+  NODE_STATE_OFFLINE = 3;
+  NODE_STATE_DRAINING = 4;
+}
+
+// Pipeline lifecycle states (§7.3).
+enum PipelineState {
+  PIPELINE_STATE_UNSPECIFIED = 0;
+  PIPELINE_STATE_PLANNING = 1;
+  PIPELINE_STATE_LOADING = 2;
+  PIPELINE_STATE_ACTIVE = 3;
+  PIPELINE_STATE_DRAINING = 4;
+  PIPELINE_STATE_RELEASED = 5;
+  PIPELINE_STATE_FAILED = 6;
+}
+
+// Command execution status reported in CommandResult.
+enum CommandStatus {
+  COMMAND_STATUS_UNSPECIFIED = 0;
+  COMMAND_STATUS_ACCEPTED = 1;
+  COMMAND_STATUS_IN_PROGRESS = 2;
+  COMMAND_STATUS_SUCCEEDED = 3;
+  COMMAND_STATUS_FAILED = 4;
+}
+
+// Wire tensor/KV-cache data types.
+enum DataType {
+  DATA_TYPE_UNSPECIFIED = 0;
+  DATA_TYPE_FP32 = 1;
+  DATA_TYPE_FP16 = 2;
+  DATA_TYPE_BF16 = 3;
+  DATA_TYPE_INT32 = 4;
+}
+
+// Pipeline execution mode.
+enum ExecutionMode {
+  EXECUTION_MODE_UNSPECIFIED = 0;
+  EXECUTION_MODE_SINGLE_NODE = 1;
+  EXECUTION_MODE_DISTRIBUTED_PIPELINE = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Shared Configuration & Error Messages
+// ---------------------------------------------------------------------------
+
+// Standardized control-plane / IPC error payload.
+message ControlError {
+  string code = 1;
+  string message = 2;
+  bool retryable = 3;
+}
+
+// Sampling parameters owned by Coordinator and enforced synchronously on LAST/SINGLE.
+message SamplingConfig {
+  float temperature = 1;
+  float top_p = 2;
+  int32 top_k = 3;
+  float min_p = 4;
+  float repeat_penalty = 5;
+  int32 repeat_last_n = 6;
+  uint64 seed = 7;
+  bool greedy = 8;
+}
+
+// Synchronous stop criteria enforced on LAST/SINGLE (eos_token_ids, max_tokens).
+// Coordinator-side string stop sequences trigger CancelSession asynchronously.
+message StopConfig {
+  repeated int32 eos_token_ids = 1;
+  int32 max_tokens = 2;
+  repeated string stop_sequences = 3;
+}
+
+// Hardware and runtime capabilities advertised by a node daemon.
+message NodeCapabilities {
+  string os = 1;
+  string arch = 2;
+  uint32 cpu_cores = 3;
+  uint64 ram_total_bytes = 4;
+  uint64 ram_available_bytes = 5;
+  string gpu_name = 6;
+  string gpu_vendor = 7;
+  string compute_backend = 8; // e.g., "mock", "cpu", "cuda", "vulkan", "metal"
+  uint64 vram_total_bytes = 9;
+  uint64 vram_available_bytes = 10;
+  uint64 network_bandwidth_bps = 11;
+  uint64 disk_cache_total_bytes = 12;
+  uint64 disk_cache_available_bytes = 13;
+  repeated DataType supported_data_types = 14;
+  uint32 max_concurrent_sessions = 15;
+}
+
+// Protocol and runtime versions reported at Register (§19.5).
+message ProtocolVersions {
+  string daemon_version = 1;
+  string engine_version = 2;
+  string llama_cpp_commit = 3;
+  uint32 ipc_version = 4;
+  uint32 control_version = 5;
+  uint32 gpms_version = 6;
+}
+
+// Cached model artifact summary reported by a node at Register.
+message CachedArtifact {
+  string model_id = 1;
+  string model_version = 2;
+  string manifest_sha256 = 3;
+  bool has_global_tensors = 4;
+  repeated uint32 cached_layers = 5;
+  uint64 cache_bytes_used = 6;
+}
+
+// Live resource utilization snapshot piggybacked on Heartbeat (in-memory only).
+message ResourceSnapshot {
+  double cpu_utilization_pct = 1;
+  uint64 ram_used_bytes = 2;
+  double gpu_utilization_pct = 3;
+  uint64 vram_used_bytes = 4;
+  double gpu_temperature_c = 5;
+  uint64 network_tx_bps = 6;
+  uint64 network_rx_bps = 7;
+}
+
+// Per-worker status reported inside Heartbeat.
+message WorkerStatus {
+  string worker_id = 1;
+  string pipeline_id = 2;
+  uint64 pipeline_generation_id = 3;
+  uint32 active_sessions = 4;
+  uint32 queue_depth = 5;
+  uint64 kv_used_bytes = 6;
+  uint32 restart_count = 7;
+  bool quarantined = 8;
+}
+
+// Peer network endpoint on the Data Plane.
+message PeerEndpoint {
+  string node_id = 1;
+  string host = 2;
+  uint32 port = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline Assignment & Stage Configuration (§7.3)
+// ---------------------------------------------------------------------------
+
+message StageAssignment {
+  string node_id = 1;
+  string worker_id = 2;
+  StageRole stage_role = 3;
+  uint32 stage_index = 4;
+  uint32 layer_start = 5;
+  uint32 layer_end = 6;
+  string backend = 7;
+  uint32 gpu_layers = 8;
+  string artifact_manifest_hash = 9;
+  string manifest_url = 10;
+  string artifact_url = 11;
+  string artifact_sha256 = 12;
+  bool tied_embeddings = 13;
+  bool includes_token_embd = 14;
+  bool includes_output_norm = 15;
+  bool includes_output_weight = 16;
+  PeerEndpoint upstream_peer = 17;
+  PeerEndpoint downstream_peer = 18;
+  PeerEndpoint first_stage_peer = 19;
+}
+
+message TransportConfiguration {
+  uint32 data_port_min = 1;
+  uint32 data_port_max = 2;
+  uint32 max_frame_bytes = 3;
+  uint32 max_inflight_batches = 4;
+}
+
+message ResourceLimits {
+  uint32 n_seq_max = 1;
+  uint32 kv_cells = 2;
+  uint32 n_batch = 3;
+}
+
+message PipelineAssignment {
+  string pipeline_id = 1;
+  uint64 pipeline_generation_id = 2;
+  string model_id = 3;
+  string model_version = 4;
+  string architecture = 5;
+  ExecutionMode execution_mode = 6;
+  repeated StageAssignment stage_assignments = 7;
+  TransportConfiguration transport_configuration = 8;
+  ResourceLimits resource_limits = 9;
+}
+
+// ---------------------------------------------------------------------------
+// Session & Token Messages (§6.2)
+// ---------------------------------------------------------------------------
+
+message AllocateSession {
+  string session_id = 1;
+  uint32 sequence_id = 2;
+  string pipeline_id = 3;
+  uint64 pipeline_generation_id = 4;
+  uint32 n_ctx = 5;
+  AllocatePhase phase = 6;
+  DataType kv_cache_data_type = 7;
+}
+
+message CancelSession {
+  string session_id = 1;
+  string turn_id = 2;
+  uint64 pipeline_generation_id = 3;
+  FinishReason reason = 4;
+  string detail = 5;
+}
+
+message EvictSession {
+  string session_id = 1;
+  uint64 pipeline_generation_id = 2;
+  string reason = 3;
+}
+
+message SubmitTurn {
+  string session_id = 1;
+  string turn_id = 2;
+  string pipeline_id = 3;
+  uint64 pipeline_generation_id = 4;
+  repeated int32 input_token_ids = 5;
+  uint32 start_sequence_pos = 6;
+  uint32 first_token_index = 7;
+  SamplingConfig sampling_config = 8;
+  StopConfig stop_config = 9;
+  uint32 generated_so_far = 10;
+  repeated int32 prior_token_ids = 11;
+  bool truncate = 12;
+}
+
+// Emitted on LocalWorker.Attach and NodeControl.Tokens.
+// INV-4: token_id is signed 32-bit integer (sint32).
+message TokenEvent {
+  string session_id = 1;
+  string turn_id = 2;
+  uint64 pipeline_generation_id = 3;
+  uint32 token_index = 4;
+  sint32 token_id = 5;
+  FinishReason finish_reason = 6;
+  uint64 timestamp_unix_ms = 7;
+}
+
+// Cumulative commit acknowledgment from Coordinator to node/worker (§6.2, §15.1).
+message TokenAck {
+  string session_id = 1;
+  uint64 pipeline_generation_id = 2;
+  uint32 committed_through_index = 3;
+}
+
+// ---------------------------------------------------------------------------
+// NodeControl Stream Messages (§6.1)
+// ---------------------------------------------------------------------------
+
+message Register {
+  string node_name = 1;
+  string platform = 2;
+  NodeCapabilities capabilities = 3;
+  ProtocolVersions protocol_versions = 4;
+  repeated CachedArtifact cached_artifacts = 5;
+  string data_advertise_host = 6;
+}
+
+message Registered {
+  string node_id = 1;
+  uint32 heartbeat_ms = 2;
+  uint32 lease_ms = 3;
+}
+
+message Heartbeat {
+  uint64 seq = 1;
+  ResourceSnapshot resources = 2;
+  repeated WorkerStatus worker_status = 3;
+}
+
+message CommandResult {
+  string command_id = 1;
+  string pipeline_id = 2;
+  uint64 pipeline_generation_id = 3;
+  CommandStatus status = 4;
+  uint32 progress_pct = 5;
+  // Populated for CancelSession: stage's n_past for KV alignment (§6.2, §7.2).
+  uint32 n_past = 6;
+  ControlError error = 7;
+}
+
+message StageFailure {
+  string pipeline_id = 1;
+  uint64 pipeline_generation_id = 2;
+  uint32 stage_index = 3;
+  string reason = 4;
+  int32 exit_code = 5;
+  string detail = 6;
+  repeated string affected_session_ids = 7;
+}
+
+message ProbePeer {
+  string target_node_id = 1;
+  string target_address = 2;
+  uint32 timeout_ms = 3;
+}
+
+message ProbeResult {
+  string command_id = 1;
+  string target_node_id = 2;
+  string target_address = 3;
+  bool reachable = 4;
+  double rtt_p50_ms = 5;
+  double rtt_p95_ms = 6;
+  uint64 throughput_bps = 7;
+  ControlError error = 8;
+}
+
+message Drain {
+  uint32 deadline_ms = 1;
+  bool force = 2;
+  string reason = 3;
+}
+
+message Leaving {
+  uint32 deadline_ms = 1;
+  string reason = 2;
+}
+
+message RevocationList {
+  repeated string revoked_serials = 1;
+  uint64 issued_at_unix_ms = 2;
+}
+
+message AssignPipeline {
+  PipelineAssignment assignment = 1;
+}
+
+message ActivatePipeline {
+  string pipeline_id = 1;
+  uint64 pipeline_generation_id = 2;
+}
+
+message ReleasePipeline {
+  string pipeline_id = 1;
+  uint64 pipeline_generation_id = 2;
+  string reason = 3;
+}
+
+// Node -> Coordinator multiplexed stream frame.
+message NodeMessage {
+  string node_id = 1;
+  uint64 timestamp_unix_ms = 2;
+  oneof payload {
+    Register register = 10;
+    Heartbeat heartbeat = 11;
+    CommandResult command_result = 12;
+    StageFailure stage_failure = 13;
+    ProbeResult probe_result = 14;
+    Leaving leaving = 15;
+  }
+}
+
+// Coordinator -> Node multiplexed stream frame.
+message CoordinatorMessage {
+  string command_id = 1;
+  uint64 timestamp_unix_ms = 2;
+  oneof payload {
+    Registered registered = 10;
+    AssignPipeline assign_pipeline = 11;
+    ActivatePipeline activate_pipeline = 12;
+    ReleasePipeline release_pipeline = 13;
+    AllocateSession allocate_session = 14;
+    SubmitTurn submit_turn = 15;
+    CancelSession cancel_session = 16;
+    EvictSession evict_session = 17;
+    Drain drain = 18;
+    ProbePeer probe_peer = 19;
+    RevocationList revocation_list = 20;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Enrollment & Certificate Renewal (§6.1)
+// ---------------------------------------------------------------------------
+
+message EnrollRequest {
+  string enrollment_token = 1;
+  string node_name = 2;
+  string platform = 3;
+  bytes csr_pem = 4;
+  string pinned_ca_sha256 = 5;
+  string daemon_version = 6;
+}
+
+message EnrollResponse {
+  bool accepted = 1;
+  string node_id = 2;
+  bytes client_certificate_pem = 3;
+  bytes ca_certificate_pem = 4;
+  string certificate_serial = 5;
+  uint64 not_after_unix_ms = 6;
+  ControlError error = 7;
+}
+
+message RenewRequest {
+  string node_id = 1;
+  bytes csr_pem = 2;
+  string current_serial = 3;
+}
+
+message RenewResponse {
+  bool accepted = 1;
+  bytes client_certificate_pem = 2;
+  bytes ca_certificate_pem = 3;
+  string certificate_serial = 4;
+  uint64 not_after_unix_ms = 5;
+  ControlError error = 6;
+}
+
+// ---------------------------------------------------------------------------
+// LocalWorker IPC Messages (§5.2)
+// ---------------------------------------------------------------------------
+
+message Hello {
+  bytes launch_token = 1;
+  uint32 pid = 2;
+  uint32 ipc_version = 3;
+}
+
+message LoadShard {
+  string command_id = 1;
+  string pipeline_id = 2;
+  uint64 pipeline_generation_id = 3;
+  StageAssignment stage = 4;
+  TransportConfiguration transport_configuration = 5;
+  ResourceLimits resource_limits = 6;
+}
+
+message LoadResult {
+  string command_id = 1;
+  string pipeline_id = 2;
+  uint64 pipeline_generation_id = 3;
+  bool success = 4;
+  uint64 kv_capacity_bytes = 5;
+  ControlError error = 6;
+}
+
+message ReserveSession {
+  string command_id = 1;
+  AllocateSession allocation = 2;
+}
+
+message SessionResult {
+  string command_id = 1;
+  string session_id = 2;
+  uint64 pipeline_generation_id = 3;
+  bool success = 4;
+  uint32 n_past = 5;
+  ControlError error = 6;
+}
+
+message Health {
+  uint64 seq = 1;
+  uint32 queue_depth = 2;
+  uint64 kv_used_bytes = 3;
+  uint64 progress_counter = 4;
+}
+
+message Shutdown {
+  uint32 deadline_ms = 1;
+}
+
+// Worker -> Daemon local IPC stream frame.
+message WorkerMessage {
+  uint64 timestamp_unix_ms = 1;
+  oneof payload {
+    Hello hello = 10;
+    LoadResult load_result = 11;
+    SessionResult session_result = 12;
+    TokenEvent token_event = 13;
+    StageFailure stage_failure = 14;
+    Health health = 15;
+  }
+}
+
+// Daemon -> Worker local IPC stream frame.
+message DaemonMessage {
+  uint64 timestamp_unix_ms = 1;
+  oneof payload {
+    LoadShard load_shard = 10;
+    ReserveSession reserve_session = 11;
+    SubmitTurn submit_turn = 12;
+    CancelSession cancel_session = 13;
+    EvictSession evict_session = 14;
+    TokenAck token_ack = 15;
+    Shutdown shutdown = 16;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Services (§5.2, §6.1)
+// ---------------------------------------------------------------------------
+
+// :9444, server-auth TLS only
+service NodeEnrollment {
+  rpc Enroll(EnrollRequest) returns (EnrollResponse);
+}
+
+// :9443, mTLS required
+service NodeControl {
+  rpc Control(stream NodeMessage) returns (stream CoordinatorMessage);
+  rpc Tokens(stream TokenEvent) returns (stream TokenAck);
+  rpc RenewCertificate(RenewRequest) returns (RenewResponse);
+}
+
+// Local Unix domain socket IPC between daemon and compute worker
+service LocalWorker {
+  rpc Attach(stream WorkerMessage) returns (stream DaemonMessage);
+}

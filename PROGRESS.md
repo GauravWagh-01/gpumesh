@@ -78,13 +78,26 @@
 - [x] Resource-aware scheduling & benchmarks (`PipelineScheduler.planWithMetrics`, `SchedulingWeights`, `WorkerScore`, `rankWorkers`; `SchedulerOptimizationTest` at 125,062 plans/sec; `gpumesh_bench_pipeline` + `run_benchmarks.py` + `docs/architecture/M7_OPTIMIZATION_NOTES.md`)
 
 ## v2.1 Roadmap (`docs/architecture/ARCHITECTURE_v2.1.md`)
-- [ ] **v2.1 Freeze Checklist (§22.1):** Reconcile v1.2→v2 `GPMS` header codec, pin `llama.cpp` commit (split-layer, truncation, multi-seq), pin gRPC & qualify Windows AF_UNIX UDS, benchmark TLS activation transfer, set numeric TTFT/ITL/recovery targets
-- [ ] **v2-M1 — Control Plane, Daemon & Identity:** Unified Spring Boot + mTLS gRPC, Cluster CA + token enrollment, C++20 `gpumesh-worker-daemon` + local IPC, token commit/lifecycle + PostgreSQL schema, Model Catalog API
+- [x] **v2.1 Freeze Checklist (§22.1) — Baseline Verified (`docs/architecture/V2_FREEZE_REPORT.md`):** Reconciled v1.2→v2 `GPMS` header codec (`wire_protocol_v2.hpp` + `test_wire_v2.cpp`), verified pinned `llama.cpp` (`892a853fd8`) `llama_memory_seq_rm` / `n_seq_max` / `llama_batch_ext` (noting `llama.h:1122` output getters TODO), qualified Windows `AF_UNIX` UDS (`test_win_uds.cpp` on host), captured live baseline benchmarks (`TOKEN_ID` RTT p50 `42.8 us`, 64 KiB `1,940.57 MB/s`, `TensorBufferPool` `99.5%`), and documented §22.1 targets + remaining external gates (`protoc`, TLS benchmark, GPU `ms_per_layer_i`)
+- [ ] **v2-M1 — Control Plane, Daemon & Identity:** Unified Spring Boot + mTLS gRPC (`shared/protobuf/gpumesh_v2_control.proto` + `V2__v2_nodes_pipelines_sessions.sql` added), Cluster CA + token enrollment, C++20 `gpumesh-worker-daemon` + local IPC, token commit/lifecycle + PostgreSQL schema, Model Catalog API
 - [ ] **v2-M2 — Secure Multi-PC:** mTLS Data & Artifact planes (remove GPMA), `GPMS` v2 (`entry_count=1`), generation fencing, drain, link probing, 2+ PC Windows/Linux recovery validation
 - [ ] **v2-M3 — GPU & Architectures:** CUDA then Vulkan backends, partial offload, placement heuristic, KV admission control, qualify `mistral` then `qwen2` (`gemma2` stretch)
 - [ ] **v2-M4 — Continuous Batching & Desktop v2:** `FIRST`-owned `BatchScheduler`, chunked prefill, batched decode, preemption, paged KV, Desktop SQLite history + model selector + live topology
 
 ## Latest Run Log
+### 2026-12-23 — v2.1 Freeze Checklist (§22.1), `GPMS` v2 Wire Codec, Windows UDS Qualification & v2-M1 Proto/SQL
+- **GPMS v2 Wire Protocol & Windows `AF_UNIX` UDS (`wire_protocol_v2.hpp`, `test_wire_v2.cpp`, `test_win_uds.cpp`, `CMakeLists.txt`)**:
+  - Implemented §12 64-byte `FrameHeaderV2` + 64-byte `BatchEntryV2` little-endian codec, pre-allocation validation (`body_len <= 64 MiB`, 64-byte payload alignment, bounds & non-overlap checks, `TOKEN_ID`/`ACTIVATIONS` length checks), and `detect_gpms_version` (v1 54B vs v2 64B).
+  - Qualified Windows `AF_UNIX` stream sockets (`<afunix.h>` + Winsock2, 256-bit launch token + bidirectional IPC) on the host (`gpumesh_test_win_uds` **PASS** in `0.02s`; note AppContainer sandbox returns `WSAEACCES 10013` on `bind()`).
+  - C++20 fast CTest: **11/12 PASSED** inside sandbox + **1/1 PASSED** (`gpumesh_test_win_uds`) on host (**12/12 PASS**).
+- **v2.1 Freeze Checklist Report (`docs/architecture/V2_FREEZE_REPORT.md`)**:
+  - Verified pinned `llama.cpp` commit `892a853fd86852ea26e14c68d1202954b8b4b12d` (`llama_get_memory`, `llama_memory_seq_rm`, `n_seq_max`, `llama_batch_ext`; documented `llama.h:1122` `get_embeddings`/`get_logits` TODO for `llama_batch_ext`), `pom.xml` (`spring-boot 3.5.16`, `grpc 1.86.0`, `protobuf 4.37.0`), and live benchmarks (`TOKEN_ID` RTT p50 `42.8 us` / p95 `66.8 us` / p99 `85.5 us`, 64 KiB `ACTIVATION_DATA` `1,940.57 MB/s`, `TensorBufferPool` `99.5%` hit rate).
+- **v2-M1 Proto & Flyway Schema (`gpumesh_v2_control.proto`, `V2__v2_nodes_pipelines_sessions.sql`)**:
+  - Added `gpumesh.control.v2` protobuf contract (`NodeEnrollment`, `NodeControl`, `LocalWorker`) and additive Flyway PostgreSQL migration for §17 tables (`nodes`, `node_state_transitions`, `node_certificates`, `enrollment_tokens`, `pipelines`, `pipeline_stages`, `sessions`, `session_turns`, `session_token_batches`, `DROP TABLE IF EXISTS node_heartbeats`).
+- **Java 25 (`-Xlint:all -Werror`) & Python Checks**:
+  - Java suites: `ControlPlaneSelfTest` **14/14**, `HttpControlPlaneSelfTest` **9/9**, `RemoteWorkerSecurityTest` **7/7**, `SchedulerOptimizationTest` **7/7** (`119,515 plans/sec`), `EndToEndCoordinatorMockTest` **3/3**, `SessionRecoveryControlPlaneTest` **5/5** (**45/45 PASS**).
+  - `validate_specs.py`: **5/5 PASS**; `test_artifact_range_cache.py`: **7/7 PASS**; `test_artifact_auth.py`: **4/4 PASS**.
+
 ### 2026-12-23 — Responsive WinUI 3 Redesign, Full Settings Menu & v2 Architecture Reference
 - **Responsive WinUI 3 Desktop UI (`MainWindow.xaml`, `MainWindow.xaml.cs`)**:
   - Replaced non-firing `Window`-grid `VisualStateManager` triggers with a deterministic `Root.SizeChanged` responsive handler (`ApplyResponsiveLayout`) across `Wide` (`>= 980px`), `Medium` (`660–979px`), and `Compact` (`< 660px`) tiers: collapsible `SplitView` overlay drawer + hamburger toggle (`NavToggleButton`), adaptive `Model & sampling` (`5 -> 2 -> 1` cols), Cluster Monitor KPIs/buttons (`3 -> 1` cols), and Settings grids (`2/3 -> 1` cols).

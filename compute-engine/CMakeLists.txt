@@ -177,6 +177,23 @@ if(GPUMESH_BUILD_TESTS)
     gpumesh_apply_warnings(gpumesh_test_contracts)
     add_test(NAME gpumesh_test_contracts COMMAND gpumesh_test_contracts)
 
+    add_executable(gpumesh_test_wire_v2
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_wire_v2.cpp"
+    )
+    target_link_libraries(gpumesh_test_wire_v2 PRIVATE gpumesh_core)
+    gpumesh_apply_warnings(gpumesh_test_wire_v2)
+    add_test(NAME gpumesh_test_wire_v2 COMMAND gpumesh_test_wire_v2)
+
+    add_executable(gpumesh_test_win_uds
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_win_uds.cpp"
+    )
+    target_link_libraries(gpumesh_test_win_uds PRIVATE gpumesh_core Threads::Threads)
+    if(WIN32)
+        target_link_libraries(gpumesh_test_win_uds PRIVATE ws2_32)
+    endif()
+    gpumesh_apply_warnings(gpumesh_test_win_uds)
+    add_test(NAME gpumesh_test_win_uds COMMAND gpumesh_test_win_uds)
+
     add_executable(gpumesh_test_mock_backend
         "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_mock_backend.cpp"
     )
