@@ -308,6 +308,171 @@ int main() {
         }
     }
 
+    // ---- 3. Multi-sequence batched run_batch + chunked prefill parity ----
+    if (!prompt_tokens.empty() && single_ids.size() >= 4u) {
+        gpumesh::LlamaCppBackend batched;
+        batched.set_source_gguf_path(model_str);
+        batched.set_threads(8);
+        batched.set_max_batch_sequences(4u);
+        batched.set_max_batch_tokens(128u);
+        CHECK(batched.initialize(gpumesh::StageRole::SINGLE));
+
+        gpumesh::ShardAssignment assign{};
+        assign.model_id = "llama-3.2-1b-instruct";
+        assign.model_version = "1";
+        assign.start_layer = 0u;
+        assign.end_layer = 15u;
+        assign.role = gpumesh::StageRole::SINGLE;
+        CHECK(batched.load_model_shard(assign));
+
+        std::vector<int32_t> prompt_b;
+        CHECK(batched.tokenize("Two plus two equals", prompt_b, true));
+        CHECK(!prompt_b.empty());
+
+        gpumesh::LlamaCppBackend solo_b;
+        solo_b.set_source_gguf_path(model_str);
+        solo_b.set_threads(8);
+        CHECK(solo_b.initialize(gpumesh::StageRole::SINGLE));
+        CHECK(solo_b.load_model_shard(assign));
+        std::vector<int32_t> solo_b_ids;
+        std::string solo_err;
+        CHECK(run_greedy_single(solo_b, prompt_b, 4u, solo_b_ids, solo_err));
+        CHECK(solo_b_ids.size() == 4u);
+
+        const gpumesh::SessionConfig cfg_batch = make_greedy_config(256u, 4u);
+        CHECK(batched.allocate_kv_cache("batch-a", cfg_batch));
+        CHECK(batched.allocate_kv_cache("batch-b", cfg_batch));
+
+        // Chunk prompt_tokens of batch-a across 2 chunks (INV-3) while prefilling batch-b
+        const size_t split_a = std::max<size_t>(1u, prompt_tokens.size() / 2u);
+        const std::vector<int32_t> chunk_a0(prompt_tokens.begin(),
+                                            prompt_tokens.begin() + static_cast<ptrdiff_t>(split_a));
+        const std::vector<int32_t> chunk_a1(prompt_tokens.begin() + static_cast<ptrdiff_t>(split_a),
+                                            prompt_tokens.end());
+
+        gpumesh::BatchExecutionRequest r0{};
+        r0.batch_id = 1u;
+        r0.entries.push_back({"batch-a", 0u, 0u, gpumesh::BatchPhase::PREFILL,
+                              chunk_a1.empty(), false, make_token_tensor(chunk_a0)});
+        r0.entries.push_back({"batch-b", 1u, 0u, gpumesh::BatchPhase::PREFILL,
+                              true, false, make_token_tensor(prompt_b)});
+        const gpumesh::BatchExecutionResult b0 = batched.run_batch(r0);
+        CHECK(b0.status == gpumesh::ExecutionStatus::OK);
+        CHECK(b0.entries.size() == 2u);
+        if (b0.entries.size() == 2u) {
+            CHECK(b0.entries[0].result.status == gpumesh::ExecutionStatus::OK);
+            CHECK(!b0.entries[0].result.sampled_token_id.has_value());
+            CHECK(b0.entries[1].result.sampled_token_id.has_value());
+        }
+
+        std::vector<int32_t> batch_a_ids;
+        std::vector<int32_t> batch_b_ids;
+        if (b0.entries.size() == 2u && b0.entries[1].result.sampled_token_id.has_value()) {
+            batch_b_ids.push_back(*b0.entries[1].result.sampled_token_id);
+        }
+
+        // Mixed batch: final prefill chunk of batch-a + decode step of batch-b
+        gpumesh::BatchExecutionRequest r1{};
+        r1.batch_id = 2u;
+        r1.entries.push_back({"batch-a", 0u, static_cast<uint32_t>(split_a),
+                              gpumesh::BatchPhase::PREFILL, true, false,
+                              make_token_tensor(chunk_a1)});
+        r1.entries.push_back({"batch-b", 1u, static_cast<uint32_t>(prompt_b.size()),
+                              gpumesh::BatchPhase::DECODE, true, false,
+                              make_token_tensor({batch_b_ids.back()})});
+        const gpumesh::BatchExecutionResult b1 = batched.run_batch(r1);
+        CHECK(b1.status == gpumesh::ExecutionStatus::OK);
+        if (b1.entries.size() == 2u) {
+            CHECK(b1.entries[0].result.sampled_token_id.has_value());
+            CHECK(b1.entries[1].result.sampled_token_id.has_value());
+            if (b1.entries[0].result.sampled_token_id.has_value()) {
+                batch_a_ids.push_back(*b1.entries[0].result.sampled_token_id);
+            }
+            if (b1.entries[1].result.sampled_token_id.has_value()) {
+                batch_b_ids.push_back(*b1.entries[1].result.sampled_token_id);
+            }
+        }
+
+        uint32_t pos_a = static_cast<uint32_t>(prompt_tokens.size());
+        uint32_t pos_b = static_cast<uint32_t>(prompt_b.size()) + 1u;
+        for (int step = 0; step < 3 && !batch_a_ids.empty() && !batch_b_ids.empty(); ++step) {
+            gpumesh::BatchExecutionRequest rd{};
+            rd.batch_id = static_cast<uint64_t>(3 + step);
+            rd.entries.push_back({"batch-a", 0u, pos_a, gpumesh::BatchPhase::DECODE,
+                                  true, false, make_token_tensor({batch_a_ids.back()})});
+            if (batch_b_ids.size() < 4u) {
+                rd.entries.push_back({"batch-b", 1u, pos_b, gpumesh::BatchPhase::DECODE,
+                                      true, false, make_token_tensor({batch_b_ids.back()})});
+            }
+            const gpumesh::BatchExecutionResult bd = batched.run_batch(rd);
+            CHECK(bd.status == gpumesh::ExecutionStatus::OK);
+            if (!bd.entries.empty() && bd.entries[0].result.sampled_token_id.has_value()) {
+                batch_a_ids.push_back(*bd.entries[0].result.sampled_token_id);
+                ++pos_a;
+            }
+            if (bd.entries.size() > 1u && bd.entries[1].result.sampled_token_id.has_value()) {
+                batch_b_ids.push_back(*bd.entries[1].result.sampled_token_id);
+                ++pos_b;
+            }
+        }
+
+        CHECK(batch_a_ids.size() == 4u);
+        CHECK(batch_b_ids.size() == 4u);
+        std::cout << "[INFO] batched chunked-a tokens:";
+        for (int32_t id : batch_a_ids) {
+            std::cout << ' ' << id;
+        }
+        std::cout << "\n[INFO] batched b tokens:";
+        for (int32_t id : batch_b_ids) {
+            std::cout << ' ' << id;
+        }
+        std::cout << '\n';
+
+        // Compare chunked batched-a against a chunked solo-a baseline (llama.cpp Q4_K_M
+        // matmul kernels can nudge near-tie logits by ~0.05-0.2 across different n_tokens
+        // batch shapes, e.g., token 6864 " capital" vs 469 " E" after "Paris. The").
+        gpumesh::LlamaCppBackend solo_a_chunked;
+        solo_a_chunked.set_source_gguf_path(model_str);
+        solo_a_chunked.set_threads(8);
+        solo_a_chunked.set_max_batch_sequences(4u);
+        solo_a_chunked.set_max_batch_tokens(128u);
+        CHECK(solo_a_chunked.initialize(gpumesh::StageRole::SINGLE));
+        CHECK(solo_a_chunked.load_model_shard(assign));
+        CHECK(solo_a_chunked.allocate_kv_cache("solo-a", cfg_batch));
+        (void)solo_a_chunked.run_batch(
+            {1u, 1u, {{"solo-a", 0u, 0u, gpumesh::BatchPhase::PREFILL, false, false,
+                       make_token_tensor(chunk_a0)}}});
+        const auto sa1 = solo_a_chunked.run_batch(
+            {2u, 1u, {{"solo-a", 0u, static_cast<uint32_t>(split_a),
+                       gpumesh::BatchPhase::PREFILL, true, false,
+                       make_token_tensor(chunk_a1)}}});
+        std::vector<int32_t> solo_a_chunked_ids;
+        if (!sa1.entries.empty() && sa1.entries[0].result.sampled_token_id.has_value()) {
+            solo_a_chunked_ids.push_back(*sa1.entries[0].result.sampled_token_id);
+        }
+        uint32_t sa_pos = static_cast<uint32_t>(prompt_tokens.size());
+        for (int step = 0; step < 3 && !solo_a_chunked_ids.empty(); ++step) {
+            const auto sd = solo_a_chunked.run_batch(
+                {static_cast<uint64_t>(3 + step), 1u,
+                 {{"solo-a", 0u, sa_pos, gpumesh::BatchPhase::DECODE, true, false,
+                   make_token_tensor({solo_a_chunked_ids.back()})}}});
+            if (!sd.entries.empty() && sd.entries[0].result.sampled_token_id.has_value()) {
+                solo_a_chunked_ids.push_back(*sd.entries[0].result.sampled_token_id);
+                ++sa_pos;
+            }
+        }
+        CHECK(solo_a_chunked_ids.size() == 4u);
+        for (size_t i = 0; i < std::min(batch_a_ids.size(), solo_a_chunked_ids.size()); ++i) {
+            CHECK(batch_a_ids[i] == solo_a_chunked_ids[i]);
+        }
+        for (size_t i = 0; i < std::min(batch_b_ids.size(), solo_b_ids.size()); ++i) {
+            CHECK(batch_b_ids[i] == solo_b_ids[i]);
+        }
+        solo_a_chunked.evict_session("solo-a");
+        batched.evict_session("batch-a");
+        batched.evict_session("batch-b");
+    }
+
     std::filesystem::remove_all(temp_root, ec);
     if (g_failures != 0) {
         std::cerr << g_failures << " live llama.cpp check(s) failed.\n";

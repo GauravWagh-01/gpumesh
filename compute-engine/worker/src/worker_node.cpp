@@ -5,6 +5,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstddef>
+#include <limits>
 #include <utility>
 
 #include "gpumesh/wire_protocol.hpp"
@@ -214,10 +215,30 @@ bool WorkerNode::start() {
 
     stale_generation_drops_.store(0u, std::memory_order_release);
     protocol_errors_.store(0u, std::memory_order_release);
+
+    if (config_.enable_continuous_batching &&
+        (config_.role == StageRole::FIRST || config_.role == StageRole::SINGLE)) {
+        BatchSchedulerConfig sched_cfg = config_.batch_scheduler;
+        if (config_.security_mode == DataPlaneSecurityMode::MTLS ||
+            sched_cfg.pipeline_generation_id == 0u) {
+            sched_cfg.pipeline_generation_id =
+                pipeline_generation_id_.load(std::memory_order_acquire);
+        }
+        std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
+        batch_scheduler_ = std::make_unique<BatchScheduler>(sched_cfg);
+    } else {
+        std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
+        batch_scheduler_.reset();
+    }
+
     running_.store(true, std::memory_order_release);
 
     if (config_.role != StageRole::SINGLE) {
         accept_thread_ = std::thread(&WorkerNode::accept_loop, this);
+    }
+    if (config_.enable_continuous_batching &&
+        (config_.role == StageRole::FIRST || config_.role == StageRole::SINGLE)) {
+        scheduler_thread_ = std::thread(&WorkerNode::scheduler_loop, this);
     }
 
     return true;
@@ -268,9 +289,13 @@ void WorkerNode::set_next_endpoint(std::string host, uint16_t port) {
 }
 
 void WorkerNode::stop() {
-    if (!running_.exchange(false, std::memory_order_acq_rel)) {
-        return;
+    {
+        std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
+        if (!running_.exchange(false, std::memory_order_acq_rel)) {
+            return;
+        }
     }
+    scheduler_cv_.notify_all();
 
     server_.close();
     bound_port_.store(0u, std::memory_order_release);
@@ -284,6 +309,11 @@ void WorkerNode::stop() {
         }
         next_hop_mtls_ctx_.reset();
         next_hop_link_seq_ = 1u;
+    }
+
+    if (scheduler_thread_.joinable() &&
+        scheduler_thread_.get_id() != std::this_thread::get_id()) {
+        scheduler_thread_.join();
     }
 
     {
@@ -356,6 +386,13 @@ uint64_t WorkerNode::pipeline_generation_id() const noexcept {
 
 void WorkerNode::set_pipeline_generation(uint64_t generation_id) {
     pipeline_generation_id_.store(generation_id, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
+        if (batch_scheduler_) {
+            batch_scheduler_->set_pipeline_generation(generation_id);
+        }
+    }
+    scheduler_cv_.notify_all();
 }
 
 bool WorkerNode::update_revoked_serials(
@@ -549,6 +586,409 @@ bool WorkerNode::run_session_prompt(uint64_t session_id,
     return true;
 }
 
+bool WorkerNode::submit_batched_turn(uint64_t session_id,
+                                     const std::vector<int32_t>& prompt_tokens,
+                                     const SessionConfig& config,
+                                     std::array<uint8_t, 16> turn_id) {
+    if (!running_.load(std::memory_order_acquire) || !backend_ || prompt_tokens.empty()) {
+        return false;
+    }
+    if (!config_.enable_continuous_batching) {
+        return false;
+    }
+    if (config_.role != StageRole::SINGLE && config_.role != StageRole::FIRST) {
+        return false;
+    }
+
+    auto state = get_or_create_session(session_id,
+                                       /*sequence_id=*/0u,
+                                       config,
+                                       /*create_if_missing=*/true);
+    if (!state) {
+        return false;
+    }
+
+    bool alloc_failed = false;
+    bool allocated_here = false;
+    {
+        std::lock_guard<std::mutex> lock(state->step_mutex);
+        if (state->finished) {
+            return false;
+        }
+        state->config = config;
+        if (!state->kv_allocated) {
+            if (!backend_->allocate_kv_cache(state->session_id_str, state->config)) {
+                alloc_failed = true;
+            } else {
+                state->kv_allocated = true;
+                allocated_here = true;
+            }
+        }
+    }
+
+    if (alloc_failed) {
+        finish_session(state, ExecutionStatus::ERROR, "allocate_kv_cache failed");
+        return false;
+    }
+
+    bool submitted = false;
+    {
+        std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
+        if (batch_scheduler_) {
+            submitted = batch_scheduler_->submit_turn(session_id, prompt_tokens, config, turn_id);
+        }
+    }
+    if (!submitted) {
+        if (allocated_here) {
+            finish_session(state, ExecutionStatus::ERROR, "BatchScheduler::submit_turn failed");
+        }
+        return false;
+    }
+
+    scheduler_cv_.notify_one();
+    return true;
+}
+
+bool WorkerNode::cancel_batched_session(uint64_t session_id) {
+    if (!config_.enable_continuous_batching) {
+        return false;
+    }
+
+    bool cancelled = false;
+    {
+        std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
+        if (batch_scheduler_) {
+            cancelled = batch_scheduler_->cancel_session(session_id);
+        }
+    }
+    if (!cancelled) {
+        return false;
+    }
+
+    scheduler_cv_.notify_all();
+    auto state = get_or_create_session(session_id,
+                                       /*sequence_id=*/0u,
+                                       config_.default_session_config,
+                                       /*create_if_missing=*/false);
+    if (state) {
+        finish_session(state, ExecutionStatus::ERROR, "session cancelled");
+    }
+    return true;
+}
+
+uint64_t WorkerNode::batch_scheduler_stale_drops() const noexcept {
+    std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
+    return batch_scheduler_ ? batch_scheduler_->stale_generation_drops() : 0u;
+}
+
+std::size_t WorkerNode::batch_scheduler_inflight_batches() const noexcept {
+    std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
+    return batch_scheduler_ ? batch_scheduler_->inflight_batches() : 0u;
+}
+
+void WorkerNode::scheduler_loop() {
+    while (running_.load(std::memory_order_acquire)) {
+        ScheduledBatch batch{};
+        bool has_batch = false;
+        {
+            std::unique_lock<std::mutex> lock(batch_scheduler_mutex_);
+            scheduler_cv_.wait(lock, [this, &batch, &has_batch]() {
+                if (!running_.load(std::memory_order_acquire)) {
+                    return true;
+                }
+                if (!batch_scheduler_) {
+                    return false;
+                }
+                has_batch = batch_scheduler_->next_batch(batch);
+                return has_batch;
+            });
+        }
+
+        if (!running_.load(std::memory_order_acquire)) {
+            break;
+        }
+        if (!has_batch || batch.entries.empty()) {
+            continue;
+        }
+
+        BatchExecutionRequest batch_req{};
+        batch_req.batch_id = batch.batch_id;
+        batch_req.pipeline_generation_id = batch.pipeline_generation_id;
+        batch_req.entries.reserve(batch.entries.size());
+
+        for (const ScheduledBatchEntry& se : batch.entries) {
+            BatchExecutionEntry entry{};
+            entry.session_id = se.session_id_str.empty()
+                                   ? std::to_string(se.session_id)
+                                   : se.session_id_str;
+            entry.sequence_id = se.sequence_id;
+            entry.sequence_pos = se.sequence_pos;
+            entry.phase = se.phase;
+            entry.output_requested = se.output_requested;
+            entry.truncate = se.truncate;
+            if (se.phase == BatchPhase::DECODE && se.tokens.size() == 1u) {
+                entry.payload = make_single_token_tensor(se.tokens[0]);
+            } else {
+                entry.payload = make_prompt_token_tensor(se.tokens);
+            }
+            batch_req.entries.push_back(std::move(entry));
+        }
+
+        const BatchExecutionResult batch_res = backend_->run_batch(batch_req);
+        if (!running_.load(std::memory_order_acquire)) {
+            break;
+        }
+
+        if (config_.role == StageRole::SINGLE) {
+            handle_single_batch_result(batch, batch_res);
+        } else {
+            handle_first_batch_result(batch, batch_res);
+        }
+    }
+}
+
+void WorkerNode::fail_scheduled_batch(const ScheduledBatch& batch,
+                                      const std::string& error) {
+    for (const ScheduledBatchEntry& se : batch.entries) {
+        {
+            std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
+            if (batch_scheduler_) {
+                batch_scheduler_->evict_session(se.session_id);
+            }
+        }
+        auto state = get_or_create_session(
+            se.session_id, se.sequence_id, config_.default_session_config, false);
+        if (state) {
+            finish_session(state, ExecutionStatus::ERROR, error);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
+        if (batch_scheduler_) {
+            batch_scheduler_->on_credit(batch.batch_id, batch.pipeline_generation_id);
+        }
+    }
+    scheduler_cv_.notify_all();
+}
+
+void WorkerNode::handle_single_batch_result(const ScheduledBatch& batch,
+                                            const BatchExecutionResult& batch_res) {
+    if (batch_res.status == ExecutionStatus::ERROR ||
+        batch_res.entries.size() != batch.entries.size()) {
+        const std::string err = batch_res.error_message.empty()
+                                    ? "SINGLE batched execution failed"
+                                    : batch_res.error_message;
+        fail_scheduled_batch(batch, err);
+        return;
+    }
+
+    for (std::size_t i = 0; i < batch.entries.size(); ++i) {
+        const ScheduledBatchEntry& se = batch.entries[i];
+        const BatchExecutionEntryResult& entry_res = batch_res.entries[i];
+        const ExecutionResult& er = entry_res.result;
+
+        auto state = get_or_create_session(
+            se.session_id, se.sequence_id, config_.default_session_config, false);
+        const uint32_t next_pos =
+            (entry_res.next_sequence_pos != 0u)
+                ? entry_res.next_sequence_pos
+                : (se.sequence_pos + static_cast<uint32_t>(se.tokens.size()));
+
+        if (state) {
+            std::lock_guard<std::mutex> lock(state->step_mutex);
+            if (!state->finished) {
+                state->next_sequence_pos = next_pos;
+                if (se.phase == BatchPhase::PREFILL && se.output_requested) {
+                    state->prefill_done = true;
+                }
+            }
+        }
+
+        if (er.status == ExecutionStatus::ERROR) {
+            {
+                std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
+                if (batch_scheduler_) {
+                    batch_scheduler_->evict_session(se.session_id);
+                }
+            }
+            const std::string err = er.error_message.empty()
+                                        ? "SINGLE batched entry failed"
+                                        : er.error_message;
+            if (state) {
+                finish_session(state, ExecutionStatus::ERROR, err);
+            }
+            continue;
+        }
+
+        if (!se.output_requested) {
+            continue;
+        }
+
+        if (!er.sampled_token_id.has_value()) {
+            {
+                std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
+                if (batch_scheduler_) {
+                    batch_scheduler_->evict_session(se.session_id);
+                }
+            }
+            if (state) {
+                finish_session(state, ExecutionStatus::ERROR, "SINGLE backend returned no token");
+            }
+            continue;
+        }
+
+        const int32_t token_id = *er.sampled_token_id;
+        const bool is_final = (er.status == ExecutionStatus::STOP_EOS ||
+                               er.status == ExecutionStatus::STOP_MAX_TOKENS);
+
+        if (config_.on_token_event) {
+            config_.on_token_event(se.session_id, next_pos, token_id, is_final, er.status);
+        }
+
+        notify_scheduler_decode_token(
+            se.session_id, next_pos, token_id, er.status, batch.pipeline_generation_id);
+
+        if (is_final && state) {
+            finish_session(state, er.status, "");
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
+        if (batch_scheduler_) {
+            batch_scheduler_->on_credit(batch.batch_id, batch.pipeline_generation_id);
+        }
+    }
+    scheduler_cv_.notify_all();
+}
+
+void WorkerNode::handle_first_batch_result(const ScheduledBatch& batch,
+                                           const BatchExecutionResult& batch_res) {
+    if (batch_res.status == ExecutionStatus::ERROR ||
+        batch_res.entries.size() != batch.entries.size()) {
+        const std::string err = batch_res.error_message.empty()
+                                    ? "FIRST batched execution failed"
+                                    : batch_res.error_message;
+        fail_scheduled_batch(batch, err);
+        return;
+    }
+
+    std::vector<net::FrameEntryV2> out_entries;
+    std::vector<const Tensor*> out_tensors;
+    std::vector<std::shared_ptr<SessionState>> out_states;
+    out_entries.reserve(batch.entries.size());
+    out_tensors.reserve(batch.entries.size());
+    out_states.reserve(batch.entries.size());
+
+    for (std::size_t i = 0; i < batch.entries.size(); ++i) {
+        const ScheduledBatchEntry& se = batch.entries[i];
+        const BatchExecutionEntryResult& entry_res = batch_res.entries[i];
+        const ExecutionResult& er = entry_res.result;
+
+        auto state = get_or_create_session(
+            se.session_id, se.sequence_id, config_.default_session_config, false);
+        const uint32_t next_pos =
+            (entry_res.next_sequence_pos != 0u)
+                ? entry_res.next_sequence_pos
+                : (se.sequence_pos + static_cast<uint32_t>(se.tokens.size()));
+
+        if (state) {
+            std::lock_guard<std::mutex> lock(state->step_mutex);
+            if (!state->finished) {
+                state->next_sequence_pos = next_pos;
+                if (se.phase == BatchPhase::PREFILL && se.output_requested) {
+                    state->prefill_done = true;
+                }
+            }
+        }
+
+        if (er.status == ExecutionStatus::ERROR || !er.output_activation.has_value()) {
+            {
+                std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
+                if (batch_scheduler_) {
+                    batch_scheduler_->evict_session(se.session_id);
+                }
+            }
+            const std::string err = er.error_message.empty()
+                                        ? "FIRST batched execution produced no activation"
+                                        : er.error_message;
+            if (has_next_endpoint()) {
+                (void)send_error_to_next_hop(
+                    se.session_id, se.sequence_id, se.sequence_pos, /*stage_id=*/0u, err);
+            }
+            if (state) {
+                finish_session(state, ExecutionStatus::ERROR, err);
+            }
+            continue;
+        }
+
+        net::FrameEntryV2 fe{};
+        fe.session_id = encode_u64_to_uuid(se.session_id);
+        fe.turn_id = se.turn_id;
+        fe.sequence_id = se.sequence_id;
+        fe.sequence_pos = se.sequence_pos;
+        fe.token_count = (er.output_activation->dims[1] > 0u)
+                             ? er.output_activation->dims[1]
+                             : static_cast<uint32_t>(se.tokens.size());
+        fe.token_index = 0u;
+        fe.phase = (se.phase == BatchPhase::PREFILL) ? BatchPhaseV2::PREFILL : BatchPhaseV2::DECODE;
+        fe.entry_flags = 0u;
+        if (se.output_requested) {
+            fe.entry_flags |= ENTRY_FLAG_OUTPUT_REQUESTED;
+        }
+        if (se.truncate) {
+            fe.entry_flags |= ENTRY_FLAG_TRUNCATE;
+        }
+        fe.status = 0u;
+        fe.reserved = 0u;
+
+        out_entries.push_back(fe);
+        out_tensors.push_back(&(*er.output_activation));
+        out_states.push_back(std::move(state));
+    }
+
+    if (out_entries.empty()) {
+        {
+            std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
+            if (batch_scheduler_) {
+                batch_scheduler_->on_credit(batch.batch_id, batch.pipeline_generation_id);
+            }
+        }
+        scheduler_cv_.notify_all();
+        return;
+    }
+
+    std::vector<uint8_t> packed_payload;
+    if (!pack_v2_activations(out_entries, out_tensors, packed_payload) ||
+        !send_v2_to_next_hop(FrameTypeV2::ACTIVATIONS,
+                             out_entries,
+                             packed_payload.data(),
+                             packed_payload.size(),
+                             batch.batch_id)) {
+        for (std::size_t i = 0; i < out_entries.size(); ++i) {
+            const uint64_t sid = decode_uuid_to_u64(out_entries[i].session_id);
+            {
+                std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
+                if (batch_scheduler_) {
+                    batch_scheduler_->evict_session(sid);
+                }
+            }
+            if (out_states[i]) {
+                finish_session(out_states[i],
+                               ExecutionStatus::ERROR,
+                               "FIRST failed to send batched activation to next hop");
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
+            if (batch_scheduler_) {
+                batch_scheduler_->on_credit(batch.batch_id, batch.pipeline_generation_id);
+            }
+        }
+        scheduler_cv_.notify_all();
+    }
+}
+
 void WorkerNode::accept_loop() {
     while (running_.load(std::memory_order_acquire)) {
         net::TcpSocket accepted = server_.accept_one(kAcceptPollTimeoutMs);
@@ -687,8 +1127,7 @@ void WorkerNode::handle_mtls_connection(std::shared_ptr<net::MtlsSocket> socket,
             continue;
         }
 
-        if (header.frame_type == FrameTypeV2::PONG ||
-            header.frame_type == FrameTypeV2::CREDIT) {
+        if (header.frame_type == FrameTypeV2::PONG) {
             continue;
         }
 
@@ -734,119 +1173,140 @@ bool WorkerNode::dispatch_mtls_frame(const FrameHeaderV2& header,
 
     switch (header.frame_type) {
         case FrameTypeV2::ACTIVATIONS: {
-            if (entries.size() != 1u || header.dtype != WireDtypeV2::F32) {
+            if (entries.empty() || header.dtype != WireDtypeV2::F32) {
                 protocol_errors_.fetch_add(1u, std::memory_order_relaxed);
                 return false;
             }
-            const net::FrameEntryV2& entry = entries[0];
-            if (entry.token_count == 0u || entry.payload_len == 0u) {
-                protocol_errors_.fetch_add(1u, std::memory_order_relaxed);
-                return false;
-            }
-            const uint64_t stride = 4ull * static_cast<uint64_t>(entry.token_count);
-            if ((static_cast<uint64_t>(entry.payload_len) % stride) != 0ull) {
-                protocol_errors_.fetch_add(1u, std::memory_order_relaxed);
-                return false;
-            }
-            const uint64_t offset = static_cast<uint64_t>(entry.payload_offset);
-            const uint64_t len = static_cast<uint64_t>(entry.payload_len);
-            if (offset > payload.size() || len > payload.size() - offset) {
-                protocol_errors_.fetch_add(1u, std::memory_order_relaxed);
-                return false;
-            }
-            const uint32_t hidden_dim = static_cast<uint32_t>(len / stride);
-            if (hidden_dim == 0u) {
-                protocol_errors_.fetch_add(1u, std::memory_order_relaxed);
-                return false;
-            }
+            if (entries.size() == 1u && !config_.enable_continuous_batching) {
+                const net::FrameEntryV2& entry = entries[0];
+                if (entry.token_count == 0u || entry.payload_len == 0u) {
+                    protocol_errors_.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                const uint64_t stride = 4ull * static_cast<uint64_t>(entry.token_count);
+                if ((static_cast<uint64_t>(entry.payload_len) % stride) != 0ull) {
+                    protocol_errors_.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                const uint64_t offset = static_cast<uint64_t>(entry.payload_offset);
+                const uint64_t len = static_cast<uint64_t>(entry.payload_len);
+                if (offset > payload.size() || len > payload.size() - offset) {
+                    protocol_errors_.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                const uint32_t hidden_dim = static_cast<uint32_t>(len / stride);
+                if (hidden_dim == 0u) {
+                    protocol_errors_.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
 
-            Tensor activation{};
-            activation.data_type = DataType::FP32;
-            activation.dims = {1u, entry.token_count, hidden_dim, 1u};
-            activation.data.assign(
-                payload.begin() + static_cast<std::ptrdiff_t>(offset),
-                payload.begin() + static_cast<std::ptrdiff_t>(offset + len));
+                Tensor activation{};
+                activation.data_type = DataType::FP32;
+                activation.dims = {1u, entry.token_count, hidden_dim, 1u};
+                activation.data.assign(
+                    payload.begin() + static_cast<std::ptrdiff_t>(offset),
+                    payload.begin() + static_cast<std::ptrdiff_t>(offset + len));
 
-            const uint64_t session_id = decode_uuid_to_u64(entry.session_id);
-            return process_activation(session_id,
-                                      entry.sequence_id,
-                                      entry.sequence_pos,
-                                      static_cast<uint16_t>(header.stage_index),
-                                      /*tensor_id=*/0u,
-                                      std::move(activation));
+                const uint64_t session_id = decode_uuid_to_u64(entry.session_id);
+                return process_activation(session_id,
+                                          entry.sequence_id,
+                                          entry.sequence_pos,
+                                          static_cast<uint16_t>(header.stage_index),
+                                          /*tensor_id=*/0u,
+                                          std::move(activation));
+            }
+            return handle_mtls_activations_batch(header, entries, payload);
         }
 
         case FrameTypeV2::TOKEN_ID: {
-            if (entries.size() != 1u) {
+            if (entries.empty()) {
                 protocol_errors_.fetch_add(1u, std::memory_order_relaxed);
                 return false;
             }
-            const net::FrameEntryV2& entry = entries[0];
-            const uint64_t offset = static_cast<uint64_t>(entry.payload_offset);
-            if (entry.payload_len != 4u || offset > payload.size() || 4u > payload.size() - offset) {
-                protocol_errors_.fetch_add(1u, std::memory_order_relaxed);
-                return false;
+            if (entries.size() == 1u && !config_.enable_continuous_batching) {
+                const net::FrameEntryV2& entry = entries[0];
+                const uint64_t offset = static_cast<uint64_t>(entry.payload_offset);
+                if (entry.payload_len != 4u || offset > payload.size() || 4u > payload.size() - offset) {
+                    protocol_errors_.fetch_add(1u, std::memory_order_relaxed);
+                    return false;
+                }
+                const int32_t token_id =
+                    static_cast<int32_t>(detail::read_le_u32(payload.data() + offset));
+                const uint64_t session_id = decode_uuid_to_u64(entry.session_id);
+                return process_token(session_id, entry.sequence_id, entry.sequence_pos, token_id);
             }
-            const int32_t token_id =
-                static_cast<int32_t>(detail::read_le_u32(payload.data() + offset));
-            const uint64_t session_id = decode_uuid_to_u64(entry.session_id);
-            return process_token(session_id, entry.sequence_id, entry.sequence_pos, token_id);
+            return handle_mtls_tokens_batch(header, entries, payload);
         }
 
         case FrameTypeV2::DECODE_COMPLETE: {
-            if (entries.size() != 1u) {
+            if (entries.empty()) {
                 protocol_errors_.fetch_add(1u, std::memory_order_relaxed);
                 return false;
             }
-            const net::FrameEntryV2& entry = entries[0];
-            const uint64_t session_id = decode_uuid_to_u64(entry.session_id);
-            const ExecutionStatus status = stop_reason_to_status(entry.status);
-            return process_terminal(session_id,
-                                    entry.sequence_id,
-                                    entry.sequence_pos,
-                                    static_cast<uint16_t>(header.stage_index),
-                                    status,
-                                    /*error_msg=*/"",
-                                    /*is_decode_complete=*/true,
-                                    /*is_cancel=*/false,
-                                    nullptr,
-                                    nullptr);
+            if (entries.size() == 1u && !config_.enable_continuous_batching) {
+                const net::FrameEntryV2& entry = entries[0];
+                const uint64_t session_id = decode_uuid_to_u64(entry.session_id);
+                const ExecutionStatus status = stop_reason_to_status(entry.status);
+                return process_terminal(session_id,
+                                        entry.sequence_id,
+                                        entry.sequence_pos,
+                                        static_cast<uint16_t>(header.stage_index),
+                                        status,
+                                        /*error_msg=*/"",
+                                        /*is_decode_complete=*/true,
+                                        /*is_cancel=*/false,
+                                        nullptr,
+                                        nullptr);
+            }
+            return handle_mtls_decode_complete_batch(header, entries);
         }
 
         case FrameTypeV2::ERROR: {
-            if (entries.size() > 1u) {
-                protocol_errors_.fetch_add(1u, std::memory_order_relaxed);
-                return false;
-            }
             if (entries.empty()) {
                 return true;
             }
-            const net::FrameEntryV2& entry = entries[0];
-            const uint64_t session_id = decode_uuid_to_u64(entry.session_id);
-            std::string error_msg;
-            const uint64_t offset = static_cast<uint64_t>(entry.payload_offset);
-            const uint64_t len = static_cast<uint64_t>(entry.payload_len);
-            if (len > 0u && offset <= payload.size() && len <= payload.size() - offset) {
-                error_msg.assign(reinterpret_cast<const char*>(payload.data() + offset),
-                                 static_cast<std::size_t>(len));
+            if (entries.size() == 1u && !config_.enable_continuous_batching) {
+                const net::FrameEntryV2& entry = entries[0];
+                const uint64_t session_id = decode_uuid_to_u64(entry.session_id);
+                std::string error_msg;
+                const uint64_t offset = static_cast<uint64_t>(entry.payload_offset);
+                const uint64_t len = static_cast<uint64_t>(entry.payload_len);
+                if (len > 0u && offset <= payload.size() && len <= payload.size() - offset) {
+                    error_msg.assign(reinterpret_cast<const char*>(payload.data() + offset),
+                                     static_cast<std::size_t>(len));
+                }
+                if (error_msg.empty()) {
+                    error_msg = "remote session error";
+                }
+                return process_terminal(session_id,
+                                        entry.sequence_id,
+                                        entry.sequence_pos,
+                                        static_cast<uint16_t>(header.stage_index),
+                                        ExecutionStatus::ERROR,
+                                        error_msg,
+                                        /*is_decode_complete=*/false,
+                                        /*is_cancel=*/false,
+                                        nullptr,
+                                        nullptr);
             }
-            if (error_msg.empty()) {
-                error_msg = "remote session error";
+            return handle_mtls_error_batch(header, entries, payload);
+        }
+
+        case FrameTypeV2::CREDIT: {
+            if (config_.enable_continuous_batching && config_.role == StageRole::FIRST) {
+                {
+                    std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
+                    if (batch_scheduler_) {
+                        batch_scheduler_->on_credit(header.batch_id,
+                                                    header.pipeline_generation_id);
+                    }
+                }
+                scheduler_cv_.notify_all();
             }
-            return process_terminal(session_id,
-                                    entry.sequence_id,
-                                    entry.sequence_pos,
-                                    static_cast<uint16_t>(header.stage_index),
-                                    ExecutionStatus::ERROR,
-                                    error_msg,
-                                    /*is_decode_complete=*/false,
-                                    /*is_cancel=*/false,
-                                    nullptr,
-                                    nullptr);
+            return true;
         }
 
         case FrameTypeV2::HELLO:
-        case FrameTypeV2::CREDIT:
         case FrameTypeV2::PING:
         case FrameTypeV2::PONG:
             return true;
@@ -854,6 +1314,523 @@ bool WorkerNode::dispatch_mtls_frame(const FrameHeaderV2& header,
 
     protocol_errors_.fetch_add(1u, std::memory_order_relaxed);
     return false;
+}
+
+bool WorkerNode::handle_mtls_activations_batch(const FrameHeaderV2& header,
+                                               const std::vector<net::FrameEntryV2>& entries,
+                                               const std::vector<uint8_t>& payload) {
+    struct ParsedActivationEntry {
+        std::size_t wire_idx = 0;
+        uint64_t session_id = 0;
+        std::shared_ptr<SessionState> state{};
+        BatchExecutionEntry exec_entry{};
+    };
+
+    std::vector<ParsedActivationEntry> parsed;
+    parsed.reserve(entries.size());
+
+    // Validate wire payloads before touching backend state so protocol errors reject cleanly.
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const net::FrameEntryV2& entry = entries[i];
+        if ((entry.entry_flags & ENTRY_FLAG_SKIPPED) != 0u) {
+            continue;
+        }
+        if (entry.token_count == 0u || entry.payload_len == 0u) {
+            protocol_errors_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        const uint64_t stride = 4ull * static_cast<uint64_t>(entry.token_count);
+        if ((static_cast<uint64_t>(entry.payload_len) % stride) != 0ull) {
+            protocol_errors_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        const uint64_t offset = static_cast<uint64_t>(entry.payload_offset);
+        const uint64_t len = static_cast<uint64_t>(entry.payload_len);
+        if (offset > payload.size() || len > payload.size() - offset) {
+            protocol_errors_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        const uint32_t hidden_dim = static_cast<uint32_t>(len / stride);
+        if (hidden_dim == 0u) {
+            protocol_errors_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+
+        if (config_.role != StageRole::MIDDLE && config_.role != StageRole::LAST) {
+            continue;
+        }
+
+        const uint64_t session_id = decode_uuid_to_u64(entry.session_id);
+        auto state = get_or_create_session(session_id,
+                                           entry.sequence_id,
+                                           config_.default_session_config,
+                                           /*create_if_missing=*/true);
+        if (!state) {
+            continue;
+        }
+
+        bool is_finished = false;
+        bool alloc_failed = false;
+        {
+            std::lock_guard<std::mutex> lock(state->step_mutex);
+            if (state->finished) {
+                is_finished = true;
+            } else if (!state->kv_allocated) {
+                if (!backend_->allocate_kv_cache(state->session_id_str, state->config)) {
+                    alloc_failed = true;
+                } else {
+                    state->kv_allocated = true;
+                }
+            }
+        }
+        if (is_finished) {
+            continue;
+        }
+        if (alloc_failed) {
+            const std::string err = "allocate_kv_cache failed";
+            (void)send_error_to_next_hop(session_id,
+                                         entry.sequence_id,
+                                         entry.sequence_pos,
+                                         static_cast<uint16_t>(header.stage_index + 1u),
+                                         err);
+            finish_session(state, ExecutionStatus::ERROR, err);
+            continue;
+        }
+
+        Tensor activation{};
+        activation.data_type = DataType::FP32;
+        activation.dims = {1u, entry.token_count, hidden_dim, 1u};
+        activation.data.assign(
+            payload.begin() + static_cast<std::ptrdiff_t>(offset),
+            payload.begin() + static_cast<std::ptrdiff_t>(offset + len));
+
+        ParsedActivationEntry item{};
+        item.wire_idx = i;
+        item.session_id = session_id;
+        item.state = std::move(state);
+        item.exec_entry.session_id = item.state->session_id_str;
+        item.exec_entry.sequence_id = entry.sequence_id;
+        item.exec_entry.sequence_pos = entry.sequence_pos;
+        item.exec_entry.phase =
+            (entry.phase == BatchPhaseV2::PREFILL) ? BatchPhase::PREFILL : BatchPhase::DECODE;
+        item.exec_entry.output_requested =
+            (entry.entry_flags & ENTRY_FLAG_OUTPUT_REQUESTED) != 0u;
+        item.exec_entry.truncate = (entry.entry_flags & ENTRY_FLAG_TRUNCATE) != 0u;
+        item.exec_entry.payload = std::move(activation);
+        parsed.push_back(std::move(item));
+    }
+
+    if (config_.role != StageRole::MIDDLE && config_.role != StageRole::LAST) {
+        return true;
+    }
+
+    if (parsed.empty()) {
+        if (config_.role == StageRole::LAST) {
+            (void)send_v2_to_next_hop(
+                FrameTypeV2::CREDIT, {}, nullptr, 0u, header.batch_id);
+        }
+        return true;
+    }
+
+    BatchExecutionRequest batch_req{};
+    batch_req.batch_id = header.batch_id;
+    batch_req.pipeline_generation_id = header.pipeline_generation_id;
+    batch_req.entries.reserve(parsed.size());
+    for (auto& item : parsed) {
+        batch_req.entries.push_back(std::move(item.exec_entry));
+    }
+
+    const BatchExecutionResult batch_res = backend_->run_batch(batch_req);
+    const uint16_t next_stage_id = static_cast<uint16_t>(header.stage_index + 1u);
+
+    if (batch_res.status == ExecutionStatus::ERROR ||
+        batch_res.entries.size() != parsed.size()) {
+        const std::string err = batch_res.error_message.empty()
+                                    ? "batched backend execution failed"
+                                    : batch_res.error_message;
+        for (const auto& item : parsed) {
+            const net::FrameEntryV2& in_entry = entries[item.wire_idx];
+            (void)send_error_to_next_hop(
+                item.session_id, in_entry.sequence_id, in_entry.sequence_pos, next_stage_id, err);
+            finish_session(item.state, ExecutionStatus::ERROR, err);
+        }
+        if (config_.role == StageRole::LAST) {
+            (void)send_v2_to_next_hop(
+                FrameTypeV2::CREDIT, {}, nullptr, 0u, header.batch_id);
+        }
+        return true;
+    }
+
+    if (config_.role == StageRole::MIDDLE) {
+        std::vector<net::FrameEntryV2> out_entries;
+        std::vector<const Tensor*> out_tensors;
+        std::vector<std::shared_ptr<SessionState>> out_states;
+        out_entries.reserve(parsed.size());
+        out_tensors.reserve(parsed.size());
+        out_states.reserve(parsed.size());
+
+        for (std::size_t i = 0; i < parsed.size(); ++i) {
+            const auto& item = parsed[i];
+            const net::FrameEntryV2& in_entry = entries[item.wire_idx];
+            const BatchExecutionEntryResult& entry_res = batch_res.entries[i];
+            const ExecutionResult& er = entry_res.result;
+
+            const uint32_t next_pos =
+                (entry_res.next_sequence_pos != 0u)
+                    ? entry_res.next_sequence_pos
+                    : (in_entry.sequence_pos + in_entry.token_count);
+            {
+                std::lock_guard<std::mutex> lock(item.state->step_mutex);
+                if (!item.state->finished) {
+                    item.state->next_sequence_pos = next_pos;
+                    if (in_entry.phase == BatchPhaseV2::PREFILL &&
+                        (in_entry.entry_flags & ENTRY_FLAG_OUTPUT_REQUESTED) != 0u) {
+                        item.state->prefill_done = true;
+                    }
+                }
+            }
+
+            if (er.status == ExecutionStatus::ERROR || !er.output_activation.has_value()) {
+                const std::string err = er.error_message.empty()
+                                            ? "MIDDLE batched execution produced no activation"
+                                            : er.error_message;
+                (void)send_error_to_next_hop(
+                    item.session_id, in_entry.sequence_id, in_entry.sequence_pos, next_stage_id, err);
+                finish_session(item.state, ExecutionStatus::ERROR, err);
+                continue;
+            }
+
+            net::FrameEntryV2 out_entry = in_entry;
+            out_entry.token_count = (er.output_activation->dims[1] > 0u)
+                                        ? er.output_activation->dims[1]
+                                        : in_entry.token_count;
+            out_entry.token_index = 0u;
+            out_entry.status = 0u;
+            out_entry.reserved = 0u;
+
+            out_entries.push_back(out_entry);
+            out_tensors.push_back(&(*er.output_activation));
+            out_states.push_back(item.state);
+        }
+
+        if (!out_entries.empty()) {
+            std::vector<uint8_t> packed_payload;
+            if (!pack_v2_activations(out_entries, out_tensors, packed_payload) ||
+                !send_v2_to_next_hop(FrameTypeV2::ACTIVATIONS,
+                                     out_entries,
+                                     packed_payload.data(),
+                                     packed_payload.size(),
+                                     header.batch_id)) {
+                for (auto& st : out_states) {
+                    finish_session(st, ExecutionStatus::ERROR, "MIDDLE failed forwarding batch");
+                }
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // StageRole::LAST
+    std::vector<net::FrameEntryV2> continuing_entries;
+    std::vector<uint8_t> continuing_payload;
+    std::vector<net::FrameEntryV2> stopping_entries;
+    continuing_entries.reserve(parsed.size());
+    stopping_entries.reserve(parsed.size());
+
+    for (std::size_t i = 0; i < parsed.size(); ++i) {
+        const auto& item = parsed[i];
+        const net::FrameEntryV2& in_entry = entries[item.wire_idx];
+        const BatchExecutionEntryResult& entry_res = batch_res.entries[i];
+        const ExecutionResult& er = entry_res.result;
+
+        const uint32_t next_pos =
+            (entry_res.next_sequence_pos != 0u)
+                ? entry_res.next_sequence_pos
+                : (in_entry.sequence_pos + in_entry.token_count);
+        {
+            std::lock_guard<std::mutex> lock(item.state->step_mutex);
+            if (!item.state->finished) {
+                item.state->next_sequence_pos = next_pos;
+                if (in_entry.phase == BatchPhaseV2::PREFILL &&
+                    (in_entry.entry_flags & ENTRY_FLAG_OUTPUT_REQUESTED) != 0u) {
+                    item.state->prefill_done = true;
+                }
+            }
+        }
+
+        if (er.status == ExecutionStatus::ERROR) {
+            const std::string err = er.error_message.empty()
+                                        ? "LAST batched execution failed"
+                                        : er.error_message;
+            (void)send_error_to_next_hop(
+                item.session_id, in_entry.sequence_id, next_pos, next_stage_id, err);
+            finish_session(item.state, ExecutionStatus::ERROR, err);
+            continue;
+        }
+
+        const bool output_requested =
+            (in_entry.entry_flags & ENTRY_FLAG_OUTPUT_REQUESTED) != 0u;
+        if (!output_requested) {
+            // INV-3: non-final prefill chunks do not sample or emit tokens.
+            continue;
+        }
+
+        if (!er.sampled_token_id.has_value()) {
+            const std::string err = "LAST backend returned no sampled token";
+            (void)send_error_to_next_hop(
+                item.session_id, in_entry.sequence_id, next_pos, next_stage_id, err);
+            finish_session(item.state, ExecutionStatus::ERROR, err);
+            continue;
+        }
+
+        const int32_t token_id = *er.sampled_token_id;
+        const bool is_final = (er.status == ExecutionStatus::STOP_EOS ||
+                               er.status == ExecutionStatus::STOP_MAX_TOKENS);
+
+        if (config_.on_token_event) {
+            config_.on_token_event(item.session_id, next_pos, token_id, is_final, er.status);
+        }
+
+        if (is_final) {
+            net::FrameEntryV2 stop_entry{};
+            stop_entry.session_id = in_entry.session_id;
+            stop_entry.turn_id = in_entry.turn_id;
+            stop_entry.sequence_id = in_entry.sequence_id;
+            stop_entry.sequence_pos = next_pos;
+            stop_entry.token_count = 0u;
+            stop_entry.token_index = 0u;
+            stop_entry.phase = BatchPhaseV2::DECODE;
+            stop_entry.status = status_to_stop_reason(er.status);
+            stop_entry.payload_offset = 0u;
+            stop_entry.payload_len = 0u;
+            stopping_entries.push_back(stop_entry);
+
+            finish_session(item.state, er.status, "");
+        } else {
+            const uint32_t offset = align_up_v2(static_cast<uint32_t>(continuing_payload.size()));
+            continuing_payload.resize(static_cast<std::size_t>(offset) + 4u, 0u);
+            detail::write_le_u32(continuing_payload.data() + offset,
+                                 static_cast<uint32_t>(token_id));
+
+            net::FrameEntryV2 tok_entry{};
+            tok_entry.session_id = in_entry.session_id;
+            tok_entry.turn_id = in_entry.turn_id;
+            tok_entry.sequence_id = in_entry.sequence_id;
+            tok_entry.sequence_pos = next_pos;
+            tok_entry.token_count = 1u;
+            tok_entry.token_index = next_pos;
+            tok_entry.phase = BatchPhaseV2::DECODE;
+            tok_entry.payload_offset = offset;
+            tok_entry.payload_len = 4u;
+            continuing_entries.push_back(tok_entry);
+        }
+    }
+
+    if (!continuing_entries.empty()) {
+        if (!send_v2_to_next_hop(FrameTypeV2::TOKEN_ID,
+                                 continuing_entries,
+                                 continuing_payload.data(),
+                                 continuing_payload.size(),
+                                 header.batch_id)) {
+            return false;
+        }
+    }
+
+    if (!stopping_entries.empty()) {
+        if (!send_v2_to_next_hop(FrameTypeV2::DECODE_COMPLETE,
+                                 stopping_entries,
+                                 nullptr,
+                                 0u,
+                                 header.batch_id)) {
+            return false;
+        }
+    }
+
+    // §8.3: LAST sends CREDIT{batch_id} when it finishes computing a batch.
+    if (!send_v2_to_next_hop(FrameTypeV2::CREDIT, {}, nullptr, 0u, header.batch_id)) {
+        return false;
+    }
+    return true;
+}
+
+bool WorkerNode::handle_mtls_tokens_batch(const FrameHeaderV2& header,
+                                          const std::vector<net::FrameEntryV2>& entries,
+                                          const std::vector<uint8_t>& payload) {
+    struct ParsedToken {
+        uint64_t session_id = 0;
+        uint32_t sequence_id = 0;
+        uint32_t sequence_pos = 0;
+        int32_t token_id = 0;
+    };
+
+    std::vector<ParsedToken> parsed;
+    parsed.reserve(entries.size());
+
+    for (const net::FrameEntryV2& entry : entries) {
+        if ((entry.entry_flags & ENTRY_FLAG_SKIPPED) != 0u) {
+            continue;
+        }
+        const uint64_t offset = static_cast<uint64_t>(entry.payload_offset);
+        if (entry.payload_len != 4u || offset > payload.size() || 4u > payload.size() - offset) {
+            protocol_errors_.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        ParsedToken pt{};
+        pt.session_id = decode_uuid_to_u64(entry.session_id);
+        pt.sequence_id = entry.sequence_id;
+        pt.sequence_pos = entry.sequence_pos;
+        pt.token_id = static_cast<int32_t>(detail::read_le_u32(payload.data() + offset));
+        parsed.push_back(pt);
+    }
+
+    if (!config_.enable_continuous_batching) {
+        for (const auto& pt : parsed) {
+            if (!process_token(pt.session_id, pt.sequence_id, pt.sequence_pos, pt.token_id)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    if (config_.role == StageRole::FIRST) {
+        for (const auto& pt : parsed) {
+            auto state = get_or_create_session(
+                pt.session_id, pt.sequence_id, config_.default_session_config, false);
+            if (state) {
+                std::lock_guard<std::mutex> lock(state->step_mutex);
+                if (!state->finished) {
+                    state->next_sequence_pos = pt.sequence_pos;
+                }
+            }
+            notify_scheduler_decode_token(pt.session_id,
+                                          pt.sequence_pos,
+                                          pt.token_id,
+                                          ExecutionStatus::OK,
+                                          header.pipeline_generation_id);
+        }
+        scheduler_cv_.notify_all();
+    }
+    return true;
+}
+
+bool WorkerNode::handle_mtls_decode_complete_batch(const FrameHeaderV2& header,
+                                                   const std::vector<net::FrameEntryV2>& entries) {
+    if (!config_.enable_continuous_batching) {
+        for (const net::FrameEntryV2& entry : entries) {
+            const uint64_t session_id = decode_uuid_to_u64(entry.session_id);
+            const ExecutionStatus status = stop_reason_to_status(entry.status);
+            if (!process_terminal(session_id,
+                                  entry.sequence_id,
+                                  entry.sequence_pos,
+                                  static_cast<uint16_t>(header.stage_index),
+                                  status,
+                                  /*error_msg=*/"",
+                                  /*is_decode_complete=*/true,
+                                  /*is_cancel=*/false,
+                                  nullptr,
+                                  nullptr)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    std::vector<net::FrameEntryV2> forward_entries;
+    std::vector<std::pair<std::shared_ptr<SessionState>, ExecutionStatus>> to_finish;
+    forward_entries.reserve(entries.size());
+    to_finish.reserve(entries.size());
+
+    for (const net::FrameEntryV2& entry : entries) {
+        const uint64_t session_id = decode_uuid_to_u64(entry.session_id);
+        const ExecutionStatus status = stop_reason_to_status(entry.status);
+
+        if (config_.role == StageRole::FIRST) {
+            notify_scheduler_decode_token(session_id,
+                                          entry.sequence_pos,
+                                          /*token_id=*/0,
+                                          status,
+                                          header.pipeline_generation_id);
+        }
+
+        auto state = get_or_create_session(
+            session_id, entry.sequence_id, config_.default_session_config, false);
+        const bool should_forward =
+            has_next_endpoint() &&
+            (config_.role == StageRole::MIDDLE ||
+             (config_.role == StageRole::FIRST && state != nullptr));
+        if (should_forward) {
+            forward_entries.push_back(entry);
+        }
+        if (state) {
+            to_finish.emplace_back(std::move(state), status);
+        }
+    }
+
+    if (!forward_entries.empty()) {
+        (void)send_v2_to_next_hop(
+            FrameTypeV2::DECODE_COMPLETE, forward_entries, nullptr, 0u, header.batch_id);
+    }
+
+    for (auto& [state, status] : to_finish) {
+        finish_session(state, status, "");
+    }
+
+    if (config_.role == StageRole::FIRST) {
+        scheduler_cv_.notify_all();
+    }
+    return true;
+}
+
+bool WorkerNode::handle_mtls_error_batch(const FrameHeaderV2& header,
+                                         const std::vector<net::FrameEntryV2>& entries,
+                                         const std::vector<uint8_t>& payload) {
+    for (const net::FrameEntryV2& entry : entries) {
+        const uint64_t session_id = decode_uuid_to_u64(entry.session_id);
+        std::string error_msg;
+        const uint64_t offset = static_cast<uint64_t>(entry.payload_offset);
+        const uint64_t len = static_cast<uint64_t>(entry.payload_len);
+        if (len > 0u && offset <= payload.size() && len <= payload.size() - offset) {
+            error_msg.assign(reinterpret_cast<const char*>(payload.data() + offset),
+                             static_cast<std::size_t>(len));
+        }
+        if (error_msg.empty()) {
+            error_msg = "remote session error";
+        }
+        if (config_.enable_continuous_batching && config_.role == StageRole::FIRST) {
+            std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
+            if (batch_scheduler_) {
+                batch_scheduler_->evict_session(session_id);
+            }
+        }
+        if (!process_terminal(session_id,
+                              entry.sequence_id,
+                              entry.sequence_pos,
+                              static_cast<uint16_t>(header.stage_index),
+                              ExecutionStatus::ERROR,
+                              error_msg,
+                              /*is_decode_complete=*/false,
+                              /*is_cancel=*/false,
+                              nullptr,
+                              nullptr)) {
+            return false;
+        }
+    }
+    if (config_.enable_continuous_batching && config_.role == StageRole::FIRST) {
+        scheduler_cv_.notify_all();
+    }
+    return true;
+}
+
+void WorkerNode::notify_scheduler_decode_token(uint64_t session_id,
+                                               uint32_t sequence_pos,
+                                               int32_t token_id,
+                                               ExecutionStatus status,
+                                               uint64_t pipeline_generation_id) {
+    std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
+    if (batch_scheduler_) {
+        batch_scheduler_->on_decode_token(
+            session_id, sequence_pos, token_id, status, pipeline_generation_id);
+    }
 }
 
 bool WorkerNode::handle_activation_frame(const FrameHeader& header,
@@ -1313,7 +2290,8 @@ bool WorkerNode::send_raw_to_next_hop(const std::vector<uint8_t>& frame) {
 bool WorkerNode::send_v2_to_next_hop(FrameTypeV2 frame_type,
                                      const std::vector<net::FrameEntryV2>& entries,
                                      const uint8_t* payload,
-                                     std::size_t payload_size) {
+                                     std::size_t payload_size,
+                                     std::optional<uint64_t> explicit_batch_id) {
     std::lock_guard<std::mutex> lock(next_hop_mutex_);
     if (!ensure_next_hop_mtls_connected_locked()) {
         return false;
@@ -1323,7 +2301,7 @@ bool WorkerNode::send_v2_to_next_hop(FrameTypeV2 frame_type,
     header.frame_type = frame_type;
     header.pipeline_id = config_.mtls.pipeline_id;
     header.pipeline_generation_id = pipeline_generation_id_.load(std::memory_order_acquire);
-    header.batch_id = next_batch_id_++;
+    header.batch_id = explicit_batch_id.has_value() ? *explicit_batch_id : next_batch_id_++;
     header.stage_index = config_.mtls.stage_index;
     header.dtype = WireDtypeV2::F32;
     header.link_seq = next_hop_link_seq_++;
@@ -1503,6 +2481,47 @@ bool WorkerNode::is_peer_serial_revoked(const std::string& peer_serial_hex) cons
     }
     std::lock_guard<std::mutex> lock(mtls_ctx_mutex_);
     return normalized_revoked_serials_.find(norm) != normalized_revoked_serials_.end();
+}
+
+bool WorkerNode::pack_v2_activations(std::vector<net::FrameEntryV2>& entries,
+                                     const std::vector<const Tensor*>& activations,
+                                     std::vector<uint8_t>& out_payload) {
+    out_payload.clear();
+    if (entries.size() != activations.size()) {
+        return false;
+    }
+
+    uint64_t cursor = 0u;
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const Tensor* t = activations[i];
+        if (t == nullptr) {
+            return false;
+        }
+        const uint64_t len = static_cast<uint64_t>(t->data.size());
+        if (cursor > std::numeric_limits<uint32_t>::max() ||
+            len > std::numeric_limits<uint32_t>::max() - cursor) {
+            return false;
+        }
+        entries[i].payload_offset = static_cast<uint32_t>(cursor);
+        entries[i].payload_len = static_cast<uint32_t>(len);
+        const uint64_t end = cursor + len;
+        if (end > std::numeric_limits<uint32_t>::max() -
+                      static_cast<uint64_t>(kWireV2PayloadAlignment - 1u)) {
+            return false;
+        }
+        cursor = static_cast<uint64_t>(align_up_v2(static_cast<uint32_t>(end)));
+    }
+
+    out_payload.assign(static_cast<std::size_t>(cursor), 0u);
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const Tensor* t = activations[i];
+        if (!t->data.empty()) {
+            std::copy(t->data.begin(),
+                      t->data.end(),
+                      out_payload.begin() + static_cast<std::ptrdiff_t>(entries[i].payload_offset));
+        }
+    }
+    return true;
 }
 
 Tensor WorkerNode::make_prompt_token_tensor(const std::vector<int32_t>& prompt_tokens) {

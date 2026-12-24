@@ -156,4 +156,40 @@ struct ExecutionResult {
     std::optional<int32_t> sampled_token_id{};
 };
 
+enum class BatchPhase : uint8_t {
+    PREFILL = 1,
+    DECODE = 2,
+};
+
+struct BatchExecutionEntry {
+    std::string session_id{};
+    uint32_t sequence_id = 0;
+    uint32_t sequence_pos = 0;
+    BatchPhase phase = BatchPhase::PREFILL;
+    bool output_requested = true;
+    bool truncate = false;
+    Tensor payload{};
+};
+
+struct BatchExecutionRequest {
+    uint64_t batch_id = 0;
+    uint64_t pipeline_generation_id = 1;
+    std::vector<BatchExecutionEntry> entries{};
+};
+
+struct BatchExecutionEntryResult {
+    std::string session_id{};
+    uint32_t sequence_id = 0;
+    uint32_t next_sequence_pos = 0;
+    ExecutionResult result{};
+};
+
+struct BatchExecutionResult {
+    uint64_t batch_id = 0;
+    ExecutionStatus status = ExecutionStatus::OK;
+    int32_t error_code = 0;
+    std::string error_message{};
+    std::vector<BatchExecutionEntryResult> entries{};
+};
+
 } // namespace gpumesh

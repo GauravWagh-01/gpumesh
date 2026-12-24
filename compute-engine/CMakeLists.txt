@@ -27,11 +27,19 @@ endfunction()
 
 find_package(Threads REQUIRED)
 
+# Continuous batching scheduler (v2-M4, FIRST-owned)
+add_library(gpumesh_execution STATIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/src/batch_scheduler.cpp"
+)
+target_link_libraries(gpumesh_execution PUBLIC gpumesh_core)
+target_compile_features(gpumesh_execution PUBLIC cxx_std_20)
+gpumesh_apply_warnings(gpumesh_execution)
+
 # Mock compute backend (CPU-only simulation, Milestone 2)
 add_library(gpumesh_mock_backend STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/src/mock_backend.cpp"
 )
-target_link_libraries(gpumesh_mock_backend PUBLIC gpumesh_core)
+target_link_libraries(gpumesh_mock_backend PUBLIC gpumesh_core gpumesh_execution)
 target_compile_features(gpumesh_mock_backend PUBLIC cxx_std_20)
 gpumesh_apply_warnings(gpumesh_mock_backend)
 
@@ -65,7 +73,7 @@ target_include_directories(gpumesh_worker_lib
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/worker/include"
 )
-target_link_libraries(gpumesh_worker_lib PUBLIC gpumesh_core gpumesh_transport Threads::Threads)
+target_link_libraries(gpumesh_worker_lib PUBLIC gpumesh_core gpumesh_execution gpumesh_transport Threads::Threads)
 target_compile_features(gpumesh_worker_lib PUBLIC cxx_std_20)
 gpumesh_apply_warnings(gpumesh_worker_lib)
 
@@ -364,6 +372,13 @@ if(GPUMESH_BUILD_TESTS)
     gpumesh_apply_warnings(gpumesh_test_mock_backend)
     add_test(NAME gpumesh_test_mock_backend COMMAND gpumesh_test_mock_backend)
 
+    add_executable(gpumesh_test_batch_scheduler
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_batch_scheduler.cpp"
+    )
+    target_link_libraries(gpumesh_test_batch_scheduler PRIVATE gpumesh_execution gpumesh_mock_backend Threads::Threads)
+    gpumesh_apply_warnings(gpumesh_test_batch_scheduler)
+    add_test(NAME gpumesh_test_batch_scheduler COMMAND gpumesh_test_batch_scheduler)
+
     add_executable(gpumesh_test_four_worker_sim
         "${CMAKE_CURRENT_SOURCE_DIR}/../tests/simulation/test_four_worker_sim.cpp"
     )
@@ -389,6 +404,19 @@ if(GPUMESH_BUILD_TESTS)
     )
     gpumesh_apply_warnings(gpumesh_test_mtls_ring_v2)
     add_test(NAME gpumesh_test_mtls_ring_v2 COMMAND gpumesh_test_mtls_ring_v2)
+
+    add_executable(gpumesh_test_continuous_batching
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/simulation/test_continuous_batching.cpp"
+    )
+    target_link_libraries(gpumesh_test_continuous_batching
+        PRIVATE
+            gpumesh_worker_lib
+            gpumesh_mock_backend
+            gpumesh_transport
+            Threads::Threads
+    )
+    gpumesh_apply_warnings(gpumesh_test_continuous_batching)
+    add_test(NAME gpumesh_test_continuous_batching COMMAND gpumesh_test_continuous_batching)
 
     add_executable(gpumesh_test_gguf_manifest
         "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_gguf_manifest.cpp"

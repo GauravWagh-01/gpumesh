@@ -35,6 +35,7 @@ public:
                            const SessionConfig& config) override;
     ExecutionResult run_prefill(const ExecutionRequest& request) override;
     ExecutionResult run_decode_step(const ExecutionRequest& request) override;
+    BatchExecutionResult run_batch(const BatchExecutionRequest& request) override;
     void evict_session(const std::string& session_id) override;
 
     [[nodiscard]] bool has_session(const std::string& session_id) const;

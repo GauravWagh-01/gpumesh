@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -32,6 +33,7 @@ constexpr int32_t kErrInvalidPayload = 2004;
 constexpr int32_t kErrInvalidConfig = 2005;
 constexpr int32_t kErrDecodeFailed = 2006;
 constexpr int32_t kErrSamplingFailed = 2007;
+constexpr int32_t kErrPositionMismatch = 2008;
 
 constexpr const char* kDisabledMessage =
     "llama.cpp integration is disabled at build time (GPUMESH_ENABLE_LLAMA_CPP is not defined); "
@@ -45,64 +47,25 @@ ExecutionResult make_error_result(int32_t code, const std::string& message) {
     return result;
 }
 
-}  // namespace
-
-struct LlamaCppBackend::Impl {
 #ifdef GPUMESH_ENABLE_LLAMA_CPP
-    struct SessionState {
-        llama_context* ctx = nullptr;
-        SessionConfig config{};
-        uint32_t generated_tokens = 0;
-        bool prefill_done = false;
-    };
-
-    llama_model* model = nullptr;
-    const llama_vocab* vocab = nullptr;
-    bool role_initialized = false;
-    std::string loaded_artifact_path;
-    std::string cached_manifest_source;
-    ModelManifest cached_manifest;
-    std::unordered_map<std::string, SessionState> sessions;
-
-    ExecutionResult sample_last_token(SessionState& state, bool decode_step);
-
-    void release_model() {
-        for (auto& entry : sessions) {
-            if (entry.second.ctx != nullptr) {
-                llama_free(entry.second.ctx);
-            }
-        }
-        sessions.clear();
-        if (model != nullptr) {
-            llama_model_free(model);
-            model = nullptr;
-        }
-        vocab = nullptr;
-    }
-#endif
-};
-
-#ifdef GPUMESH_ENABLE_LLAMA_CPP
-ExecutionResult LlamaCppBackend::Impl::sample_last_token(SessionState& state, bool decode_step) {
-    static_cast<void>(decode_step);
-    const SamplingConfig& s = state.config.sampling;
-
+llama_sampler* create_session_sampler(const SamplingConfig& s, const llama_vocab* vocab) {
     llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
     sparams.no_perf = true;
     llama_sampler* chain = llama_sampler_chain_init(sparams);
     if (chain == nullptr) {
-        return make_error_result(kErrSamplingFailed, "llama_sampler_chain_init failed");
+        return nullptr;
     }
     if (s.temperature <= 0.0f) {
         llama_sampler_chain_add(chain, llama_sampler_init_greedy());
     } else {
-        if (s.repeat_penalty > 1.0f) {
-            llama_sampler_chain_add(chain,
-                                    llama_sampler_init_penalties(llama_vocab_n_tokens(vocab),
-                                                                 64,
-                                                                 s.repeat_penalty,
-                                                                 0.0f,
-                                                                 0.0f));
+        if (s.repeat_penalty > 1.0f && vocab != nullptr) {
+            llama_sampler_chain_add(
+                chain,
+                llama_sampler_init_penalties(llama_vocab_n_tokens(vocab),
+                                             64,
+                                             s.repeat_penalty,
+                                             0.0f,
+                                             0.0f));
         }
         if (s.top_k > 0) {
             llama_sampler_chain_add(chain, llama_sampler_init_top_k(s.top_k));
@@ -113,8 +76,85 @@ ExecutionResult LlamaCppBackend::Impl::sample_last_token(SessionState& state, bo
         llama_sampler_chain_add(chain, llama_sampler_init_temp(s.temperature));
         llama_sampler_chain_add(chain, llama_sampler_init_dist(static_cast<uint32_t>(s.seed)));
     }
-    const llama_token sampled = llama_sampler_sample(chain, state.ctx, -1);
-    llama_sampler_free(chain);
+    return chain;
+}
+#endif
+
+}  // namespace
+
+struct LlamaCppBackend::Impl {
+#ifdef GPUMESH_ENABLE_LLAMA_CPP
+    struct SessionState {
+        llama_context* ctx = nullptr;
+        bool owns_ctx = true;
+        llama_seq_id seq_id = 0;
+        llama_sampler* sampler = nullptr;
+        SessionConfig config{};
+        uint32_t next_sequence_pos = 0;
+        uint32_t generated_tokens = 0;
+        bool prefill_done = false;
+    };
+
+    llama_model* model = nullptr;
+    const llama_vocab* vocab = nullptr;
+    bool role_initialized = false;
+    std::string loaded_artifact_path;
+    std::string cached_manifest_source;
+    ModelManifest cached_manifest;
+    llama_context* shared_ctx = nullptr;
+    uint32_t shared_max_session_ctx = 0;
+    uint32_t shared_n_seq_max = 0;
+    uint32_t shared_n_batch = 0;
+    std::vector<bool> seq_id_in_use;
+    std::unordered_map<std::string, SessionState> sessions;
+
+    ExecutionResult sample_at_index(SessionState& state, int32_t batch_idx);
+
+    void release_model() {
+        for (auto& entry : sessions) {
+            if (entry.second.sampler != nullptr) {
+                llama_sampler_free(entry.second.sampler);
+                entry.second.sampler = nullptr;
+            }
+            if (entry.second.owns_ctx && entry.second.ctx != nullptr) {
+                llama_free(entry.second.ctx);
+                entry.second.ctx = nullptr;
+            }
+        }
+        sessions.clear();
+        if (shared_ctx != nullptr) {
+            llama_free(shared_ctx);
+            shared_ctx = nullptr;
+        }
+        shared_max_session_ctx = 0;
+        shared_n_seq_max = 0;
+        shared_n_batch = 0;
+        seq_id_in_use.clear();
+        if (model != nullptr) {
+            llama_model_free(model);
+            model = nullptr;
+        }
+        vocab = nullptr;
+    }
+#endif
+};
+
+#ifdef GPUMESH_ENABLE_LLAMA_CPP
+ExecutionResult LlamaCppBackend::Impl::sample_at_index(SessionState& state, int32_t batch_idx) {
+    llama_sampler* temp_chain = nullptr;
+    llama_sampler* chain = state.sampler;
+    if (chain == nullptr) {
+        temp_chain = create_session_sampler(state.config.sampling, vocab);
+        if (temp_chain == nullptr) {
+            return make_error_result(kErrSamplingFailed, "llama_sampler_chain_init failed");
+        }
+        chain = temp_chain;
+    }
+
+    const llama_token sampled = llama_sampler_sample(chain, state.ctx, batch_idx);
+    if (temp_chain != nullptr) {
+        llama_sampler_free(temp_chain);
+    }
     if (sampled == LLAMA_TOKEN_NULL) {
         return make_error_result(kErrSamplingFailed, "sampling returned LLAMA_TOKEN_NULL");
     }
@@ -191,6 +231,14 @@ GpuBackendCapabilities LlamaCppBackend::capabilities() const {
 
 void LlamaCppBackend::set_threads(int32_t n_threads) {
     threads_ = n_threads;
+}
+
+void LlamaCppBackend::set_max_batch_sequences(uint32_t max_sequences) {
+    max_batch_sequences_ = std::max<uint32_t>(1u, max_sequences);
+}
+
+void LlamaCppBackend::set_max_batch_tokens(uint32_t max_tokens) {
+    max_batch_tokens_ = std::max<uint32_t>(1u, max_tokens);
 }
 
 bool LlamaCppBackend::initialize(StageRole role) {
@@ -299,22 +347,109 @@ bool LlamaCppBackend::allocate_kv_cache(const std::string& session_id,
 
     evict_session(session_id);
 
-    llama_context_params cparams = llama_context_default_params();
-    cparams.n_ctx = config.context_length;
-    cparams.n_batch = config.context_length;
-    cparams.n_ubatch = std::min<uint32_t>(config.context_length, 512u);
-    cparams.n_seq_max = 1;
-
     int32_t hw_threads = static_cast<int32_t>(std::thread::hardware_concurrency());
     if (hw_threads <= 0) {
         hw_threads = 4;
     }
     const int32_t threads = threads_ > 0 ? threads_ : hw_threads;
-    cparams.n_threads = threads;
-    cparams.n_threads_batch = threads;
-
     const bool intermediate =
         (role_ == StageRole::FIRST || role_ == StageRole::MIDDLE);
+
+    if (max_batch_sequences_ > 1u) {
+        if (impl_->shared_ctx != nullptr &&
+            impl_->sessions.empty() &&
+            (impl_->shared_n_seq_max != max_batch_sequences_ ||
+             impl_->shared_n_batch != max_batch_tokens_ ||
+             config.context_length > impl_->shared_max_session_ctx)) {
+            llama_free(impl_->shared_ctx);
+            impl_->shared_ctx = nullptr;
+            impl_->shared_max_session_ctx = 0;
+            impl_->shared_n_seq_max = 0;
+            impl_->shared_n_batch = 0;
+            impl_->seq_id_in_use.clear();
+        }
+
+        if (impl_->shared_ctx != nullptr &&
+            config.context_length > impl_->shared_max_session_ctx) {
+            last_error_ = "session context_length exceeds active shared batch context capacity";
+            return false;
+        }
+
+        if (impl_->shared_ctx == nullptr) {
+            const uint64_t total_ctx =
+                static_cast<uint64_t>(max_batch_sequences_) *
+                static_cast<uint64_t>(config.context_length);
+            if (total_ctx > std::numeric_limits<uint32_t>::max()) {
+                last_error_ = "shared batch context size overflows uint32_t";
+                return false;
+            }
+            llama_context_params cparams = llama_context_default_params();
+            cparams.n_seq_max = max_batch_sequences_;
+            cparams.n_ctx = static_cast<uint32_t>(total_ctx);
+            cparams.n_batch = max_batch_tokens_;
+            cparams.n_ubatch = max_batch_tokens_;
+            cparams.n_threads = threads;
+            cparams.n_threads_batch = threads;
+            cparams.embeddings = intermediate;
+
+            llama_context* ctx = llama_init_from_model(impl_->model, cparams);
+            if (ctx == nullptr) {
+                last_error_ = "llama_init_from_model failed for shared batch context";
+                return false;
+            }
+            llama_set_causal_attn(ctx, true);
+            if (intermediate) {
+                llama_set_embeddings(ctx, true);
+            }
+            impl_->shared_ctx = ctx;
+            impl_->shared_max_session_ctx = config.context_length;
+            impl_->shared_n_seq_max = max_batch_sequences_;
+            impl_->shared_n_batch = max_batch_tokens_;
+            impl_->seq_id_in_use.assign(max_batch_sequences_, false);
+        }
+
+        llama_seq_id assigned_seq_id = -1;
+        for (size_t i = 0; i < impl_->seq_id_in_use.size(); ++i) {
+            if (!impl_->seq_id_in_use[i]) {
+                assigned_seq_id = static_cast<llama_seq_id>(i);
+                break;
+            }
+        }
+        if (assigned_seq_id < 0) {
+            last_error_ = "max_batch_sequences capacity reached";
+            return false;
+        }
+
+        llama_sampler* sampler = create_session_sampler(config.sampling, impl_->vocab);
+        if (sampler == nullptr) {
+            last_error_ = "llama_sampler_chain_init failed";
+            return false;
+        }
+
+        llama_memory_seq_rm(llama_get_memory(impl_->shared_ctx), assigned_seq_id, -1, -1);
+        impl_->seq_id_in_use[static_cast<size_t>(assigned_seq_id)] = true;
+
+        Impl::SessionState state{};
+        state.ctx = impl_->shared_ctx;
+        state.owns_ctx = false;
+        state.seq_id = assigned_seq_id;
+        state.sampler = sampler;
+        state.config = config;
+        state.next_sequence_pos = 0u;
+        state.generated_tokens = 0u;
+        state.prefill_done = false;
+        impl_->sessions.emplace(session_id, state);
+        last_error_.clear();
+        return true;
+    }
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx = config.context_length;
+    cparams.n_batch = config.context_length;
+    cparams.n_ubatch = std::min<uint32_t>(config.context_length, 512u);
+    cparams.n_seq_max = 1;
+    cparams.n_threads = threads;
+    cparams.n_threads_batch = threads;
     cparams.embeddings = intermediate;
 
     llama_context* ctx = llama_init_from_model(impl_->model, cparams);
@@ -332,7 +467,13 @@ bool LlamaCppBackend::allocate_kv_cache(const std::string& session_id,
 
     Impl::SessionState state{};
     state.ctx = ctx;
+    state.owns_ctx = true;
+    state.seq_id = 0;
+    state.sampler = nullptr;
     state.config = config;
+    state.next_sequence_pos = 0u;
+    state.generated_tokens = 0u;
+    state.prefill_done = false;
     impl_->sessions.emplace(session_id, state);
     last_error_.clear();
     return true;
@@ -409,17 +550,19 @@ ExecutionResult LlamaCppBackend::run_prefill(const ExecutionRequest& request) {
             last_error_ = "llama_batch_ext_init failed during prefill";
             return make_error_result(kErrDecodeFailed, last_error_);
         }
+        std::vector<int32_t> batch_indices;
+        batch_indices.reserve(rows);
         for (uint32_t i = 0; i < rows; ++i) {
             int32_t idx = -1;
             if (token_input) {
-                idx = llama_batch_ext_add_token(batch, 0, tokens[i]);
+                idx = llama_batch_ext_add_token(batch, state.seq_id, tokens[i]);
             } else {
                 llama_embd embd{};
                 embd.data = hidden_in.data() +
                             static_cast<size_t>(i) * static_cast<size_t>(n_embd);
                 embd.n_rows = 1;
                 embd.n_embd = static_cast<size_t>(n_embd);
-                idx = llama_batch_ext_add_embd(batch, 0, embd);
+                idx = llama_batch_ext_add_embd(batch, state.seq_id, embd);
             }
             llama_pos pos = static_cast<llama_pos>(request.sequence_pos + i);
             // Intermediate shards emit every row; LAST/SINGLE compute the LM head
@@ -432,6 +575,7 @@ ExecutionResult LlamaCppBackend::run_prefill(const ExecutionRequest& request) {
                 last_error_ = "failed to build the prefill batch";
                 return make_error_result(kErrInvalidPayload, last_error_);
             }
+            batch_indices.push_back(idx);
         }
 
         const int32_t rc = llama_process(state.ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
@@ -441,9 +585,10 @@ ExecutionResult LlamaCppBackend::run_prefill(const ExecutionRequest& request) {
             return make_error_result(kErrDecodeFailed, last_error_);
         }
         state.prefill_done = true;
+        state.next_sequence_pos = request.sequence_pos + rows;
 
         if (sampling_role) {
-            ExecutionResult sampled = impl_->sample_last_token(state, false);
+            ExecutionResult sampled = impl_->sample_at_index(state, batch_indices.back());
             if (sampled.status != ExecutionStatus::ERROR) {
                 last_error_.clear();
             }
@@ -457,7 +602,7 @@ ExecutionResult LlamaCppBackend::run_prefill(const ExecutionRequest& request) {
         out.dims = {1u, rows, static_cast<uint32_t>(n_embd), 1u};
         out.data.resize(static_cast<size_t>(rows) * static_cast<size_t>(n_embd) * sizeof(float));
         for (uint32_t i = 0; i < rows; ++i) {
-            const float* emb = llama_get_embeddings_ith(state.ctx, static_cast<int32_t>(i));
+            const float* emb = llama_get_embeddings_ith(state.ctx, batch_indices[i]);
             if (emb == nullptr) {
                 last_error_ = "llama_get_embeddings_ith returned null during prefill";
                 return make_error_result(kErrDecodeFailed, last_error_);
@@ -537,13 +682,13 @@ ExecutionResult LlamaCppBackend::run_decode_step(const ExecutionRequest& request
         }
         int32_t idx = -1;
         if (token_input) {
-            idx = llama_batch_ext_add_token(batch, 0, token);
+            idx = llama_batch_ext_add_token(batch, state.seq_id, token);
         } else {
             llama_embd embd{};
             embd.data = hidden_in.data();
             embd.n_rows = 1;
             embd.n_embd = static_cast<size_t>(n_embd);
-            idx = llama_batch_ext_add_embd(batch, 0, embd);
+            idx = llama_batch_ext_add_embd(batch, state.seq_id, embd);
         }
         llama_pos pos = static_cast<llama_pos>(request.sequence_pos);
         if (idx < 0 ||
@@ -560,9 +705,10 @@ ExecutionResult LlamaCppBackend::run_decode_step(const ExecutionRequest& request
             last_error_ = "llama_decode failed during decode step (rc=" + std::to_string(rc) + ")";
             return make_error_result(kErrDecodeFailed, last_error_);
         }
+        state.next_sequence_pos = request.sequence_pos + 1u;
 
         if (sampling_role) {
-            ExecutionResult sampled = impl_->sample_last_token(state, true);
+            ExecutionResult sampled = impl_->sample_at_index(state, idx);
             if (sampled.status != ExecutionStatus::ERROR) {
                 last_error_.clear();
             }
@@ -571,7 +717,7 @@ ExecutionResult LlamaCppBackend::run_decode_step(const ExecutionRequest& request
 
         ExecutionResult result;
         result.status = ExecutionStatus::OK;
-        const float* emb = llama_get_embeddings_ith(state.ctx, 0);
+        const float* emb = llama_get_embeddings_ith(state.ctx, idx);
         if (emb == nullptr) {
             last_error_ = "llama_get_embeddings_ith returned null during decode";
             return make_error_result(kErrDecodeFailed, last_error_);
@@ -588,6 +734,496 @@ ExecutionResult LlamaCppBackend::run_decode_step(const ExecutionRequest& request
     }();
 }
 
+BatchExecutionResult LlamaCppBackend::run_batch(const BatchExecutionRequest& request) {
+    BatchExecutionResult out{};
+    out.batch_id = request.batch_id;
+    out.status = ExecutionStatus::OK;
+
+#ifndef GPUMESH_ENABLE_LLAMA_CPP
+    static_cast<void>(request);
+    last_error_ = kDisabledMessage;
+    out.status = ExecutionStatus::ERROR;
+    out.error_code = kErrDisabled;
+    out.error_message = last_error_;
+    return out;
+#else
+    if (!impl_ || impl_->model == nullptr) {
+        last_error_ = "no model shard is loaded";
+        out.status = ExecutionStatus::ERROR;
+        out.error_code = kErrModelNotLoaded;
+        out.error_message = last_error_;
+        return out;
+    }
+
+    if (request.entries.empty()) {
+        last_error_.clear();
+        return out;
+    }
+
+    const bool token_input = (role_ == StageRole::FIRST || role_ == StageRole::SINGLE);
+    const bool sampling_role = (role_ == StageRole::LAST || role_ == StageRole::SINGLE);
+    const int32_t n_embd = llama_model_n_embd(impl_->model);
+
+    out.entries.resize(request.entries.size());
+
+    if (max_batch_sequences_ <= 1u) {
+        for (size_t e = 0; e < request.entries.size(); ++e) {
+            const BatchExecutionEntry& entry = request.entries[e];
+            BatchExecutionEntryResult& entry_res = out.entries[e];
+            entry_res.session_id = entry.session_id;
+            entry_res.sequence_id = entry.sequence_id;
+            entry_res.next_sequence_pos = entry.sequence_pos;
+
+            auto it = impl_->sessions.find(entry.session_id);
+            if (it == impl_->sessions.end()) {
+                entry_res.result = make_error_result(
+                    kErrSessionNotFound, "session is not allocated: " + entry.session_id);
+                continue;
+            }
+            Impl::SessionState& state = it->second;
+            llama_memory_t mem = llama_get_memory(state.ctx);
+
+            if (entry.truncate) {
+                if (entry.sequence_pos > state.next_sequence_pos ||
+                    !llama_memory_seq_rm(mem, state.seq_id,
+                                         static_cast<llama_pos>(entry.sequence_pos), -1)) {
+                    entry_res.result = make_error_result(
+                        kErrPositionMismatch,
+                        "POSITION_MISMATCH: failed to truncate KV cache");
+                    continue;
+                }
+                state.next_sequence_pos = entry.sequence_pos;
+                if (entry.phase == BatchPhase::PREFILL) {
+                    state.prefill_done = false;
+                }
+                if (entry.sequence_pos == 0u && state.sampler != nullptr) {
+                    llama_sampler_reset(state.sampler);
+                }
+            } else if (entry.sequence_pos != state.next_sequence_pos) {
+                entry_res.result = make_error_result(
+                    kErrPositionMismatch,
+                    "POSITION_MISMATCH: sequence_pos does not match n_past");
+                continue;
+            }
+
+            if (entry.phase == BatchPhase::PREFILL && state.prefill_done) {
+                entry_res.result = make_error_result(
+                    kErrInvalidConfig, "prefill already ran for session: " + entry.session_id);
+                continue;
+            }
+            if (entry.phase == BatchPhase::DECODE && !state.prefill_done) {
+                entry_res.result = make_error_result(
+                    kErrInvalidConfig, "prefill must complete before decode step");
+                continue;
+            }
+
+            uint32_t rows = 0;
+            std::vector<llama_token> tokens;
+            std::vector<float> hidden_in;
+            if (token_input) {
+                if (entry.payload.data_type != DataType::INT32 || !entry.payload.is_valid()) {
+                    entry_res.result = make_error_result(
+                        kErrInvalidPayload, "entry requires a valid INT32 token payload");
+                    continue;
+                }
+                const uint64_t cnt = entry.payload.element_count();
+                if (cnt == 0u || (entry.phase == BatchPhase::DECODE && cnt != 1u)) {
+                    entry_res.result = make_error_result(
+                        kErrInvalidPayload, "invalid INT32 token count for batch entry");
+                    continue;
+                }
+                tokens.assign(static_cast<size_t>(cnt), 0);
+                std::memcpy(tokens.data(), entry.payload.data.data(),
+                            tokens.size() * sizeof(llama_token));
+                rows = static_cast<uint32_t>(tokens.size());
+            } else {
+                if (entry.payload.data_type != DataType::FP32 || !entry.payload.is_valid()) {
+                    entry_res.result = make_error_result(
+                        kErrInvalidPayload, "entry requires a valid FP32 hidden-state payload");
+                    continue;
+                }
+                rows = entry.payload.dims[1];
+                const uint32_t hidden = entry.payload.dims[2];
+                if (rows == 0u || (entry.phase == BatchPhase::DECODE && rows != 1u) ||
+                    hidden != static_cast<uint32_t>(n_embd)) {
+                    entry_res.result = make_error_result(
+                        kErrInvalidPayload, "invalid FP32 hidden-state dims for batch entry");
+                    continue;
+                }
+                hidden_in.resize(static_cast<size_t>(rows) * static_cast<size_t>(hidden));
+                std::memcpy(hidden_in.data(), entry.payload.data.data(),
+                            hidden_in.size() * sizeof(float));
+            }
+
+            if (entry.sequence_pos + rows > state.config.context_length) {
+                entry_res.result = make_error_result(
+                    kErrInvalidConfig, "batch entry exceeds session context_length");
+                continue;
+            }
+
+            llama_batch_ext* batch = llama_batch_ext_init(state.ctx);
+            if (batch == nullptr) {
+                entry_res.result = make_error_result(
+                    kErrDecodeFailed, "llama_batch_ext_init failed");
+                continue;
+            }
+
+            std::vector<int32_t> batch_indices;
+            batch_indices.reserve(rows);
+            bool build_ok = true;
+            for (uint32_t i = 0; i < rows; ++i) {
+                int32_t idx = -1;
+                if (token_input) {
+                    idx = llama_batch_ext_add_token(batch, state.seq_id, tokens[i]);
+                } else {
+                    llama_embd embd{};
+                    embd.data = hidden_in.data() +
+                                static_cast<size_t>(i) * static_cast<size_t>(n_embd);
+                    embd.n_rows = 1;
+                    embd.n_embd = static_cast<size_t>(n_embd);
+                    idx = llama_batch_ext_add_embd(batch, state.seq_id, embd);
+                }
+                llama_pos pos = static_cast<llama_pos>(entry.sequence_pos + i);
+                const bool want_output =
+                    sampling_role
+                        ? ((entry.phase == BatchPhase::PREFILL)
+                               ? (entry.output_requested && i == rows - 1u)
+                               : entry.output_requested)
+                        : true;
+                if (idx < 0 ||
+                    !llama_batch_ext_set_pos(batch, idx, &pos) ||
+                    !llama_batch_ext_set_output_logits(batch, idx, want_output)) {
+                    build_ok = false;
+                    break;
+                }
+                batch_indices.push_back(idx);
+            }
+            if (!build_ok) {
+                llama_batch_ext_free(batch);
+                entry_res.result = make_error_result(
+                    kErrInvalidPayload, "failed to build batch entry");
+                continue;
+            }
+
+            const int32_t rc = llama_process(state.ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
+            if (rc != 0) {
+                llama_batch_ext_free(batch);
+                entry_res.result = make_error_result(
+                    kErrDecodeFailed,
+                    "llama_process failed (rc=" + std::to_string(rc) + ")");
+                continue;
+            }
+
+            state.next_sequence_pos = entry.sequence_pos + rows;
+            entry_res.next_sequence_pos = state.next_sequence_pos;
+            if (entry.phase == BatchPhase::PREFILL && entry.output_requested) {
+                state.prefill_done = true;
+            }
+
+            if (!sampling_role) {
+                Tensor act{};
+                act.data_type = DataType::FP32;
+                act.dims = {1u, rows, static_cast<uint32_t>(n_embd), 1u};
+                act.data.resize(static_cast<size_t>(rows) * static_cast<size_t>(n_embd) * sizeof(float));
+                bool copy_ok = true;
+                for (uint32_t i = 0; i < rows; ++i) {
+                    const float* emb = llama_batch_ext_get_embeddings(
+                        state.ctx, batch, batch_indices[i]);
+                    if (emb == nullptr) {
+                        copy_ok = false;
+                        break;
+                    }
+                    std::memcpy(act.data.data() +
+                                    static_cast<size_t>(i) * static_cast<size_t>(n_embd) * sizeof(float),
+                                emb,
+                                static_cast<size_t>(n_embd) * sizeof(float));
+                }
+                llama_batch_ext_free(batch);
+                if (!copy_ok) {
+                    entry_res.result = make_error_result(
+                        kErrDecodeFailed, "llama_batch_ext_get_embeddings returned null");
+                    continue;
+                }
+                entry_res.result.status = ExecutionStatus::OK;
+                entry_res.result.output_activation = std::move(act);
+            } else if (entry.output_requested) {
+                if (llama_batch_ext_get_logits(state.ctx, batch, batch_indices.back()) == nullptr) {
+                    llama_batch_ext_free(batch);
+                    entry_res.result = make_error_result(
+                        kErrDecodeFailed, "llama_batch_ext_get_logits returned null");
+                    continue;
+                }
+                llama_batch_ext_free(batch);
+                entry_res.result = impl_->sample_at_index(state, batch_indices.back());
+            } else {
+                llama_batch_ext_free(batch);
+                entry_res.result.status = ExecutionStatus::OK;
+            }
+        }
+        last_error_.clear();
+        return out;
+    }
+
+    if (impl_->shared_ctx == nullptr) {
+        for (size_t e = 0; e < request.entries.size(); ++e) {
+            out.entries[e].session_id = request.entries[e].session_id;
+            out.entries[e].sequence_id = request.entries[e].sequence_id;
+            out.entries[e].next_sequence_pos = request.entries[e].sequence_pos;
+            out.entries[e].result = make_error_result(
+                kErrSessionNotFound,
+                "session is not allocated: " + request.entries[e].session_id);
+        }
+        return out;
+    }
+
+    struct PreparedEntry {
+        bool active = false;
+        Impl::SessionState* state = nullptr;
+        BatchPhase phase = BatchPhase::PREFILL;
+        uint32_t sequence_pos = 0;
+        uint32_t rows = 0;
+        bool output_requested = true;
+        std::vector<llama_token> tokens{};
+        std::vector<float> hidden_in{};
+        std::vector<int32_t> batch_indices{};
+    };
+
+    llama_context* ctx = impl_->shared_ctx;
+    llama_memory_t mem = llama_get_memory(ctx);
+    std::vector<PreparedEntry> prepared(request.entries.size());
+    uint32_t total_batch_tokens = 0u;
+
+    for (size_t e = 0; e < request.entries.size(); ++e) {
+        const BatchExecutionEntry& entry = request.entries[e];
+        BatchExecutionEntryResult& entry_res = out.entries[e];
+        entry_res.session_id = entry.session_id;
+        entry_res.sequence_id = entry.sequence_id;
+        entry_res.next_sequence_pos = entry.sequence_pos;
+
+        auto it = impl_->sessions.find(entry.session_id);
+        if (it == impl_->sessions.end()) {
+            entry_res.result = make_error_result(
+                kErrSessionNotFound, "session is not allocated: " + entry.session_id);
+            continue;
+        }
+        Impl::SessionState& state = it->second;
+
+        if (entry.truncate) {
+            if (entry.sequence_pos > state.next_sequence_pos ||
+                !llama_memory_seq_rm(mem, state.seq_id,
+                                     static_cast<llama_pos>(entry.sequence_pos), -1)) {
+                entry_res.result = make_error_result(
+                    kErrPositionMismatch,
+                    "POSITION_MISMATCH: failed to truncate KV cache");
+                continue;
+            }
+            state.next_sequence_pos = entry.sequence_pos;
+            if (entry.phase == BatchPhase::PREFILL) {
+                state.prefill_done = false;
+            }
+            if (entry.sequence_pos == 0u && state.sampler != nullptr) {
+                llama_sampler_reset(state.sampler);
+            }
+        } else if (entry.sequence_pos != state.next_sequence_pos) {
+            entry_res.result = make_error_result(
+                kErrPositionMismatch,
+                "POSITION_MISMATCH: sequence_pos does not match n_past");
+            continue;
+        }
+
+        if (entry.phase == BatchPhase::PREFILL && state.prefill_done) {
+            entry_res.result = make_error_result(
+                kErrInvalidConfig, "prefill already ran for session: " + entry.session_id);
+            continue;
+        }
+        if (entry.phase == BatchPhase::DECODE && !state.prefill_done) {
+            entry_res.result = make_error_result(
+                kErrInvalidConfig, "prefill must complete before decode step");
+            continue;
+        }
+
+        PreparedEntry& p = prepared[e];
+        p.state = &state;
+        p.phase = entry.phase;
+        p.sequence_pos = entry.sequence_pos;
+        p.output_requested = entry.output_requested;
+
+        if (token_input) {
+            if (entry.payload.data_type != DataType::INT32 || !entry.payload.is_valid()) {
+                entry_res.result = make_error_result(
+                    kErrInvalidPayload, "entry requires a valid INT32 token payload");
+                continue;
+            }
+            const uint64_t cnt = entry.payload.element_count();
+            if (cnt == 0u || (entry.phase == BatchPhase::DECODE && cnt != 1u)) {
+                entry_res.result = make_error_result(
+                    kErrInvalidPayload, "invalid INT32 token count for batch entry");
+                continue;
+            }
+            p.tokens.assign(static_cast<size_t>(cnt), 0);
+            std::memcpy(p.tokens.data(), entry.payload.data.data(),
+                        p.tokens.size() * sizeof(llama_token));
+            p.rows = static_cast<uint32_t>(p.tokens.size());
+        } else {
+            if (entry.payload.data_type != DataType::FP32 || !entry.payload.is_valid()) {
+                entry_res.result = make_error_result(
+                    kErrInvalidPayload, "entry requires a valid FP32 hidden-state payload");
+                continue;
+            }
+            p.rows = entry.payload.dims[1];
+            const uint32_t hidden = entry.payload.dims[2];
+            if (p.rows == 0u || (entry.phase == BatchPhase::DECODE && p.rows != 1u) ||
+                hidden != static_cast<uint32_t>(n_embd)) {
+                entry_res.result = make_error_result(
+                    kErrInvalidPayload, "invalid FP32 hidden-state dims for batch entry");
+                continue;
+            }
+            p.hidden_in.resize(static_cast<size_t>(p.rows) * static_cast<size_t>(hidden));
+            std::memcpy(p.hidden_in.data(), entry.payload.data.data(),
+                        p.hidden_in.size() * sizeof(float));
+        }
+
+        if (entry.sequence_pos + p.rows > state.config.context_length) {
+            entry_res.result = make_error_result(
+                kErrInvalidConfig, "batch entry exceeds session context_length");
+            continue;
+        }
+        if (total_batch_tokens + p.rows > max_batch_tokens_) {
+            entry_res.result = make_error_result(
+                kErrInvalidConfig, "batch exceeds max_batch_tokens");
+            continue;
+        }
+
+        p.active = true;
+        total_batch_tokens += p.rows;
+    }
+
+    if (total_batch_tokens == 0u) {
+        return out;
+    }
+
+    llama_batch_ext* batch = llama_batch_ext_init(ctx);
+    if (batch == nullptr) {
+        last_error_ = "llama_batch_ext_init failed during run_batch";
+        out.status = ExecutionStatus::ERROR;
+        out.error_code = kErrDecodeFailed;
+        out.error_message = last_error_;
+        return out;
+    }
+
+    for (size_t e = 0; e < request.entries.size(); ++e) {
+        PreparedEntry& p = prepared[e];
+        if (!p.active) {
+            continue;
+        }
+        p.batch_indices.reserve(p.rows);
+        bool entry_ok = true;
+        for (uint32_t i = 0; i < p.rows; ++i) {
+            int32_t idx = -1;
+            if (token_input) {
+                idx = llama_batch_ext_add_token(batch, p.state->seq_id, p.tokens[i]);
+            } else {
+                llama_embd embd{};
+                embd.data = p.hidden_in.data() +
+                            static_cast<size_t>(i) * static_cast<size_t>(n_embd);
+                embd.n_rows = 1;
+                embd.n_embd = static_cast<size_t>(n_embd);
+                idx = llama_batch_ext_add_embd(batch, p.state->seq_id, embd);
+            }
+            llama_pos pos = static_cast<llama_pos>(p.sequence_pos + i);
+            const bool want_output =
+                sampling_role
+                    ? ((p.phase == BatchPhase::PREFILL)
+                           ? (p.output_requested && i == p.rows - 1u)
+                           : p.output_requested)
+                    : true;
+            if (idx < 0 ||
+                !llama_batch_ext_set_pos(batch, idx, &pos) ||
+                !llama_batch_ext_set_output_logits(batch, idx, want_output)) {
+                entry_ok = false;
+                break;
+            }
+            p.batch_indices.push_back(idx);
+        }
+        if (!entry_ok) {
+            llama_batch_ext_free(batch);
+            last_error_ = "failed to build multi-sequence llama_batch_ext";
+            out.status = ExecutionStatus::ERROR;
+            out.error_code = kErrInvalidPayload;
+            out.error_message = last_error_;
+            return out;
+        }
+    }
+
+    const int32_t rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch);
+    if (rc != 0) {
+        llama_batch_ext_free(batch);
+        last_error_ = "llama_process failed during run_batch (rc=" + std::to_string(rc) + ")";
+        out.status = ExecutionStatus::ERROR;
+        out.error_code = kErrDecodeFailed;
+        out.error_message = last_error_;
+        for (size_t e = 0; e < request.entries.size(); ++e) {
+            if (prepared[e].active) {
+                out.entries[e].result = make_error_result(kErrDecodeFailed, last_error_);
+            }
+        }
+        return out;
+    }
+
+    for (size_t e = 0; e < request.entries.size(); ++e) {
+        PreparedEntry& p = prepared[e];
+        if (!p.active) {
+            continue;
+        }
+        BatchExecutionEntryResult& entry_res = out.entries[e];
+        p.state->next_sequence_pos = p.sequence_pos + p.rows;
+        entry_res.next_sequence_pos = p.state->next_sequence_pos;
+        if (p.phase == BatchPhase::PREFILL && p.output_requested) {
+            p.state->prefill_done = true;
+        }
+
+        if (!sampling_role) {
+            Tensor act{};
+            act.data_type = DataType::FP32;
+            act.dims = {1u, p.rows, static_cast<uint32_t>(n_embd), 1u};
+            act.data.resize(static_cast<size_t>(p.rows) * static_cast<size_t>(n_embd) * sizeof(float));
+            bool copy_ok = true;
+            for (uint32_t i = 0; i < p.rows; ++i) {
+                const float* emb = llama_batch_ext_get_embeddings(ctx, batch, p.batch_indices[i]);
+                if (emb == nullptr) {
+                    copy_ok = false;
+                    break;
+                }
+                std::memcpy(act.data.data() +
+                                static_cast<size_t>(i) * static_cast<size_t>(n_embd) * sizeof(float),
+                            emb,
+                            static_cast<size_t>(n_embd) * sizeof(float));
+            }
+            if (!copy_ok) {
+                entry_res.result = make_error_result(
+                    kErrDecodeFailed, "llama_batch_ext_get_embeddings returned null in run_batch");
+                continue;
+            }
+            entry_res.result.status = ExecutionStatus::OK;
+            entry_res.result.output_activation = std::move(act);
+        } else if (p.output_requested) {
+            if (llama_batch_ext_get_logits(ctx, batch, p.batch_indices.back()) == nullptr) {
+                entry_res.result = make_error_result(
+                    kErrDecodeFailed, "llama_batch_ext_get_logits returned null in run_batch");
+                continue;
+            }
+            entry_res.result = impl_->sample_at_index(*p.state, p.batch_indices.back());
+        } else {
+            entry_res.result.status = ExecutionStatus::OK;
+        }
+    }
+    llama_batch_ext_free(batch);
+
+    last_error_.clear();
+    return out;
+#endif
+}
+
 void LlamaCppBackend::evict_session(const std::string& session_id) {
 #ifndef GPUMESH_ENABLE_LLAMA_CPP
     static_cast<void>(session_id);
@@ -600,8 +1236,22 @@ void LlamaCppBackend::evict_session(const std::string& session_id) {
     if (it == impl_->sessions.end()) {
         return;
     }
-    if (it->second.ctx != nullptr) {
-        llama_free(it->second.ctx);
+    if (it->second.sampler != nullptr) {
+        llama_sampler_free(it->second.sampler);
+        it->second.sampler = nullptr;
+    }
+    if (it->second.owns_ctx) {
+        if (it->second.ctx != nullptr) {
+            llama_free(it->second.ctx);
+            it->second.ctx = nullptr;
+        }
+    } else if (impl_->shared_ctx != nullptr) {
+        llama_memory_seq_rm(llama_get_memory(impl_->shared_ctx),
+                            it->second.seq_id, -1, -1);
+        if (it->second.seq_id >= 0 &&
+            static_cast<size_t>(it->second.seq_id) < impl_->seq_id_in_use.size()) {
+            impl_->seq_id_in_use[static_cast<size_t>(it->second.seq_id)] = false;
+        }
     }
     impl_->sessions.erase(it);
 #endif

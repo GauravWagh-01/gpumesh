@@ -2,16 +2,20 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+#include "gpumesh/batch_scheduler.hpp"
 #include "gpumesh/compute_backend.hpp"
 #include "gpumesh/mtls_transport.hpp"
 #include "gpumesh/tcp_transport.hpp"
@@ -57,6 +61,8 @@ struct WorkerNodeConfig {
     uint32_t socket_timeout_ms = 5000;
     DataPlaneSecurityMode security_mode = DataPlaneSecurityMode::LOCAL_LOOPBACK;
     MtlsDataPlaneConfig mtls{};
+    bool enable_continuous_batching = false;
+    BatchSchedulerConfig batch_scheduler{};
     TokenEventCallback on_token_event{};
     SessionFinishedCallback on_session_finished{};
 };
@@ -79,6 +85,14 @@ public:
     bool run_session_prompt(uint64_t session_id,
                             const std::vector<int32_t>& prompt_tokens,
                             const SessionConfig& config);
+
+    bool submit_batched_turn(uint64_t session_id,
+                             const std::vector<int32_t>& prompt_tokens,
+                             const SessionConfig& config,
+                             std::array<uint8_t, 16> turn_id = {});
+    bool cancel_batched_session(uint64_t session_id);
+    [[nodiscard]] uint64_t batch_scheduler_stale_drops() const noexcept;
+    [[nodiscard]] std::size_t batch_scheduler_inflight_batches() const noexcept;
 
     [[nodiscard]] uint64_t stale_generation_drops() const noexcept;
     [[nodiscard]] uint64_t protocol_errors() const noexcept;
@@ -108,6 +122,29 @@ private:
     bool dispatch_mtls_frame(const FrameHeaderV2& header,
                              const std::vector<net::FrameEntryV2>& entries,
                              const std::vector<uint8_t>& payload);
+
+    void scheduler_loop();
+    void fail_scheduled_batch(const ScheduledBatch& batch, const std::string& error);
+    void handle_single_batch_result(const ScheduledBatch& batch,
+                                    const BatchExecutionResult& batch_res);
+    void handle_first_batch_result(const ScheduledBatch& batch,
+                                   const BatchExecutionResult& batch_res);
+    bool handle_mtls_activations_batch(const FrameHeaderV2& header,
+                                       const std::vector<net::FrameEntryV2>& entries,
+                                       const std::vector<uint8_t>& payload);
+    bool handle_mtls_tokens_batch(const FrameHeaderV2& header,
+                                  const std::vector<net::FrameEntryV2>& entries,
+                                  const std::vector<uint8_t>& payload);
+    bool handle_mtls_decode_complete_batch(const FrameHeaderV2& header,
+                                           const std::vector<net::FrameEntryV2>& entries);
+    bool handle_mtls_error_batch(const FrameHeaderV2& header,
+                                 const std::vector<net::FrameEntryV2>& entries,
+                                 const std::vector<uint8_t>& payload);
+    void notify_scheduler_decode_token(uint64_t session_id,
+                                       uint32_t sequence_pos,
+                                       int32_t token_id,
+                                       ExecutionStatus status,
+                                       uint64_t pipeline_generation_id);
 
     bool handle_activation_frame(const FrameHeader& header, const std::vector<uint8_t>& payload);
     bool handle_token_frame(const FrameHeader& header, const std::vector<uint8_t>& payload);
@@ -149,7 +186,8 @@ private:
     bool send_v2_to_next_hop(FrameTypeV2 frame_type,
                               const std::vector<net::FrameEntryV2>& entries,
                               const uint8_t* payload,
-                              std::size_t payload_size);
+                              std::size_t payload_size,
+                              std::optional<uint64_t> explicit_batch_id = std::nullopt);
     bool send_activation_to_next_hop(uint64_t session_id,
                                      uint32_t sequence_id,
                                      uint32_t sequence_pos,
@@ -176,6 +214,9 @@ private:
     void rebuild_revoked_serials_locked();
     [[nodiscard]] bool is_peer_serial_revoked(const std::string& peer_serial_hex) const;
 
+    static bool pack_v2_activations(std::vector<net::FrameEntryV2>& entries,
+                                    const std::vector<const Tensor*>& activations,
+                                    std::vector<uint8_t>& out_payload);
     static Tensor make_prompt_token_tensor(const std::vector<int32_t>& prompt_tokens);
     static Tensor make_single_token_tensor(int32_t token_id);
     static bool decode_session_error_payload(const std::vector<uint8_t>& payload,
@@ -213,6 +254,11 @@ private:
 
     std::mutex sessions_mutex_{};
     std::unordered_map<uint64_t, std::shared_ptr<SessionState>> sessions_{};
+
+    mutable std::mutex batch_scheduler_mutex_{};
+    std::condition_variable scheduler_cv_{};
+    std::unique_ptr<BatchScheduler> batch_scheduler_{};
+    std::thread scheduler_thread_{};
 };
 
 } // namespace gpumesh

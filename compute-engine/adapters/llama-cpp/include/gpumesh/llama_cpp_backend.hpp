@@ -55,6 +55,11 @@ public:
     [[nodiscard]] GpuBackendCapabilities capabilities() const;
     // Worker threads for decode/prefill (0 = hardware concurrency).
     void set_threads(int32_t n_threads);
+    // Continuous batching limits (default 1 keeps single-session per-context mode).
+    void set_max_batch_sequences(uint32_t max_sequences);
+    [[nodiscard]] uint32_t max_batch_sequences() const noexcept { return max_batch_sequences_; }
+    void set_max_batch_tokens(uint32_t max_tokens);
+    [[nodiscard]] uint32_t max_batch_tokens() const noexcept { return max_batch_tokens_; }
 
     // Tokenizer helpers backed by the loaded llama.cpp vocabulary (raw text
     // stays on the desktop; the Coordinator/worker side owns tokenization).
@@ -69,6 +74,7 @@ public:
                            const SessionConfig& config) override;
     ExecutionResult run_prefill(const ExecutionRequest& request) override;
     ExecutionResult run_decode_step(const ExecutionRequest& request) override;
+    BatchExecutionResult run_batch(const BatchExecutionRequest& request) override;
     void evict_session(const std::string& session_id) override;
 
 private:
@@ -83,6 +89,8 @@ private:
     int32_t gpu_layers_ = 0;
     int32_t main_gpu_ = 0;
     int32_t threads_ = 0;
+    uint32_t max_batch_sequences_ = 1u;
+    uint32_t max_batch_tokens_ = 512u;
     std::unique_ptr<Impl> impl_;
 };
 

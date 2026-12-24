@@ -60,29 +60,23 @@ ExecutionResult make_error(int32_t code, std::string message) {
     return value;
 }
 
-[[nodiscard]] uint64_t compute_base_hash(const MockBackendConfig& config,
-                                         const ShardAssignment& shard,
-                                         uint32_t sequence_pos,
-                                         const Tensor& payload,
-                                         bool final_token_only) noexcept {
+[[nodiscard]] uint64_t compute_row_hash(const MockBackendConfig& config,
+                                        const ShardAssignment& shard,
+                                        uint32_t pos,
+                                        const Tensor& payload,
+                                        size_t row_idx) noexcept {
     uint64_t h = splitmix64(config.deterministic_seed);
     h = mix_hash(h, static_cast<uint64_t>(shard.start_layer));
     h = mix_hash(h, static_cast<uint64_t>(shard.end_layer));
-    h = mix_hash(h, static_cast<uint64_t>(sequence_pos));
+    h = mix_hash(h, static_cast<uint64_t>(pos));
 
     if (payload.data_type == DataType::INT32) {
-        const size_t count = static_cast<size_t>(payload.element_count());
-        const size_t start = (final_token_only && count > 0) ? (count - 1U) : 0U;
-        for (size_t i = start; i < count; ++i) {
-            const int32_t token = read_i32_at(payload.data, i);
-            h = mix_hash(h, static_cast<uint64_t>(static_cast<uint32_t>(token)));
-        }
+        const int32_t token = read_i32_at(payload.data, row_idx);
+        h = mix_hash(h, static_cast<uint64_t>(static_cast<uint32_t>(token)));
     } else if (payload.data_type == DataType::FP32) {
-        const size_t seq_len = static_cast<size_t>(payload.dims[1]);
         const size_t hidden = static_cast<size_t>(payload.dims[2]);
-        const size_t start_row = (final_token_only && seq_len > 0) ? (seq_len - 1U) : 0U;
-        const size_t start_elem = start_row * hidden;
-        const size_t end_elem = seq_len * hidden;
+        const size_t start_elem = row_idx * hidden;
+        const size_t end_elem = start_elem + hidden;
         for (size_t i = start_elem; i < end_elem; ++i) {
             const uint32_t bits = read_u32_at(payload.data, i);
             h = mix_hash(h, static_cast<uint64_t>(bits));
@@ -92,10 +86,13 @@ ExecutionResult make_error(int32_t code, std::string message) {
     return h;
 }
 
-[[nodiscard]] bool build_activation_tensor(uint32_t seq_len,
-                                           uint32_t hidden_size,
-                                           uint64_t base_hash,
-                                           Tensor& out_tensor) {
+[[nodiscard]] bool build_activation_tensor_per_row(uint32_t seq_len,
+                                                   uint32_t hidden_size,
+                                                   const MockBackendConfig& config,
+                                                   const ShardAssignment& shard,
+                                                   uint32_t sequence_pos,
+                                                   const Tensor& payload,
+                                                   Tensor& out_tensor) {
     if (seq_len == 0 || hidden_size == 0) {
         return false;
     }
@@ -111,13 +108,19 @@ ExecutionResult make_error(int32_t code, std::string message) {
     out_tensor.data.resize(static_cast<size_t>(elem_count) * sizeof(float));
 
     constexpr double kInvTwoPow53 = 1.0 / 9007199254740992.0; // 1.0 / (1ULL << 53)
-    for (uint64_t i = 0; i < elem_count; ++i) {
-        const uint64_t h = splitmix64(base_hash ^ (i + 1ULL));
-        const double unit = static_cast<double>(h >> 11U) * kInvTwoPow53;
-        const float value = static_cast<float>(unit * 2.0 - 1.0);
-        std::memcpy(out_tensor.data.data() + static_cast<size_t>(i) * sizeof(float),
-                    &value,
-                    sizeof(float));
+    for (uint32_t r = 0; r < seq_len; ++r) {
+        const uint64_t row_hash = compute_row_hash(
+            config, shard, sequence_pos + r, payload, static_cast<size_t>(r));
+        const size_t row_base = static_cast<size_t>(r) * static_cast<size_t>(hidden_size);
+        for (uint32_t c = 0; c < hidden_size; ++c) {
+            const uint64_t h = splitmix64(row_hash ^ (static_cast<uint64_t>(c) + 1ULL));
+            const double unit = static_cast<double>(h >> 11U) * kInvTwoPow53;
+            const float value = static_cast<float>(unit * 2.0 - 1.0);
+            std::memcpy(out_tensor.data.data() +
+                            (row_base + static_cast<size_t>(c)) * sizeof(float),
+                        &value,
+                        sizeof(float));
+        }
     }
 
     return true;
@@ -355,17 +358,18 @@ ExecutionResult MockComputeBackend::run_prefill(const ExecutionRequest& request)
     int32_t sampled_token = 0;
 
     if (!sampling) {
-        const uint64_t base_hash =
-            compute_base_hash(config_, shard, request.sequence_pos, request.payload, false);
-        if (!build_activation_tensor(prompt_len,
-                                     config_.hidden_size,
-                                     base_hash,
-                                     output_activation)) {
+        if (!build_activation_tensor_per_row(prompt_len,
+                                             config_.hidden_size,
+                                             config_,
+                                             shard,
+                                             request.sequence_pos,
+                                             request.payload,
+                                             output_activation)) {
             return make_error(kErrInvalidConfig, "Failed to allocate output activation tensor");
         }
     } else {
-        const uint64_t final_pos_hash = compute_base_hash(
-            config_, shard, prompt_len - 1U, request.payload, true);
+        const uint64_t final_pos_hash = compute_row_hash(
+            config_, shard, prompt_len - 1U, request.payload, static_cast<size_t>(prompt_len - 1U));
         sampled_token =
             sample_deterministic_token(config_, session_cfg, final_pos_hash, 0U);
     }
@@ -466,17 +470,18 @@ ExecutionResult MockComputeBackend::run_decode_step(const ExecutionRequest& requ
     int32_t sampled_token = 0;
 
     if (!sampling) {
-        const uint64_t base_hash =
-            compute_base_hash(config_, shard, request.sequence_pos, request.payload, false);
-        if (!build_activation_tensor(1U,
-                                     config_.hidden_size,
-                                     base_hash,
-                                     output_activation)) {
+        if (!build_activation_tensor_per_row(1U,
+                                             config_.hidden_size,
+                                             config_,
+                                             shard,
+                                             request.sequence_pos,
+                                             request.payload,
+                                             output_activation)) {
             return make_error(kErrInvalidConfig, "Failed to allocate output activation tensor");
         }
     } else {
-        const uint64_t final_pos_hash = compute_base_hash(
-            config_, shard, request.sequence_pos, request.payload, true);
+        const uint64_t final_pos_hash = compute_row_hash(
+            config_, shard, request.sequence_pos, request.payload, 0U);
         sampled_token =
             sample_deterministic_token(config_, session_cfg, final_pos_hash, token_index);
     }
@@ -522,6 +527,257 @@ ExecutionResult MockComputeBackend::run_decode_step(const ExecutionRequest& requ
     }
 
     return result;
+}
+
+BatchExecutionResult MockComputeBackend::run_batch(const BatchExecutionRequest& request) {
+    BatchExecutionResult batch_result{};
+    batch_result.batch_id = request.batch_id;
+    batch_result.status = ExecutionStatus::OK;
+
+    bool has_prefill = false;
+    bool has_decode = false;
+    for (const auto& entry : request.entries) {
+        if (entry.phase == BatchPhase::PREFILL) {
+            has_prefill = true;
+        } else {
+            has_decode = true;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!initialized_) {
+            batch_result.status = ExecutionStatus::ERROR;
+            batch_result.error_code = kErrNotInitialized;
+            batch_result.error_message = "Mock backend is not initialized";
+            return batch_result;
+        }
+        if (!shard_loaded_) {
+            batch_result.status = ExecutionStatus::ERROR;
+            batch_result.error_code = kErrShardNotLoaded;
+            batch_result.error_message = "Model shard is not loaded";
+            return batch_result;
+        }
+    }
+
+    if (has_prefill && config_.prefill_latency_ms > 0U) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(config_.prefill_latency_ms));
+    }
+    if (has_decode && config_.decode_latency_ms > 0U) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(config_.decode_latency_ms));
+    }
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!initialized_) {
+        batch_result.status = ExecutionStatus::ERROR;
+        batch_result.error_code = kErrNotInitialized;
+        batch_result.error_message = "Mock backend is not initialized";
+        return batch_result;
+    }
+    if (!shard_loaded_) {
+        batch_result.status = ExecutionStatus::ERROR;
+        batch_result.error_code = kErrShardNotLoaded;
+        batch_result.error_message = "Model shard is not loaded";
+        return batch_result;
+    }
+
+    const StageRole role = role_;
+    const ShardAssignment shard = shard_;
+    const bool sampling = is_sampling_role(role);
+
+    batch_result.entries.reserve(request.entries.size());
+    for (const auto& entry : request.entries) {
+        BatchExecutionEntryResult entry_res{};
+        entry_res.session_id = entry.session_id;
+        entry_res.sequence_id = entry.sequence_id;
+        entry_res.next_sequence_pos = entry.sequence_pos;
+
+        const auto it = sessions_.find(entry.session_id);
+        if (it == sessions_.end()) {
+            entry_res.result = make_error(kErrSessionNotFound, "Session not found");
+            batch_result.entries.push_back(std::move(entry_res));
+            continue;
+        }
+
+        SessionState& state = it->second;
+
+        if (!sampling && config_.hidden_size == 0U) {
+            entry_res.result = make_error(kErrInvalidConfig, "hidden_size must be > 0");
+            batch_result.entries.push_back(std::move(entry_res));
+            continue;
+        }
+        if (sampling && config_.fixed_token_sequence.empty() && config_.vocab_size == 0U) {
+            entry_res.result = make_error(kErrInvalidConfig, "vocab_size must be > 0");
+            batch_result.entries.push_back(std::move(entry_res));
+            continue;
+        }
+
+        if (entry.truncate) {
+            if (entry.sequence_pos > state.next_sequence_pos) {
+                entry_res.result = make_error(
+                    kErrSequencePosMismatch,
+                    "POSITION_MISMATCH: truncate sequence_pos exceeds session state");
+                batch_result.entries.push_back(std::move(entry_res));
+                continue;
+            }
+            state.next_sequence_pos = entry.sequence_pos;
+            if (entry.phase == BatchPhase::PREFILL) {
+                state.prefill_done = false;
+            }
+        } else if (entry.sequence_pos != state.next_sequence_pos) {
+            entry_res.result = make_error(
+                kErrSequencePosMismatch,
+                "POSITION_MISMATCH: sequence_pos does not match session state");
+            batch_result.entries.push_back(std::move(entry_res));
+            continue;
+        }
+
+        if (entry.phase == BatchPhase::PREFILL) {
+            if (state.prefill_done) {
+                entry_res.result = make_error(
+                    kErrDuplicatePrefill, "Prefill already executed for session");
+                batch_result.entries.push_back(std::move(entry_res));
+                continue;
+            }
+
+            uint32_t chunk_len = 0U;
+            std::string payload_error;
+            if (!validate_prefill_payload(
+                    role, config_.hidden_size, entry.payload, chunk_len, payload_error)) {
+                entry_res.result = make_error(kErrInvalidPayload, std::move(payload_error));
+                batch_result.entries.push_back(std::move(entry_res));
+                continue;
+            }
+
+            if (entry.sequence_pos + chunk_len > state.config.context_length) {
+                entry_res.result = make_error(
+                    kErrContextOverflow, "Prefill chunk exceeds session context_length");
+                batch_result.entries.push_back(std::move(entry_res));
+                continue;
+            }
+
+            if (config_.fail_on_step.has_value() && *config_.fail_on_step == 0U) {
+                entry_res.result = make_error(
+                    config_.fail_error_code, config_.fail_error_message);
+                batch_result.entries.push_back(std::move(entry_res));
+                continue;
+            }
+
+            Tensor output_activation{};
+            int32_t sampled_token = 0;
+            if (!sampling) {
+                if (!build_activation_tensor_per_row(chunk_len,
+                                                     config_.hidden_size,
+                                                     config_,
+                                                     shard,
+                                                     entry.sequence_pos,
+                                                     entry.payload,
+                                                     output_activation)) {
+                    entry_res.result = make_error(
+                        kErrInvalidConfig, "Failed to allocate output activation tensor");
+                    batch_result.entries.push_back(std::move(entry_res));
+                    continue;
+                }
+            } else if (entry.output_requested) {
+                const uint32_t final_pos = entry.sequence_pos + chunk_len - 1U;
+                const uint64_t final_pos_hash = compute_row_hash(
+                    config_, shard, final_pos, entry.payload, static_cast<size_t>(chunk_len - 1U));
+                sampled_token = sample_deterministic_token(
+                    config_, state.config, final_pos_hash, 0U);
+            }
+
+            state.next_sequence_pos += chunk_len;
+            entry_res.next_sequence_pos = state.next_sequence_pos;
+
+            if (entry.output_requested) {
+                state.prefill_done = true;
+            }
+
+            if (!sampling) {
+                entry_res.result.status = ExecutionStatus::OK;
+                entry_res.result.output_activation = std::move(output_activation);
+            } else if (entry.output_requested) {
+                state.generated_tokens += 1U;
+                entry_res.result.sampled_token_id = sampled_token;
+                entry_res.result.status = evaluate_stop_status(
+                    state.config.stop, sampled_token, state.generated_tokens);
+            } else {
+                entry_res.result.status = ExecutionStatus::OK;
+            }
+        } else {
+            if (!state.prefill_done) {
+                entry_res.result = make_error(
+                    kErrPrefillRequired, "Prefill must complete before decode step");
+                batch_result.entries.push_back(std::move(entry_res));
+                continue;
+            }
+            if (entry.sequence_pos >= state.config.context_length) {
+                entry_res.result = make_error(
+                    kErrContextOverflow, "Decode step exceeds session context_length");
+                batch_result.entries.push_back(std::move(entry_res));
+                continue;
+            }
+
+            std::string payload_error;
+            if (!validate_decode_payload(
+                    role, config_.hidden_size, entry.payload, payload_error)) {
+                entry_res.result = make_error(kErrInvalidPayload, std::move(payload_error));
+                batch_result.entries.push_back(std::move(entry_res));
+                continue;
+            }
+
+            const uint32_t step_value =
+                sampling ? state.generated_tokens : (state.decode_steps + 1U);
+            if (config_.fail_on_step.has_value() && *config_.fail_on_step == step_value) {
+                entry_res.result = make_error(
+                    config_.fail_error_code, config_.fail_error_message);
+                batch_result.entries.push_back(std::move(entry_res));
+                continue;
+            }
+
+            Tensor output_activation{};
+            int32_t sampled_token = 0;
+            if (!sampling) {
+                if (!build_activation_tensor_per_row(1U,
+                                                     config_.hidden_size,
+                                                     config_,
+                                                     shard,
+                                                     entry.sequence_pos,
+                                                     entry.payload,
+                                                     output_activation)) {
+                    entry_res.result = make_error(
+                        kErrInvalidConfig, "Failed to allocate output activation tensor");
+                    batch_result.entries.push_back(std::move(entry_res));
+                    continue;
+                }
+            } else if (entry.output_requested) {
+                const uint64_t final_pos_hash = compute_row_hash(
+                    config_, shard, entry.sequence_pos, entry.payload, 0U);
+                sampled_token = sample_deterministic_token(
+                    config_, state.config, final_pos_hash, step_value);
+            }
+
+            state.next_sequence_pos += 1U;
+            state.decode_steps += 1U;
+            entry_res.next_sequence_pos = state.next_sequence_pos;
+
+            if (!sampling) {
+                entry_res.result.status = ExecutionStatus::OK;
+                entry_res.result.output_activation = std::move(output_activation);
+            } else if (entry.output_requested) {
+                state.generated_tokens += 1U;
+                entry_res.result.sampled_token_id = sampled_token;
+                entry_res.result.status = evaluate_stop_status(
+                    state.config.stop, sampled_token, state.generated_tokens);
+            } else {
+                entry_res.result.status = ExecutionStatus::OK;
+            }
+        }
+
+        batch_result.entries.push_back(std::move(entry_res));
+    }
+
+    return batch_result;
 }
 
 void MockComputeBackend::evict_session(const std::string& session_id) {

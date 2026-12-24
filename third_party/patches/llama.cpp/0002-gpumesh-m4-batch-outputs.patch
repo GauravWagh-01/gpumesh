@@ -1,0 +1,88 @@
+diff --git a/include/llama.h b/include/llama.h
+index ad6da2f..8dc7263 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1119,7 +1119,17 @@ extern "C" {
+                                                int32_t   idx,
+                                        const llama_pos * pos);
+ 
+-    // TODO: implement get_embeddings() and get_logits() for llama_batch_ext
++    // Get output embeddings for token at index idx in batch (NULL if invalid or not enabled)
++    LLAMA_API float * llama_batch_ext_get_embeddings(
++            struct llama_context * ctx,
++      const struct llama_batch_ext * batch,
++                           int32_t   idx);
++
++    // Get output logits for token at index idx in batch (NULL if invalid or not enabled)
++    LLAMA_API float * llama_batch_ext_get_logits(
++            struct llama_context * ctx,
++      const struct llama_batch_ext * batch,
++                           int32_t   idx);
+ 
+     // Return values are the same as llama_decode()
+     LLAMA_API int32_t llama_process(
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 1e46bf0..7e6a2ba 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -5197,6 +5197,60 @@ float * llama_get_embeddings_ith(llama_context * ctx, int32_t i) {
+     return ctx->get_embeddings_ith(i);
+ }
+ 
++float * llama_batch_ext_get_embeddings(
++        struct llama_context * ctx,
++  const struct llama_batch_ext * batch,
++                       int32_t   idx) {
++    if (ctx == nullptr || batch == nullptr) {
++        return nullptr;
++    }
++
++    if (idx < 0 || (size_t) idx >= batch->tokens.size()) {
++        return nullptr;
++    }
++
++    if (!ctx->get_cparams().embeddings && !batch->tokens[idx].output) {
++        return nullptr;
++    }
++
++    ctx->synchronize();
++
++    if (ctx->get_embeddings() == nullptr) {
++        return nullptr;
++    }
++
++    return ctx->get_embeddings_ith(idx);
++}
++
++float * llama_batch_ext_get_logits(
++        struct llama_context * ctx,
++  const struct llama_batch_ext * batch,
++                       int32_t   idx) {
++    if (ctx == nullptr || batch == nullptr) {
++        return nullptr;
++    }
++
++    if (idx < 0 || (size_t) idx >= batch->tokens.size()) {
++        return nullptr;
++    }
++
++    if (!batch->tokens[idx].output) {
++        return nullptr;
++    }
++
++    ctx->synchronize();
++
++    float * res = ctx->get_sampled_logits_ith(idx);
++    if (!res) {
++        if (ctx->get_logits() == nullptr) {
++            return nullptr;
++        }
++        res = ctx->get_logits_ith(idx);
++    }
++
++    return res;
++}
++
+ float * llama_get_embeddings_seq(llama_context * ctx, llama_seq_id seq_id) {
+     ctx->synchronize();
+ 
