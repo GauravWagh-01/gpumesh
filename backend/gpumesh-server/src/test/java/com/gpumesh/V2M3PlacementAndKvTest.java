@@ -56,6 +56,10 @@ public final class V2M3PlacementAndKvTest {
                 V2M3PlacementAndKvTest::testHttpSessionKvAdmissionAndRelease);
         run("HTTP v2-M3: oldest-first idle eviction on POST /api/v1/sessions frees KV for a new session",
                 V2M3PlacementAndKvTest::testHttpSessionIdleEviction);
+        run("HTTP v2-M3: duplicate sessionId returns 409 CONFLICT before KV admission",
+                V2M3PlacementAndKvTest::testHttpDuplicateSessionIdBeforeAdmission);
+        run("HTTP v2-M3: READY node with zero or unknown memory does not block POST /api/v1/sessions",
+                V2M3PlacementAndKvTest::testHttpUnmeteredNodeDoesNotBlockSession);
 
         System.out.printf("Summary: %d passed, %d failed%n", passed, failed);
         if (failed > 0) {
@@ -480,6 +484,122 @@ public final class V2M3PlacementAndKvTest {
 
             HttpResponse<String> caps = get(client, baseUrl + "/api/v1/cluster/capabilities", bearerToken);
             assertContains(caps.body(), "\"totalEvictions\":1", "capabilities records 1 KV eviction");
+        } finally {
+            server.stop();
+        }
+    }
+
+    private static void testHttpDuplicateSessionIdBeforeAdmission() throws Exception {
+        JobOrchestrator orchestrator = new JobOrchestrator();
+        ModelCatalogRegistry catalog = new ModelCatalogRegistry();
+        NodeManager nodeManager = new NodeManager();
+        String bearerToken = "m3-dup-token";
+        CoordinatorHttpServer server = new CoordinatorHttpServer(
+                orchestrator,
+                "127.0.0.1",
+                0,
+                new AuthConfig(bearerToken, null),
+                catalog,
+                nodeManager);
+        server.start();
+        String baseUrl = "http://127.0.0.1:" + server.boundPort();
+
+        try (HttpClient client = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(5))
+                .build()) {
+            registerTinyKvModelAndNode(client, baseUrl, bearerToken, nodeManager);
+            server.kvAdmissionController().setNodeKvBudget("node-kv-cuda", 2L * TINY_KV_BYTES);
+
+            assertEquals(201, post(client, baseUrl + "/api/v1/sessions",
+                    "{\"sessionId\":\"dup-s1\",\"modelId\":\"tiny-qwen2-kv\",\"nCtx\":1024}",
+                    bearerToken).statusCode(), "dup-s1 admitted");
+            assertEquals(201, post(client, baseUrl + "/api/v1/sessions",
+                    "{\"sessionId\":\"dup-s2\",\"modelId\":\"tiny-qwen2-kv\",\"nCtx\":1024}",
+                    bearerToken).statusCode(), "dup-s2 admitted");
+
+            // dup-s1 is idle: admission would evict and re-admit it. The duplicate check must win.
+            server.kvAdmissionController().markIdle("dup-s1", 1000L);
+            HttpResponse<String> duplicateIdle = post(client, baseUrl + "/api/v1/sessions",
+                    "{\"sessionId\":\"dup-s1\",\"modelId\":\"tiny-qwen2-kv\",\"nCtx\":1024}",
+                    bearerToken);
+            assertEquals(409, duplicateIdle.statusCode(), "duplicate idle sessionId returns 409");
+            assertContains(duplicateIdle.body(), "\"error\":\"CONFLICT\"", "duplicate idle returns CONFLICT");
+            assertTrue(!duplicateIdle.body().contains("REJECTED_INSUFFICIENT_KV"),
+                    "duplicate idle is not reported as KV rejection");
+            assertEquals(2L * TINY_KV_BYTES, server.kvAdmissionController().reservedBytes("node-kv-cuda"),
+                    "duplicate idle does not change reservations");
+            assertEquals(200, get(client, baseUrl + "/api/v1/sessions/dup-s1", bearerToken).statusCode(),
+                    "duplicate idle does not evict the original session");
+
+            // dup-s2 is active and the budget is full: duplicate must be CONFLICT, not KV rejection.
+            HttpResponse<String> duplicateActive = post(client, baseUrl + "/api/v1/sessions",
+                    "{\"sessionId\":\"dup-s2\",\"modelId\":\"tiny-qwen2-kv\",\"nCtx\":1024}",
+                    bearerToken);
+            assertEquals(409, duplicateActive.statusCode(), "duplicate active sessionId returns 409");
+            assertContains(duplicateActive.body(), "\"error\":\"CONFLICT\"", "duplicate active returns CONFLICT");
+            assertTrue(!duplicateActive.body().contains("REJECTED_INSUFFICIENT_KV"),
+                    "duplicate active is not reported as KV rejection");
+            assertEquals(2L * TINY_KV_BYTES, server.kvAdmissionController().reservedBytes("node-kv-cuda"),
+                    "duplicate active does not change reservations");
+            assertEquals(200, get(client, baseUrl + "/api/v1/sessions/dup-s2", bearerToken).statusCode(),
+                    "duplicate active keeps the original session");
+        } finally {
+            server.stop();
+        }
+    }
+
+    private static void testHttpUnmeteredNodeDoesNotBlockSession() throws Exception {
+        JobOrchestrator orchestrator = new JobOrchestrator();
+        ModelCatalogRegistry catalog = new ModelCatalogRegistry();
+        NodeManager nodeManager = new NodeManager();
+        String bearerToken = "m3-unmetered-token";
+        CoordinatorHttpServer server = new CoordinatorHttpServer(
+                orchestrator,
+                "127.0.0.1",
+                0,
+                new AuthConfig(bearerToken, null),
+                catalog,
+                nodeManager);
+        server.start();
+        String baseUrl = "http://127.0.0.1:" + server.boundPort();
+
+        try (HttpClient client = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(5))
+                .build()) {
+            registerTinyKvModelAndNode(client, baseUrl, bearerToken, nodeManager);
+
+            // Make the metered node non-schedulable, then add READY nodes with unknown memory.
+            nodeManager.drainNode("node-kv-cuda");
+            ProtocolVersions vers = new ProtocolVersions("2.1.0", "2.1.0", "abc1234", 1, 2, 1);
+            NodeCapabilities zeroMemCaps = new NodeCapabilities(
+                    "linux", "x86_64", 4, 0L, 0L,
+                    "Unknown GPU", "UNKNOWN", "CPU",
+                    0L, 0L, 0L, 0L, 0L,
+                    List.of(), 1);
+            nodeManager.registerNode("node-zero-mem", "zero-box", "linux-x86_64",
+                    zeroMemCaps, vers, List.of(), Instant.now());
+
+            HttpResponse<String> zeroMemResp = post(client, baseUrl + "/api/v1/sessions",
+                    "{\"sessionId\":\"zero-s1\",\"modelId\":\"tiny-qwen2-kv\",\"nCtx\":1024}",
+                    bearerToken);
+            assertEquals(201, zeroMemResp.statusCode(),
+                    "READY node with zero memory does not block POST /api/v1/sessions");
+            assertContains(zeroMemResp.body(), "\"kvNodeId\":\"node-zero-mem\"", "unmetered node id returned");
+            assertContains(zeroMemResp.body(), "\"kvReservedBytes\":0", "no KV reservation on unmetered node");
+            assertEquals(0L, server.kvAdmissionController().reservedBytes("node-zero-mem"),
+                    "zero-memory node has no KV reservation");
+
+            // A READY node with unknown (null) capabilities must also not block session creation.
+            nodeManager.registerNode("node-null-caps", "nullcaps-box", "linux-x86_64",
+                    null, vers, List.of(), Instant.now());
+            HttpResponse<String> nullCapsResp = post(client, baseUrl + "/api/v1/sessions",
+                    "{\"sessionId\":\"nullcaps-s1\",\"modelId\":\"tiny-qwen2-kv\",\"nCtx\":1024}",
+                    bearerToken);
+            assertEquals(201, nullCapsResp.statusCode(),
+                    "READY node with unknown memory does not block POST /api/v1/sessions");
+            assertContains(nullCapsResp.body(), "\"kvReservedBytes\":0", "no KV reservation with null caps");
+            assertEquals(0L, server.kvAdmissionController().reservedBytes("node-null-caps"),
+                    "null-caps node has no KV reservation");
         } finally {
             server.stop();
         }

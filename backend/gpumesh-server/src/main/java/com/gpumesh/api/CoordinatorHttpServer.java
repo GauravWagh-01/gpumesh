@@ -901,6 +901,10 @@ public final class CoordinatorHttpServer {
         String sessionId = (requestedSessionId != null && !requestedSessionId.isBlank())
                 ? requestedSessionId
                 : "sess-" + UUID.randomUUID();
+        // Duplicate sessionId must fail with 409 CONFLICT before KV admission can evict or reject.
+        if (v2Sessions.containsKey(sessionId)) {
+            throw new IllegalStateException("Session already exists: " + sessionId);
+        }
 
         SamplingConfig samplingConfig = parseSamplingConfig(body);
         StopConfig stopConfig = parseStopConfig(body);
@@ -940,7 +944,7 @@ public final class CoordinatorHttpServer {
             kvAdmissionController.releaseSession(sessionId);
             throw new IllegalStateException("Session already exists: " + sessionId);
         }
-        record.kvNodeId = kvOutcome.nodeId();
+        record.kvNodeId = kvOutcome.reservedBytes() > 0L ? kvOutcome.nodeId() : null;
         record.kvReservedBytes = kvOutcome.reservedBytes();
         try {
             tokenCommitManager.createSession(sessionId, 1L);
@@ -1062,11 +1066,16 @@ public final class CoordinatorHttpServer {
 
         List<String> candidateIds = candidates.stream().map(NodeView::nodeId).toList();
         long nowMs = now.toEpochMilli();
+        NodeView unmeteredNode = null;
         for (NodeView node : candidates) {
             String nodeId = node.nodeId();
             if (!kvAdmissionController.hasNodeBudget(nodeId)) {
                 long derivedBudget = deriveNodeKvBudget(node);
                 if (derivedBudget <= 0L) {
+                    // READY node with zero/unknown memory: do not block session creation on it.
+                    if (unmeteredNode == null) {
+                        unmeteredNode = node;
+                    }
                     continue;
                 }
                 kvAdmissionController.setNodeKvBudget(nodeId, derivedBudget);
@@ -1085,6 +1094,11 @@ public final class CoordinatorHttpServer {
                     result.evictedSessionIds(),
                     candidateIds,
                     placement);
+        }
+        if (unmeteredNode != null) {
+            // Allow the session through on the unmetered READY node without a KV reservation.
+            return new KvAdmissionOutcome(
+                    true, unmeteredNode.nodeId(), 0L, requiredBytes, List.of(), candidateIds, null);
         }
         return new KvAdmissionOutcome(false, null, 0L, requiredBytes, List.of(), candidateIds, null);
     }
