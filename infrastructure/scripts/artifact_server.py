@@ -14,6 +14,9 @@ Supports:
     - Strict path-traversal protection
     - Optional Bearer token authentication (--auth-token)
     - Optional HMAC-SHA256 manifest header (--manifest-hmac-key)
+    - Optional TLS 1.3 mutual TLS (--tls-cert, --tls-key, --tls-ca) with
+      certificate serial revocation (--revoked-serial) and SPIFFE SAN prefix
+      authorization (--require-spiffe-prefix)
 """
 
 from __future__ import annotations
@@ -26,8 +29,9 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import re
+import ssl
 import sys
-from typing import Callable, Optional, Tuple
+from typing import Callable, Iterable, Optional, Tuple
 from urllib.parse import unquote, urlsplit
 
 MODEL_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -140,6 +144,110 @@ def compute_file_hmac_sha256_hex(path: Path, key: bytes) -> str:
     return mac.hexdigest().lower()
 
 
+def normalize_serial_hex(raw: str) -> str:
+    """Normalize a certificate serial hex string (lowercase, no separators/leading zeros)."""
+    cleaned = raw.strip().lower()
+    if cleaned.startswith("0x"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.replace(":", "").replace(" ", "").replace("-", "")
+    if not cleaned or any(ch not in "0123456789abcdef" for ch in cleaned):
+        raise ValueError(f"invalid certificate serial hex: {raw!r}")
+    return cleaned.lstrip("0") or "0"
+
+
+def _read_der_tlv(buf: bytes, offset: int) -> Tuple[int, bytes, int]:
+    """Read one ASN.1 DER TLV item starting at offset."""
+    if offset >= len(buf):
+        raise ValueError("unexpected end of DER data")
+    tag = buf[offset]
+    offset += 1
+    if offset >= len(buf):
+        raise ValueError("unexpected end of DER length")
+    first_len = buf[offset]
+    offset += 1
+    if first_len < 0x80:
+        length = first_len
+    else:
+        num_octets = first_len & 0x7F
+        if num_octets == 0 or offset + num_octets > len(buf):
+            raise ValueError("invalid DER length encoding")
+        length = int.from_bytes(buf[offset : offset + num_octets], "big")
+        offset += num_octets
+    end = offset + length
+    if end > len(buf):
+        raise ValueError("DER TLV exceeds buffer")
+    return tag, buf[offset:end], end
+
+
+def _extract_uri_sans_from_der(der_bytes: bytes) -> list[str]:
+    """Extract uniformResourceIdentifier SAN entries from a DER-encoded X.509 certificate."""
+    try:
+        cert_tag, cert_seq, _ = _read_der_tlv(der_bytes, 0)
+        if cert_tag != 0x30:
+            return []
+        tbs_tag, tbs_seq, _ = _read_der_tlv(cert_seq, 0)
+        if tbs_tag != 0x30:
+            return []
+
+        offset = 0
+        extensions_wrapper: Optional[bytes] = None
+        while offset < len(tbs_seq):
+            tag, value, offset = _read_der_tlv(tbs_seq, offset)
+            if tag == 0xA3:
+                extensions_wrapper = value
+                break
+        if extensions_wrapper is None:
+            return []
+
+        exts_tag, exts_seq, _ = _read_der_tlv(extensions_wrapper, 0)
+        if exts_tag != 0x30:
+            return []
+
+        uris: list[str] = []
+        ext_offset = 0
+        while ext_offset < len(exts_seq):
+            ext_tag, ext_seq, ext_offset = _read_der_tlv(exts_seq, ext_offset)
+            if ext_tag != 0x30:
+                continue
+            item_off = 0
+            oid_tag, oid_bytes, item_off = _read_der_tlv(ext_seq, item_off)
+            if oid_tag != 0x06 or oid_bytes != b"\x55\x1d\x11":
+                continue
+            next_tag, next_val, item_off = _read_der_tlv(ext_seq, item_off)
+            if next_tag == 0x01:
+                next_tag, next_val, item_off = _read_der_tlv(ext_seq, item_off)
+            if next_tag != 0x04:
+                continue
+            san_tag, san_seq, _ = _read_der_tlv(next_val, 0)
+            if san_tag != 0x30:
+                continue
+            san_off = 0
+            while san_off < len(san_seq):
+                gn_tag, gn_val, san_off = _read_der_tlv(san_seq, san_off)
+                if gn_tag == 0x86:
+                    uris.append(gn_val.decode("ascii"))
+        return uris
+    except (ValueError, UnicodeDecodeError):
+        return []
+
+
+def extract_peer_spiffe_uris(der_cert_or_ssl_cert: object) -> list[str]:
+    """Extract SPIFFE URI SANs from a decoded ssl peer cert dict or DER bytes."""
+    if not der_cert_or_ssl_cert:
+        return []
+    if isinstance(der_cert_or_ssl_cert, dict):
+        uris: list[str] = []
+        for entry in der_cert_or_ssl_cert.get("subjectAltName", ()):
+            if isinstance(entry, (tuple, list)) and len(entry) >= 2:
+                kind, val = entry[0], entry[1]
+                if kind == "URI" and isinstance(val, str) and val.startswith("spiffe://"):
+                    uris.append(val)
+        return uris
+    if isinstance(der_cert_or_ssl_cert, (bytes, bytearray, memoryview)):
+        return [u for u in _extract_uri_sans_from_der(bytes(der_cert_or_ssl_cert)) if u.startswith("spiffe://")]
+    return []
+
+
 def resolve_artifact_path(root: Path, raw_path: str) -> Tuple[Optional[Path], Optional[HTTPStatus]]:
     """Validate and resolve /artifacts/<model_id>/<filename> inside root."""
     parsed = urlsplit(raw_path)
@@ -207,6 +315,11 @@ class ArtifactHTTPServer(ThreadingHTTPServer):
         request_hook: Optional[Callable[[str, str, Optional[str]], None]] = None,
         auth_token: Optional[str] = None,
         manifest_hmac_key: Optional[str | bytes] = None,
+        tls_cert: Optional[str | Path] = None,
+        tls_key: Optional[str | Path] = None,
+        tls_ca: Optional[str | Path] = None,
+        revoked_serials: Optional[Iterable[str]] = None,
+        require_spiffe_prefix: Optional[str] = None,
     ) -> None:
         self.root_dir = root_dir.resolve()
         self.quiet = quiet
@@ -218,7 +331,44 @@ class ArtifactHTTPServer(ThreadingHTTPServer):
             self.manifest_hmac_key = manifest_hmac_key
         else:
             self.manifest_hmac_key = manifest_hmac_key.encode("utf-8")
+
+        normalized_revoked = (
+            frozenset(normalize_serial_hex(s) for s in revoked_serials)
+            if revoked_serials is not None
+            else frozenset()
+        )
+        self.revoked_serials: frozenset[str] = normalized_revoked
+        self.require_spiffe_prefix: Optional[str] = (
+            require_spiffe_prefix if require_spiffe_prefix else None
+        )
+
+        tls_inputs = (tls_cert, tls_key, tls_ca)
+        any_tls = any(val is not None and str(val) != "" for val in tls_inputs)
+        ssl_ctx: Optional[ssl.SSLContext] = None
+        if any_tls:
+            if not all(val is not None and str(val) != "" for val in tls_inputs):
+                raise ValueError("tls_cert, tls_key, and tls_ca must all be provided when enabling mTLS")
+            cert_path = Path(tls_cert)  # type: ignore[arg-type]
+            key_path = Path(tls_key)  # type: ignore[arg-type]
+            ca_path = Path(tls_ca)  # type: ignore[arg-type]
+            for label, path_obj in (("tls_cert", cert_path), ("tls_key", key_path), ("tls_ca", ca_path)):
+                if not path_obj.is_file():
+                    raise ValueError(f"{label} file does not exist: {path_obj}")
+
+            ssl_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ssl_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            ssl_ctx.load_cert_chain(certfile=str(cert_path), keyfile=str(key_path))
+            ssl_ctx.load_verify_locations(cafile=str(ca_path))
+            ssl_ctx.verify_mode = ssl.CERT_REQUIRED
+
+        self.tls_enabled = ssl_ctx is not None
         super().__init__(server_address, handler_cls)
+        if ssl_ctx is not None:
+            try:
+                self.socket = ssl_ctx.wrap_socket(self.socket, server_side=True)
+            except Exception:
+                self.server_close()
+                raise
 
 
 class ArtifactRangeHandler(BaseHTTPRequestHandler):
@@ -243,6 +393,44 @@ class ArtifactRangeHandler(BaseHTTPRequestHandler):
                 self.send_header(key, val)
         self.end_headers()
 
+    def _is_mtls_peer_authorized(self) -> Tuple[bool, HTTPStatus, str]:
+        if not self.server.tls_enabled:
+            return True, HTTPStatus.OK, ""
+        if not isinstance(self.connection, ssl.SSLSocket):
+            return False, HTTPStatus.FORBIDDEN, "mTLS connection required"
+        peercert = self.connection.getpeercert()
+        if not peercert:
+            return False, HTTPStatus.FORBIDDEN, "missing peer certificate"
+
+        raw_serial = peercert.get("serialNumber")
+        if not isinstance(raw_serial, str) or not raw_serial.strip():
+            return False, HTTPStatus.FORBIDDEN, "missing peer certificate serial"
+        try:
+            serial_hex = normalize_serial_hex(raw_serial)
+        except ValueError:
+            return False, HTTPStatus.FORBIDDEN, "invalid peer certificate serial"
+        if serial_hex in self.server.revoked_serials:
+            return False, HTTPStatus.FORBIDDEN, "peer certificate revoked"
+
+        if self.server.require_spiffe_prefix is not None:
+            prefix = self.server.require_spiffe_prefix
+            if prefix.startswith("spiffe://"):
+                candidates = extract_peer_spiffe_uris(peercert)
+            else:
+                candidates = [
+                    val
+                    for entry in peercert.get("subjectAltName", ())
+                    if isinstance(entry, (tuple, list))
+                    and len(entry) >= 2
+                    and entry[0] == "URI"
+                    and isinstance(entry[1], str)
+                    for val in (entry[1],)
+                ]
+            if not any(uri.startswith(prefix) for uri in candidates):
+                return False, HTTPStatus.FORBIDDEN, "peer SPIFFE ID prefix mismatch"
+
+        return True, HTTPStatus.OK, ""
+
     def _is_authorized(self) -> bool:
         expected = self.server.auth_token
         if expected is None:
@@ -256,6 +444,11 @@ class ArtifactRangeHandler(BaseHTTPRequestHandler):
         range_header = self.headers.get("Range")
         if self.server.request_hook is not None:
             self.server.request_hook(self.command, self.path, range_header)
+
+        mtls_ok, mtls_status, _mtls_reason = self._is_mtls_peer_authorized()
+        if not mtls_ok:
+            self._send_error_empty(mtls_status)
+            return
 
         if not self._is_authorized():
             self._send_error_empty(
@@ -353,6 +546,11 @@ def create_server(
     request_hook: Optional[Callable[[str, str, Optional[str]], None]] = None,
     auth_token: Optional[str] = None,
     manifest_hmac_key: Optional[str | bytes] = None,
+    tls_cert: Optional[str | Path] = None,
+    tls_key: Optional[str | Path] = None,
+    tls_ca: Optional[str | Path] = None,
+    revoked_serials: Optional[Iterable[str]] = None,
+    require_spiffe_prefix: Optional[str] = None,
 ) -> ArtifactHTTPServer:
     return ArtifactHTTPServer(
         (host, port),
@@ -362,6 +560,11 @@ def create_server(
         request_hook=request_hook,
         auth_token=auth_token,
         manifest_hmac_key=manifest_hmac_key,
+        tls_cert=tls_cert,
+        tls_key=tls_key,
+        tls_ca=tls_ca,
+        revoked_serials=revoked_serials,
+        require_spiffe_prefix=require_spiffe_prefix,
     )
 
 
@@ -381,6 +584,32 @@ def main(argv: Optional[list[str]] = None) -> int:
         default=None,
         help="Optional HMAC-SHA256 secret key used to sign manifest.json responses via X-GPUmesh-Manifest-HMAC",
     )
+    parser.add_argument(
+        "--tls-cert",
+        default=None,
+        help="Path to server TLS certificate PEM (enables TLS 1.3 mTLS when set with --tls-key and --tls-ca)",
+    )
+    parser.add_argument(
+        "--tls-key",
+        default=None,
+        help="Path to server TLS private key PEM",
+    )
+    parser.add_argument(
+        "--tls-ca",
+        default=None,
+        help="Path to cluster CA certificate PEM used to verify client node certificates",
+    )
+    parser.add_argument(
+        "--revoked-serial",
+        action="append",
+        default=[],
+        help="Revoked client certificate serial hex (repeatable or comma-separated)",
+    )
+    parser.add_argument(
+        "--require-spiffe-prefix",
+        default=None,
+        help="Required SPIFFE URI SAN prefix on client certificates (e.g., spiffe://gpumesh/cluster-1/node/)",
+    )
     args = parser.parse_args(argv)
 
     root_path = Path(args.root)
@@ -388,20 +617,46 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"error: artifact root directory does not exist: {root_path}", file=sys.stderr)
         return 1
 
-    server = create_server(
-        root_path,
-        host=args.host,
-        port=args.port,
-        quiet=args.quiet,
-        auth_token=args.auth_token,
-        manifest_hmac_key=args.manifest_hmac_key,
-    )
+    revoked_serials: list[str] = []
+    for raw_item in args.revoked_serial:
+        for part in raw_item.split(","):
+            stripped = part.strip()
+            if stripped:
+                revoked_serials.append(stripped)
+
+    try:
+        server = create_server(
+            root_path,
+            host=args.host,
+            port=args.port,
+            quiet=args.quiet,
+            auth_token=args.auth_token,
+            manifest_hmac_key=args.manifest_hmac_key,
+            tls_cert=args.tls_cert,
+            tls_key=args.tls_key,
+            tls_ca=args.tls_ca,
+            revoked_serials=revoked_serials or None,
+            require_spiffe_prefix=args.require_spiffe_prefix,
+        )
+    except (ValueError, ssl.SSLError, OSError) as exc:
+        print(f"error: failed to start artifact server: {exc}", file=sys.stderr)
+        return 1
+
     bound_host, bound_port = server.server_address[:2]
-    auth_mode = "bearer" if server.auth_token is not None else "open"
+    scheme = "https" if server.tls_enabled else "http"
+    if server.tls_enabled and server.auth_token is not None:
+        auth_mode = "mtls+bearer"
+    elif server.tls_enabled:
+        auth_mode = "mtls"
+    elif server.auth_token is not None:
+        auth_mode = "bearer"
+    else:
+        auth_mode = "open"
+    tls_mode = "mtls-tls1.3" if server.tls_enabled else "disabled"
     hmac_mode = "enabled" if server.manifest_hmac_key is not None else "disabled"
     print(
-        f"GPUmesh artifact server listening on http://{bound_host}:{bound_port} "
-        f"(root={root_path.resolve()}, auth={auth_mode}, manifest_hmac={hmac_mode})",
+        f"GPUmesh artifact server listening on {scheme}://{bound_host}:{bound_port} "
+        f"(root={root_path.resolve()}, auth={auth_mode}, tls={tls_mode}, manifest_hmac={hmac_mode})",
         flush=True,
     )
     try:

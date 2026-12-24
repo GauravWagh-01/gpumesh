@@ -163,8 +163,30 @@ void LlamaCppBackend::set_shard_output_dir(std::string dir) {
     shard_output_dir_ = std::move(dir);
 }
 
+void LlamaCppBackend::set_gpu_backend(GpuBackendType backend) {
+    gpu_backend_ = backend;
+}
+
 void LlamaCppBackend::set_gpu_layers(int32_t n_gpu_layers) {
     gpu_layers_ = n_gpu_layers;
+}
+
+void LlamaCppBackend::set_main_gpu(int32_t main_gpu) {
+    main_gpu_ = main_gpu;
+}
+
+uint32_t LlamaCppBackend::effective_gpu_layers_for_shard(uint32_t shard_layers) const noexcept {
+    if (gpu_backend_ == GpuBackendType::CPU || shard_layers == 0u) {
+        return 0u;
+    }
+    if (gpu_layers_ < 0) {
+        return shard_layers;
+    }
+    return std::min<uint32_t>(static_cast<uint32_t>(gpu_layers_), shard_layers);
+}
+
+GpuBackendCapabilities LlamaCppBackend::capabilities() const {
+    return probe_gpu_backend_capabilities();
 }
 
 void LlamaCppBackend::set_threads(int32_t n_threads) {
@@ -238,7 +260,10 @@ bool LlamaCppBackend::load_model_shard(const ShardAssignment& shard) {
     impl_->release_model();
 
     llama_model_params mparams = llama_model_default_params();
-    mparams.n_gpu_layers = gpu_layers_;
+    const uint32_t shard_layers =
+        (shard.end_layer >= shard.start_layer) ? (shard.end_layer - shard.start_layer + 1u) : 0u;
+    mparams.n_gpu_layers = static_cast<int32_t>(effective_gpu_layers_for_shard(shard_layers));
+    mparams.main_gpu = main_gpu_;
     llama_model* model = llama_model_load_from_file(model_path.c_str(), mparams);
     if (model == nullptr) {
         last_error_ = "llama_model_load_from_file failed for: " + model_path;

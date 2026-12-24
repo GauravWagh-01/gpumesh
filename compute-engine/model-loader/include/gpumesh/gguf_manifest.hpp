@@ -3,8 +3,11 @@
 
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <vector>
+
+#include "gpumesh/architecture_registry.hpp"
 
 namespace gpumesh {
 
@@ -39,6 +42,14 @@ struct ModelManifest {
     std::string artifact_filename;
     uint64_t artifact_size_bytes = 0;
     std::string artifact_sha256;
+    uint32_t block_count = 0;
+    uint32_t context_length = 0;
+    uint32_t embedding_length = 0;
+    uint32_t head_count = 0;
+    uint32_t head_count_kv = 0;
+    uint32_t sliding_window = 0;
+    bool has_qkv_bias = false;
+    std::optional<ArchitectureSpec> architecture_spec{};
     std::map<std::string, ManifestTensorEntry> global_tensors;
     std::vector<ManifestTensorEntry> tensors;
     std::vector<ManifestLayerEntry> layers;

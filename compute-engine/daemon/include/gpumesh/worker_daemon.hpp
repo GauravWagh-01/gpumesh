@@ -9,7 +9,6 @@
 #include <string>
 #include <vector>
 
-#include "gpumesh/peer_auth.hpp"
 #include "gpumesh/tcp_transport.hpp"
 
 namespace gpumesh::daemon {
@@ -17,7 +16,7 @@ namespace gpumesh::daemon {
 inline constexpr uint16_t kLocalIpcVersion = 1u;
 inline constexpr std::size_t kIpcFrameHeaderSize = 6u; // uint32_t length + uint16_t type
 inline constexpr uint32_t kMaxIpcPayloadBytes = 16u * 1024u * 1024u; // 16 MiB
-inline constexpr std::size_t kLaunchTokenSize = gpumesh::net::kPeerAuthNonceSize; // 32 bytes (256-bit)
+inline constexpr std::size_t kLaunchTokenSize = 32u; // 32 bytes (256-bit)
 inline constexpr std::size_t kHelloPayloadSize = kLaunchTokenSize + 4u + 2u; // token + pid + ipc_version
 
 enum class IpcMessageType : uint16_t {

@@ -1,3 +1,4 @@
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -113,6 +114,72 @@ bool parse_u16(const std::string& raw, uint16_t& out) {
     return true;
 }
 
+bool parse_u8(const std::string& raw, uint8_t& out) {
+    uint64_t tmp = 0;
+    if (!parse_u64(raw, tmp) || tmp > std::numeric_limits<uint8_t>::max()) {
+        return false;
+    }
+    out = static_cast<uint8_t>(tmp);
+    return true;
+}
+
+bool parse_security_mode(const std::string& raw,
+                         gpumesh::DataPlaneSecurityMode& out,
+                         std::string& err_out) noexcept {
+    if (raw == "local") {
+        out = gpumesh::DataPlaneSecurityMode::LOCAL_LOOPBACK;
+        return true;
+    }
+    if (raw == "mtls") {
+        out = gpumesh::DataPlaneSecurityMode::MTLS;
+        return true;
+    }
+    if (raw == "gpma" || raw == "GPMA") {
+        err_out = "Legacy GPMA security mode was removed in v2-M2; use 'mtls' or 'local' (loopback only).";
+        return false;
+    }
+    err_out = "Invalid --security-mode value: " + raw + " (expected 'local' or 'mtls').";
+    return false;
+}
+
+bool parse_pipeline_id_hex32(const std::string& raw, std::array<uint8_t, 16>& out) {
+    std::string hex;
+    hex.reserve(32);
+    for (char ch : raw) {
+        if (ch == '-') {
+            continue;
+        }
+        hex.push_back(ch);
+    }
+    if (hex.size() != 32u) {
+        return false;
+    }
+    auto nibble = [](char c, uint8_t& val) -> bool {
+        if (c >= '0' && c <= '9') {
+            val = static_cast<uint8_t>(c - '0');
+            return true;
+        }
+        if (c >= 'a' && c <= 'f') {
+            val = static_cast<uint8_t>(10 + (c - 'a'));
+            return true;
+        }
+        if (c >= 'A' && c <= 'F') {
+            val = static_cast<uint8_t>(10 + (c - 'A'));
+            return true;
+        }
+        return false;
+    };
+    for (std::size_t i = 0; i < 16u; ++i) {
+        uint8_t hi = 0;
+        uint8_t lo = 0;
+        if (!nibble(hex[i * 2u], hi) || !nibble(hex[i * 2u + 1u], lo)) {
+            return false;
+        }
+        out[i] = static_cast<uint8_t>((hi << 4u) | lo);
+    }
+    return true;
+}
+
 bool parse_i32(const std::string& raw, int32_t& out) {
     if (raw.empty()) {
         return false;
@@ -169,6 +236,15 @@ struct CliArgs {
     uint64_t session_id = 1;
     bool auto_exit_after_session = false;
     std::string daemon_ipc_path{};
+    gpumesh::DataPlaneSecurityMode security_mode = gpumesh::DataPlaneSecurityMode::LOCAL_LOOPBACK;
+    std::string ca_cert{};
+    std::string node_cert{};
+    std::string node_key{};
+    std::string expected_prev_spiffe{};
+    std::string expected_next_spiffe{};
+    std::array<uint8_t, 16> pipeline_id{};
+    uint64_t generation = 1u;
+    uint8_t stage_index = 0u;
 };
 
 bool require_value(int argc, char** argv, int& index, std::string& out) {
@@ -265,6 +341,41 @@ bool parse_args(int argc, char** argv, CliArgs& args) {
             args.auto_exit_after_session = true;
         } else if (flag == "--daemon-ipc") {
             if (!require_value(argc, argv, i, args.daemon_ipc_path)) return false;
+        } else if (flag == "--security-mode") {
+            std::string sec_err;
+            if (!require_value(argc, argv, i, val) ||
+                !parse_security_mode(val, args.security_mode, sec_err)) {
+                if (!sec_err.empty()) {
+                    std::cerr << sec_err << '\n';
+                }
+                return false;
+            }
+        } else if (flag == "--ca-cert") {
+            if (!require_value(argc, argv, i, args.ca_cert)) return false;
+        } else if (flag == "--node-cert") {
+            if (!require_value(argc, argv, i, args.node_cert)) return false;
+        } else if (flag == "--node-key") {
+            if (!require_value(argc, argv, i, args.node_key)) return false;
+        } else if (flag == "--expected-prev-spiffe") {
+            if (!require_value(argc, argv, i, args.expected_prev_spiffe)) return false;
+        } else if (flag == "--expected-next-spiffe") {
+            if (!require_value(argc, argv, i, args.expected_next_spiffe)) return false;
+        } else if (flag == "--pipeline-id") {
+            if (!require_value(argc, argv, i, val) ||
+                !parse_pipeline_id_hex32(val, args.pipeline_id)) {
+                std::cerr << "Invalid --pipeline-id hex32 value: " << val << '\n';
+                return false;
+            }
+        } else if (flag == "--generation") {
+            if (!require_value(argc, argv, i, val) || !parse_u64(val, args.generation)) {
+                std::cerr << "Invalid --generation value: " << val << '\n';
+                return false;
+            }
+        } else if (flag == "--stage-index") {
+            if (!require_value(argc, argv, i, val) || !parse_u8(val, args.stage_index)) {
+                std::cerr << "Invalid --stage-index value: " << val << '\n';
+                return false;
+            }
         } else {
             std::cerr << "Unknown flag: " << flag << '\n';
             return false;
@@ -756,6 +867,20 @@ int main(int argc, char** argv) {
     node_cfg.shard.end_layer = static_cast<uint32_t>(args.end_layer < 0 ? 0 : args.end_layer);
     node_cfg.shard.role = args.role;
     node_cfg.default_session_config = session_cfg;
+    node_cfg.security_mode = args.security_mode;
+    if (args.security_mode == gpumesh::DataPlaneSecurityMode::MTLS) {
+        node_cfg.mtls.server_tls.ca_cert_pem_path = args.ca_cert;
+        node_cfg.mtls.server_tls.node_cert_pem_path = args.node_cert;
+        node_cfg.mtls.server_tls.node_key_pem_path = args.node_key;
+        node_cfg.mtls.client_tls.ca_cert_pem_path = args.ca_cert;
+        node_cfg.mtls.client_tls.node_cert_pem_path = args.node_cert;
+        node_cfg.mtls.client_tls.node_key_pem_path = args.node_key;
+        node_cfg.mtls.expected_prev_spiffe_id = args.expected_prev_spiffe;
+        node_cfg.mtls.expected_next_spiffe_id = args.expected_next_spiffe;
+        node_cfg.mtls.pipeline_id = args.pipeline_id;
+        node_cfg.mtls.pipeline_generation_id = args.generation;
+        node_cfg.mtls.stage_index = args.stage_index;
+    }
 
     std::mutex out_mutex;
     std::mutex done_mutex;

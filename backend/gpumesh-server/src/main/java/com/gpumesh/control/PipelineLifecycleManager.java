@@ -37,6 +37,11 @@ public final class PipelineLifecycleManager {
         FAILED
     }
 
+    /** Data-plane transport security mode per §14.4 (v2-M2 exit: mTLS only). */
+    public enum SecurityMode {
+        MTLS
+    }
+
     /** Two-phase atomic session allocation phases per §6.1, §6.3, and §9.2. */
     public enum AllocatePhase {
         PREPARE,
@@ -83,7 +88,8 @@ public final class PipelineLifecycleManager {
             String modelVersion,
             PipelineState state,
             List<StageSpec> stages,
-            Instant updatedAt
+            Instant updatedAt,
+            SecurityMode securityMode
     ) {
         public PipelineRecord {
             requireNonBlank(pipelineId, "pipelineId");
@@ -99,6 +105,19 @@ public final class PipelineLifecycleManager {
             }
             stages = List.copyOf(stages);
             Objects.requireNonNull(updatedAt, "updatedAt must not be null");
+            Objects.requireNonNull(securityMode, "securityMode must not be null");
+        }
+
+        public PipelineRecord(
+                String pipelineId,
+                long generation,
+                String modelId,
+                String modelVersion,
+                PipelineState state,
+                List<StageSpec> stages,
+                Instant updatedAt
+        ) {
+            this(pipelineId, generation, modelId, modelVersion, state, stages, updatedAt, SecurityMode.MTLS);
         }
     }
 
@@ -175,17 +194,29 @@ public final class PipelineLifecycleManager {
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
     }
 
-    /** Creates a new pipeline in {@link PipelineState#PLANNING} with {@code generation = 1}. */
+    /** Creates a new pipeline in {@link PipelineState#PLANNING} with {@code generation = 1} and {@link SecurityMode#MTLS}. */
     public synchronized PipelineRecord createPipeline(
             String pipelineId,
             String modelId,
             String modelVersion,
             List<StageSpec> stages
     ) {
+        return createPipeline(pipelineId, modelId, modelVersion, stages, SecurityMode.MTLS);
+    }
+
+    /** Creates a new pipeline in {@link PipelineState#PLANNING} with {@code generation = 1} and explicit {@link SecurityMode}. */
+    public synchronized PipelineRecord createPipeline(
+            String pipelineId,
+            String modelId,
+            String modelVersion,
+            List<StageSpec> stages,
+            SecurityMode securityMode
+    ) {
         requireNonBlank(pipelineId, "pipelineId");
         requireNonBlank(modelId, "modelId");
         requireNonBlank(modelVersion, "modelVersion");
         Objects.requireNonNull(stages, "stages must not be null");
+        Objects.requireNonNull(securityMode, "securityMode must not be null");
         if (pipelines.containsKey(pipelineId)) {
             throw new IllegalStateException("Pipeline already exists: " + pipelineId);
         }
@@ -198,7 +229,8 @@ public final class PipelineLifecycleManager {
                 modelVersion,
                 PipelineState.PLANNING,
                 stages,
-                clock.instant());
+                clock.instant(),
+                securityMode);
         pipelines.put(pipelineId, new MutablePipeline(record));
         return record;
     }
@@ -228,7 +260,8 @@ public final class PipelineLifecycleManager {
                 mp.record.modelVersion(),
                 PipelineState.LOADING,
                 mp.record.stages(),
-                clock.instant());
+                clock.instant(),
+                mp.record.securityMode());
         return mp.record;
     }
 
@@ -273,7 +306,8 @@ public final class PipelineLifecycleManager {
                     mp.record.modelVersion(),
                     PipelineState.ACTIVE,
                     mp.record.stages(),
-                    clock.instant());
+                    clock.instant(),
+                    mp.record.securityMode());
         }
         return mp.record;
     }
@@ -299,8 +333,49 @@ public final class PipelineLifecycleManager {
                 mp.record.modelVersion(),
                 PipelineState.FAILED,
                 mp.record.stages(),
-                clock.instant());
+                clock.instant(),
+                mp.record.securityMode());
         return mp.record;
+    }
+
+    /**
+     * Fails all non-terminal ({@code PLANNING}, {@code LOADING}, {@code ACTIVE}, {@code DRAINING})
+     * pipelines containing a stage assigned to {@code nodeId}.
+     */
+    public synchronized List<PipelineRecord> failPipelinesForNode(String nodeId, String reason) {
+        requireNonBlank(nodeId, "nodeId");
+        requireNonBlank(reason, "reason");
+
+        Instant now = clock.instant();
+        List<PipelineRecord> failed = new java.util.ArrayList<>();
+        for (MutablePipeline mp : pipelines.values()) {
+            PipelineState state = mp.record.state();
+            if (state != PipelineState.PLANNING
+                    && state != PipelineState.LOADING
+                    && state != PipelineState.ACTIVE
+                    && state != PipelineState.DRAINING) {
+                continue;
+            }
+            boolean usesNode = mp.record.stages().stream()
+                    .anyMatch(stage -> nodeId.equals(stage.nodeId()));
+            if (!usesNode) {
+                continue;
+            }
+            mp.lastFailureReason = reason;
+            mp.activatedStages.clear();
+            mp.record = new PipelineRecord(
+                    mp.record.pipelineId(),
+                    mp.record.generation(),
+                    mp.record.modelId(),
+                    mp.record.modelVersion(),
+                    PipelineState.FAILED,
+                    mp.record.stages(),
+                    now,
+                    mp.record.securityMode());
+            failed.add(mp.record);
+        }
+        failed.sort(java.util.Comparator.comparing(PipelineRecord::pipelineId));
+        return List.copyOf(failed);
     }
 
     /**
@@ -337,7 +412,8 @@ public final class PipelineLifecycleManager {
                     mp.record.modelVersion(),
                     PipelineState.FAILED,
                     mp.record.stages(),
-                    now);
+                    now,
+                    mp.record.securityMode());
         }
 
         long nextGeneration = mp.record.generation() + 1L;
@@ -349,7 +425,8 @@ public final class PipelineLifecycleManager {
                 mp.record.modelVersion(),
                 PipelineState.LOADING,
                 newStages,
-                now);
+                now,
+                mp.record.securityMode());
         return mp.record;
     }
 
@@ -370,7 +447,8 @@ public final class PipelineLifecycleManager {
                 mp.record.modelVersion(),
                 PipelineState.DRAINING,
                 mp.record.stages(),
-                clock.instant());
+                clock.instant(),
+                mp.record.securityMode());
         return mp.record;
     }
 
@@ -398,7 +476,8 @@ public final class PipelineLifecycleManager {
                     mp.record.modelVersion(),
                     PipelineState.DRAINING,
                     mp.record.stages(),
-                    now);
+                    now,
+                    mp.record.securityMode());
             drained.add(mp.record);
         }
         drained.sort(java.util.Comparator.comparing(PipelineRecord::pipelineId));
@@ -429,7 +508,8 @@ public final class PipelineLifecycleManager {
                 mp.record.modelVersion(),
                 PipelineState.RELEASED,
                 mp.record.stages(),
-                clock.instant());
+                clock.instant(),
+                mp.record.securityMode());
         return mp.record;
     }
 

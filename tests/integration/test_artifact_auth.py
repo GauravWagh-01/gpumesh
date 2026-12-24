@@ -12,6 +12,9 @@ import hmac
 import http.client
 import json
 from pathlib import Path
+import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -311,8 +314,495 @@ class TestArtifactServerAuthAndHmac(unittest.TestCase):
                 proc.wait(timeout=5)
 
 
+def _https_request(
+    host: str,
+    port: int,
+    method: str,
+    path: str,
+    *,
+    ssl_context: ssl.SSLContext,
+    headers: Optional[Dict[str, str]] = None,
+) -> Tuple[int, Dict[str, str], bytes]:
+    conn = http.client.HTTPSConnection(host, port, timeout=10, context=ssl_context)
+    try:
+        conn.request(method, path, headers=headers or {})
+        resp = conn.getresponse()
+        body = resp.read()
+        return resp.status, {k.lower(): v for k, v in resp.getheaders()}, body
+    finally:
+        conn.close()
+
+
+def _run_openssl(args: list[str], cwd: Path) -> str:
+    proc = subprocess.run(
+        ["openssl", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"openssl {' '.join(args)} failed (rc={proc.returncode}):\n"
+            f"stdout={proc.stdout}\nstderr={proc.stderr}"
+        )
+    return proc.stdout.strip()
+
+
+def _mint_ca(workdir: Path, name: str, cn: str, serial_hex: str) -> Tuple[Path, Path]:
+    cnf = workdir / f"{name}.cnf"
+    cnf.write_text(
+        "\n".join(
+            [
+                "[req]",
+                "distinguished_name = dn",
+                "x509_extensions = v3_ca",
+                "prompt = no",
+                "[dn]",
+                f"CN = {cn}",
+                "[v3_ca]",
+                "basicConstraints = critical, CA:TRUE",
+                "keyUsage = critical, keyCertSign, cRLSign",
+                "subjectKeyIdentifier = hash",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    key_path = workdir / f"{name}.key"
+    crt_path = workdir / f"{name}.crt"
+    _run_openssl(
+        [
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            str(key_path),
+            "-out",
+            str(crt_path),
+            "-days",
+            "7",
+            "-config",
+            str(cnf),
+            "-set_serial",
+            serial_hex,
+        ],
+        cwd=workdir,
+    )
+    return crt_path, key_path
+
+
+def _mint_leaf_cert(
+    workdir: Path,
+    *,
+    name: str,
+    cn: str,
+    ca_crt: Path,
+    ca_key: Path,
+    serial_hex: str,
+    san: str,
+    eku: str,
+    key_usage: str,
+) -> Tuple[Path, Path, str]:
+    key_path = workdir / f"{name}.key"
+    csr_path = workdir / f"{name}.csr"
+    crt_path = workdir / f"{name}.crt"
+    ext_path = workdir / f"{name}_ext.cnf"
+    ext_path.write_text(
+        "\n".join(
+            [
+                "basicConstraints = critical, CA:FALSE",
+                f"keyUsage = critical, {key_usage}",
+                f"extendedKeyUsage = {eku}",
+                f"subjectAltName = {san}",
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    _run_openssl(
+        [
+            "req",
+            "-new",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-keyout",
+            str(key_path),
+            "-out",
+            str(csr_path),
+            "-subj",
+            f"/CN={cn}",
+        ],
+        cwd=workdir,
+    )
+    _run_openssl(
+        [
+            "x509",
+            "-req",
+            "-in",
+            str(csr_path),
+            "-CA",
+            str(ca_crt),
+            "-CAkey",
+            str(ca_key),
+            "-set_serial",
+            serial_hex,
+            "-days",
+            "7",
+            "-out",
+            str(crt_path),
+            "-extfile",
+            str(ext_path),
+        ],
+        cwd=workdir,
+    )
+    serial_out = _run_openssl(["x509", "-in", str(crt_path), "-noout", "-serial"], cwd=workdir)
+    raw_serial = serial_out.split("=", 1)[1] if "=" in serial_out else serial_out
+    return crt_path, key_path, raw_serial
+
+
+class TestArtifactServerMtls(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        if shutil.which("openssl") is None:
+            raise unittest.SkipTest("openssl CLI is required for mTLS integration tests")
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory(prefix="gpumesh_artifact_mtls_")
+        self.tmp_path = Path(self.tmpdir.name)
+        self.root = self.tmp_path / "artifacts"
+        self.certs = self.tmp_path / "certs"
+        self.certs.mkdir(parents=True, exist_ok=True)
+
+        self.model_id = "llama3-mtls-test"
+        self.manifest_path, self.shard_path, self.manifest_bytes, self.shard_bytes = _build_test_artifacts(
+            self.root,
+            model_id=self.model_id,
+        )
+        self.manifest_url = f"/artifacts/{self.model_id}/manifest.json"
+        self.shard_url = f"/artifacts/{self.model_id}/{self.shard_path.name}"
+        self._servers: list[tuple[artifact_server.ArtifactHTTPServer, threading.Thread]] = []
+
+        self.cluster_ca_crt, self.cluster_ca_key = _mint_ca(
+            self.certs, "cluster_ca", "gpumesh-cluster-ca", "0x01"
+        )
+        self.rogue_ca_crt, self.rogue_ca_key = _mint_ca(
+            self.certs, "rogue_ca", "rogue-ca", "0x02"
+        )
+
+        self.server_crt, self.server_key, _ = _mint_leaf_cert(
+            self.certs,
+            name="server",
+            cn="gpumesh-artifact-server",
+            ca_crt=self.cluster_ca_crt,
+            ca_key=self.cluster_ca_key,
+            serial_hex="0x10",
+            san="DNS:localhost,IP:127.0.0.1",
+            eku="serverAuth",
+            key_usage="digitalSignature",
+        )
+        self.node_crt, self.node_key, self.node_serial = _mint_leaf_cert(
+            self.certs,
+            name="node_a",
+            cn="node-a",
+            ca_crt=self.cluster_ca_crt,
+            ca_key=self.cluster_ca_key,
+            serial_hex="0x0A1B",
+            san="URI:spiffe://gpumesh/cluster-1/node/node-a",
+            eku="clientAuth",
+            key_usage="digitalSignature",
+        )
+        self.wrong_prefix_crt, self.wrong_prefix_key, self.wrong_prefix_serial = _mint_leaf_cert(
+            self.certs,
+            name="node_x",
+            cn="node-x",
+            ca_crt=self.cluster_ca_crt,
+            ca_key=self.cluster_ca_key,
+            serial_hex="0x0A1C",
+            san="URI:spiffe://other-org/nodes/node-x",
+            eku="clientAuth",
+            key_usage="digitalSignature",
+        )
+        self.rogue_crt, self.rogue_key, _ = _mint_leaf_cert(
+            self.certs,
+            name="rogue",
+            cn="rogue",
+            ca_crt=self.rogue_ca_crt,
+            ca_key=self.rogue_ca_key,
+            serial_hex="0x0A1D",
+            san="URI:spiffe://gpumesh/cluster-1/node/rogue",
+            eku="clientAuth",
+            key_usage="digitalSignature",
+        )
+
+    def tearDown(self) -> None:
+        for server, thread in self._servers:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
+        self.tmpdir.cleanup()
+
+    def _start_mtls_server(
+        self,
+        *,
+        revoked_serials: Optional[list[str]] = None,
+        require_spiffe_prefix: Optional[str] = "spiffe://gpumesh/cluster-1/node/",
+        auth_token: Optional[str] = None,
+    ) -> Tuple[str, int]:
+        server = artifact_server.create_server(
+            self.root,
+            host="127.0.0.1",
+            port=0,
+            quiet=True,
+            auth_token=auth_token,
+            tls_cert=self.server_crt,
+            tls_key=self.server_key,
+            tls_ca=self.cluster_ca_crt,
+            revoked_serials=revoked_serials,
+            require_spiffe_prefix=require_spiffe_prefix,
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self._servers.append((server, thread))
+        host, port = server.server_address[:2]
+        return host, port
+
+    def _client_ssl_context(
+        self,
+        *,
+        cert: Optional[Path] = None,
+        key: Optional[Path] = None,
+    ) -> ssl.SSLContext:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        ctx.load_verify_locations(cafile=str(self.cluster_ca_crt))
+        if cert is not None and key is not None:
+            ctx.load_cert_chain(certfile=str(cert), keyfile=str(key))
+        return ctx
+
+    def test_helpers_serial_normalization_and_spiffe_extraction(self) -> None:
+        self.assertEqual(artifact_server.normalize_serial_hex("0x00:0A:1B-2C 00"), "a1b2c00")
+        self.assertEqual(artifact_server.normalize_serial_hex("00:00-00 00"), "0")
+        self.assertEqual(artifact_server.normalize_serial_hex("0X0"), "0")
+        with self.assertRaises(ValueError):
+            artifact_server.normalize_serial_hex("not-hex")
+
+        dict_cert = {
+            "subjectAltName": (
+                ("DNS", "node-a.local"),
+                ("URI", "https://example.invalid/not-spiffe"),
+                ("URI", "spiffe://gpumesh/cluster-1/node/node-a"),
+            )
+        }
+        self.assertEqual(
+            artifact_server.extract_peer_spiffe_uris(dict_cert),
+            ["spiffe://gpumesh/cluster-1/node/node-a"],
+        )
+
+        # Verify DER binary parsing against a real TLS handshake peer certificate.
+        host, port = self._start_mtls_server()
+        ctx = self._client_ssl_context(cert=self.node_crt, key=self.node_key)
+        der_bytes = self._read_der_via_openssl(self.node_crt)
+        self.assertEqual(
+            artifact_server.extract_peer_spiffe_uris(der_bytes),
+            ["spiffe://gpumesh/cluster-1/node/node-a"],
+        )
+
+        # Also confirm the server actually speaks TLS 1.3 and live peer cert matches server SANs.
+        with ctx.wrap_socket(
+            socket.create_connection((host, port), timeout=5),
+            server_hostname="127.0.0.1",
+        ) as sock:
+            self.assertEqual(sock.version(), "TLSv1.3")
+            live_der = sock.getpeercert(binary_form=True)
+            self.assertIsNotNone(live_der)
+            peer_info = sock.getpeercert()
+            self.assertIsNotNone(peer_info)
+            self.assertIn(("DNS", "localhost"), peer_info.get("subjectAltName", ()))
+
+    def _read_der_via_openssl(self, pem_path: Path) -> bytes:
+        der_out = self.certs / f"{pem_path.stem}.der"
+        _run_openssl(["x509", "-in", str(pem_path), "-outform", "DER", "-out", str(der_out)], cwd=self.certs)
+        return der_out.read_bytes()
+
+    def test_valid_node_cert_fetches_manifest_and_206_range_without_bearer(self) -> None:
+        host, port = self._start_mtls_server()
+        ctx = self._client_ssl_context(cert=self.node_crt, key=self.node_key)
+
+        status, _hdrs, body = _https_request(host, port, "GET", self.manifest_url, ssl_context=ctx)
+        self.assertEqual(status, 200)
+        self.assertEqual(body, self.manifest_bytes)
+
+        status, hdrs, body = _https_request(
+            host,
+            port,
+            "GET",
+            self.shard_url,
+            ssl_context=ctx,
+            headers={"Range": "bytes=256-767"},
+        )
+        self.assertEqual(status, 206)
+        self.assertEqual(hdrs.get("content-range"), f"bytes 256-767/{len(self.shard_bytes)}")
+        self.assertEqual(int(hdrs["content-length"]), 512)
+        self.assertEqual(body, self.shard_bytes[256:768])
+
+    def test_missing_client_cert_fails_tls_handshake(self) -> None:
+        host, port = self._start_mtls_server()
+        ctx = self._client_ssl_context()
+        with self.assertRaises(ssl.SSLError):
+            with ctx.wrap_socket(
+                socket.create_connection((host, port), timeout=5),
+                server_hostname="127.0.0.1",
+                suppress_ragged_eofs=False,
+            ) as sock:
+                sock.recv(1)
+        with self.assertRaises((ssl.SSLError, http.client.HTTPException, OSError)):
+            _https_request(host, port, "GET", self.manifest_url, ssl_context=ctx)
+
+    def test_rogue_ca_client_cert_fails_tls_handshake(self) -> None:
+        host, port = self._start_mtls_server()
+        ctx = self._client_ssl_context(cert=self.rogue_crt, key=self.rogue_key)
+        with self.assertRaises(ssl.SSLError):
+            with ctx.wrap_socket(
+                socket.create_connection((host, port), timeout=5),
+                server_hostname="127.0.0.1",
+                suppress_ragged_eofs=False,
+            ) as sock:
+                sock.recv(1)
+        with self.assertRaises((ssl.SSLError, http.client.HTTPException, OSError)):
+            _https_request(host, port, "GET", self.manifest_url, ssl_context=ctx)
+
+    def test_wrong_spiffe_prefix_returns_403(self) -> None:
+        host, port = self._start_mtls_server(require_spiffe_prefix="spiffe://gpumesh/cluster-1/node/")
+        ctx = self._client_ssl_context(cert=self.wrong_prefix_crt, key=self.wrong_prefix_key)
+
+        status, _hdrs, body = _https_request(host, port, "GET", self.manifest_url, ssl_context=ctx)
+        self.assertEqual(status, 403)
+        self.assertEqual(body, b"")
+
+    def test_revoked_serial_returns_403(self) -> None:
+        # Pass serial formatted with 0x, colons, lowercase, and leading zeros to test normalization.
+        formatted_revoked = f"0x00:{self.node_serial.lower()}"
+        host, port = self._start_mtls_server(revoked_serials=[formatted_revoked])
+        ctx = self._client_ssl_context(cert=self.node_crt, key=self.node_key)
+
+        status, _hdrs, body = _https_request(host, port, "GET", self.manifest_url, ssl_context=ctx)
+        self.assertEqual(status, 403)
+        self.assertEqual(body, b"")
+
+    def test_partial_or_missing_tls_config_raises_value_error(self) -> None:
+        with self.assertRaises(ValueError):
+            artifact_server.create_server(self.root, port=0, tls_cert=self.server_crt)
+        with self.assertRaises(ValueError):
+            artifact_server.create_server(
+                self.root,
+                port=0,
+                tls_cert=self.server_crt,
+                tls_key=self.server_key,
+            )
+        with self.assertRaises(ValueError):
+            artifact_server.create_server(
+                self.root,
+                port=0,
+                tls_cert=self.server_crt,
+                tls_key=self.server_key,
+                tls_ca=self.certs / "does-not-exist.crt",
+            )
+
+        proc = subprocess.run(
+            [
+                sys.executable,
+                str(ARTIFACT_SERVER_SCRIPT),
+                "--root",
+                str(self.root),
+                "--tls-cert",
+                str(self.server_crt),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+
+    def test_cli_mtls_startup_and_https_range_request(self) -> None:
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                str(ARTIFACT_SERVER_SCRIPT),
+                "--root",
+                str(self.root),
+                "--host",
+                "127.0.0.1",
+                "--port",
+                "0",
+                "--quiet",
+                "--tls-cert",
+                str(self.server_crt),
+                "--tls-key",
+                str(self.server_key),
+                "--tls-ca",
+                str(self.cluster_ca_crt),
+                "--require-spiffe-prefix",
+                "spiffe://gpumesh/cluster-1/node/",
+                "--revoked-serial",
+                f"0x{self.wrong_prefix_serial}",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert proc.stdout is not None
+            deadline = time.monotonic() + 10.0
+            banner = ""
+            while time.monotonic() < deadline:
+                line = proc.stdout.readline()
+                if line:
+                    banner = line.strip()
+                    break
+                if proc.poll() is not None:
+                    break
+            self.assertIn("https://127.0.0.1:", banner)
+            self.assertIn("tls=mtls-tls1.3", banner)
+            port_part = banner.split("https://127.0.0.1:", 1)[1].split()[0]
+            port = int(port_part)
+
+            ctx = self._client_ssl_context(cert=self.node_crt, key=self.node_key)
+            status, hdrs, body = _https_request(
+                "127.0.0.1",
+                port,
+                "GET",
+                self.shard_url,
+                ssl_context=ctx,
+                headers={"Range": "bytes=64-191"},
+            )
+            self.assertEqual(status, 206)
+            self.assertEqual(hdrs.get("content-range"), f"bytes 64-191/{len(self.shard_bytes)}")
+            self.assertEqual(body, self.shard_bytes[64:192])
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
 if __name__ == "__main__":
-    suite = unittest.defaultTestLoader.loadTestsFromTestCase(TestArtifactServerAuthAndHmac)
+    loader = unittest.defaultTestLoader
+    suite = unittest.TestSuite(
+        [
+            loader.loadTestsFromTestCase(TestArtifactServerAuthAndHmac),
+            loader.loadTestsFromTestCase(TestArtifactServerMtls),
+        ]
+    )
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)
     raise SystemExit(0 if result.wasSuccessful() else 1)

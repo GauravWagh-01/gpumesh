@@ -6,6 +6,7 @@ import com.gpumesh.control.JobOrchestrator.SessionSummaryView;
 import com.gpumesh.control.JobOrchestrator.TokenChunkPayload;
 import com.gpumesh.control.JobOrchestrator.WorkerFailureReport;
 import com.gpumesh.control.JobOrchestrator.WorkerView;
+import com.gpumesh.control.MtlsNodeControlServer;
 import com.gpumesh.control.NodeManager;
 import com.gpumesh.control.NodeManager.CachedArtifact;
 import com.gpumesh.control.NodeManager.EnrollmentTokenResult;
@@ -34,6 +35,14 @@ import com.gpumesh.model.DomainTypes.WorkerSnapshot;
 import com.gpumesh.model.DomainTypes.WorkerState;
 import com.gpumesh.model.ModelCatalogRegistry;
 import com.gpumesh.model.ModelCatalogRegistry.ModelCatalogEntry;
+import com.gpumesh.scheduler.GpuPlacementPlanner;
+import com.gpumesh.scheduler.GpuPlacementPlanner.GpuBackendType;
+import com.gpumesh.scheduler.GpuPlacementPlanner.ModelArchitecture;
+import com.gpumesh.scheduler.GpuPlacementPlanner.NodeGpuCapacity;
+import com.gpumesh.scheduler.GpuPlacementPlanner.OffloadPlan;
+import com.gpumesh.scheduler.KvAdmissionController;
+import com.gpumesh.scheduler.KvAdmissionController.KvDtype;
+import com.gpumesh.scheduler.KvAdmissionController.ModelKvShape;
 import com.gpumesh.scheduler.PipelineScheduler.InsufficientVramException;
 import com.gpumesh.security.ClusterCertificateAuthority;
 import com.gpumesh.security.ControlPlaneAuth;
@@ -63,6 +72,7 @@ import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
@@ -140,6 +150,9 @@ public final class CoordinatorHttpServer {
     private volatile NodeEnrollmentService nodeEnrollmentService;
     private volatile TokenCommitManager tokenCommitManager;
     private volatile PipelineLifecycleManager pipelineLifecycleManager;
+    private volatile MtlsNodeControlServer mtlsNodeControlServer;
+    private final KvAdmissionController kvAdmissionController = new KvAdmissionController();
+    private final AtomicLong totalKvEvictions = new AtomicLong(0L);
     private final ConcurrentHashMap<String, String> modelManifests = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, String> messageIdempotencyResponses = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, V2SessionRecord> v2Sessions = new ConcurrentHashMap<>();
@@ -275,6 +288,19 @@ public final class CoordinatorHttpServer {
     public void setPipelineLifecycleManager(PipelineLifecycleManager pipelineLifecycleManager) {
         this.pipelineLifecycleManager = Objects.requireNonNull(
                 pipelineLifecycleManager, "pipelineLifecycleManager must not be null");
+    }
+
+    public MtlsNodeControlServer mtlsNodeControlServer() {
+        return mtlsNodeControlServer;
+    }
+
+    public KvAdmissionController kvAdmissionController() {
+        return kvAdmissionController;
+    }
+
+    public void setMtlsNodeControlServer(MtlsNodeControlServer mtlsNodeControlServer) {
+        this.mtlsNodeControlServer = Objects.requireNonNull(
+                mtlsNodeControlServer, "mtlsNodeControlServer must not be null");
     }
 
     public void setNodeEnrollmentService(
@@ -535,6 +561,15 @@ public final class CoordinatorHttpServer {
                     return;
                 }
                 handleClusterLinks(exchange);
+                return;
+            }
+
+            if ("/api/v1/cluster/placement-plan".equals(path)) {
+                if (!"POST".equals(method)) {
+                    sendMethodNotAllowed(exchange, "POST");
+                    return;
+                }
+                handleClusterPlacementPlan(exchange);
                 return;
             }
 
@@ -1242,6 +1277,12 @@ public final class CoordinatorHttpServer {
         if (registeredAt == null) {
             registeredAt = Instant.now();
         }
+        int kvHeads = optionalInt(body, "kvHeads", ModelCatalogRegistry.DEFAULT_KV_HEADS);
+        int headDim = optionalInt(body, "headDim", ModelCatalogRegistry.DEFAULT_HEAD_DIM);
+        String kvDtype = optionalString(body, "kvDtype");
+        if (kvDtype == null || kvDtype.isBlank()) {
+            kvDtype = ModelCatalogRegistry.DEFAULT_KV_DTYPE;
+        }
 
         ModelCatalogEntry entry = modelCatalog.register(new ModelCatalogEntry(
                 modelId,
@@ -1252,7 +1293,10 @@ public final class CoordinatorHttpServer {
                 sizeBytes,
                 manifestSha256,
                 runtimeMode,
-                registeredAt));
+                registeredAt,
+                kvHeads,
+                headDim,
+                kvDtype));
         if (manifestJson != null && !manifestJson.isBlank()) {
             modelManifests.put(modelId, manifestJson);
         }
@@ -1369,6 +1413,10 @@ public final class CoordinatorHttpServer {
         boolean force = optionalBoolean(body, "force", false);
         NodeView updated = nodeManager.drainNode(nodeId, deadlineSeconds, force);
         pipelineLifecycleManager.drainActivePipelinesForNode(nodeId);
+        MtlsNodeControlServer mtls = this.mtlsNodeControlServer;
+        if (mtls != null) {
+            mtls.sendDrain(nodeId, "drain-" + UUID.randomUUID(), deadlineSeconds * 1000L, force, "admin_drain");
+        }
         JsonWriter w = new JsonWriter();
         writeNodeJson(w, updated, null);
         sendJson(exchange, 202, w.toString());
@@ -1384,6 +1432,10 @@ public final class CoordinatorHttpServer {
     private void handleRevokeNode(HttpExchange exchange, String nodeId) throws IOException {
         NodeView updated = nodeManager.revokeNode(nodeId);
         nodeEnrollmentService.revokeNode(nodeId);
+        MtlsNodeControlServer mtls = this.mtlsNodeControlServer;
+        if (mtls != null) {
+            mtls.revokeNodeAndBroadcast(nodeId, "admin_revoke");
+        }
         JsonWriter w = new JsonWriter();
         writeNodeJson(w, updated, null);
         sendJson(exchange, 200, w.toString());
@@ -1448,6 +1500,10 @@ public final class CoordinatorHttpServer {
         }
 
         nodeManager.rotateNodeCertificate(nodeId, newSerial, newCertPem);
+        MtlsNodeControlServer mtls = this.mtlsNodeControlServer;
+        if (mtls != null && previousSerialRevoked) {
+            mtls.broadcastCurrentRevocationList();
+        }
         JsonWriter w = new JsonWriter();
         w.beginObject()
                 .field("nodeId", nodeId)
@@ -1534,6 +1590,9 @@ public final class CoordinatorHttpServer {
                 .field("sizeBytes", entry.sizeBytes())
                 .field("manifestSha256", entry.manifestSha256())
                 .field("runtimeMode", entry.runtimeMode())
+                .field("kvHeads", entry.kvHeads())
+                .field("headDim", entry.headDim())
+                .field("kvDtype", entry.kvDtype())
                 .field("registeredAt", entry.registeredAt().toString())
                 .field("registeredAtUtc", entry.registeredAt().toString())
                 .endObject();
@@ -2448,6 +2507,8 @@ public final class CoordinatorHttpServer {
 
         long totalVram = 0L;
         long availableVram = 0L;
+        int kvTrackedNodes = 0;
+        long totalKvReservedBytes = 0L;
         JsonWriter nodesArr = new JsonWriter();
         nodesArr.beginArray();
         for (NodeView node : nodes) {
@@ -2455,6 +2516,11 @@ public final class CoordinatorHttpServer {
             if (caps != null) {
                 totalVram += caps.vramTotalBytes();
                 availableVram += caps.vramAvailableBytes();
+            }
+            long nodeKvReserved = kvAdmissionController.reservedBytes(node.nodeId());
+            if (nodeKvReserved > 0L) {
+                kvTrackedNodes++;
+                totalKvReservedBytes += nodeKvReserved;
             }
             nodesArr.beginObject()
                     .field("nodeId", node.nodeId())
@@ -2476,16 +2542,184 @@ public final class CoordinatorHttpServer {
             }
         }
 
+        JsonWriter kvSummary = new JsonWriter();
+        kvSummary.beginObject()
+                .field("trackedNodes", kvTrackedNodes)
+                .field("totalReservedBytes", totalKvReservedBytes)
+                .field("totalEvictions", totalKvEvictions.get())
+                .endObject();
+
         JsonWriter w = new JsonWriter();
         w.beginObject()
                 .field("totalNodeCount", nodes.size())
                 .field("totalWorkerCount", workers.size())
                 .field("totalVramBytes", totalVram)
                 .field("availableVramBytes", availableVram)
+                .fieldRaw("supportedArchitectures", serializeStringArray(ModelCatalogRegistry.SUPPORTED_ARCHITECTURES))
+                .fieldRaw("kvAdmission", kvSummary.toString())
                 .fieldRaw("nodes", nodesArr.toString())
                 .fieldRaw("workers", serializeWorkersArray(workers))
                 .endObject();
         sendJson(exchange, 200, w.toString());
+    }
+
+    private void handleClusterPlacementPlan(HttpExchange exchange) throws IOException {
+        Map<String, Object> body = requireJsonObject(readBodyUtf8(exchange));
+        String modelId = optionalString(body, "modelId");
+        ModelCatalogEntry modelEntry = null;
+        if (modelId != null && !modelId.isBlank()) {
+            modelEntry = modelCatalog.get(modelId)
+                    .orElseThrow(() -> new NoSuchElementException("Unknown model: " + modelId));
+        }
+
+        String rawArch = optionalString(body, "architecture");
+        if (rawArch == null || rawArch.isBlank()) {
+            if (modelEntry == null) {
+                throw new IllegalArgumentException("Field 'architecture' or registered 'modelId' is required");
+            }
+            rawArch = modelEntry.architecture();
+        }
+        ModelArchitecture architecture = ModelArchitecture.fromString(rawArch);
+
+        int totalLayers;
+        if (body.containsKey("totalLayers")) {
+            totalLayers = requireInt(body, "totalLayers");
+        } else if (body.containsKey("numLayers")) {
+            totalLayers = requireInt(body, "numLayers");
+        } else if (modelEntry != null) {
+            totalLayers = modelEntry.totalLayers();
+        } else {
+            throw new IllegalArgumentException("Field 'totalLayers' or registered 'modelId' is required");
+        }
+        if (totalLayers <= 0) {
+            throw new IllegalArgumentException("totalLayers must be > 0");
+        }
+
+        long bytesPerLayer;
+        if (body.containsKey("bytesPerLayer")) {
+            bytesPerLayer = requireLong(body, "bytesPerLayer");
+        } else if (modelEntry != null && modelEntry.sizeBytes() > 0L) {
+            bytesPerLayer = Math.max(1L, (modelEntry.sizeBytes() + totalLayers - 1L) / totalLayers);
+        } else {
+            throw new IllegalArgumentException("Field 'bytesPerLayer' must be > 0");
+        }
+        if (bytesPerLayer <= 0L) {
+            throw new IllegalArgumentException("bytesPerLayer must be > 0");
+        }
+
+        int contextLength = optionalInt(body, "contextLength", 4096);
+        int kvHeads = body.containsKey("kvHeads")
+                ? requireInt(body, "kvHeads")
+                : (modelEntry != null ? modelEntry.kvHeads() : ModelCatalogRegistry.DEFAULT_KV_HEADS);
+        int headDim = body.containsKey("headDim")
+                ? requireInt(body, "headDim")
+                : (modelEntry != null ? modelEntry.headDim() : ModelCatalogRegistry.DEFAULT_HEAD_DIM);
+        String rawKvDtype = optionalString(body, "kvDtype");
+        if (rawKvDtype == null || rawKvDtype.isBlank()) {
+            rawKvDtype = modelEntry != null ? modelEntry.kvDtype() : ModelCatalogRegistry.DEFAULT_KV_DTYPE;
+        }
+        KvDtype kvDtype;
+        try {
+            kvDtype = KvDtype.valueOf(rawKvDtype.trim().toUpperCase(Locale.ROOT));
+        } catch (IllegalArgumentException ex) {
+            throw new IllegalArgumentException("Unsupported kvDtype: " + rawKvDtype);
+        }
+        int safetyMarginPct = optionalInt(body, "safetyMarginPct", 10);
+        if (safetyMarginPct < 0 || safetyMarginPct > 100) {
+            throw new IllegalArgumentException("safetyMarginPct must be in [0, 100]");
+        }
+
+        ModelKvShape kvShape = new ModelKvShape(totalLayers, kvHeads, headDim, kvDtype);
+        List<NodeView> readyNodes = nodeManager.listNodes().stream()
+                .filter(NodeView::isSchedulable)
+                .toList();
+
+        int nodeCount = readyNodes.size();
+        int totalGpuOffloadLayers = 0;
+        int totalCpuFallbackLayers = 0;
+        long kvReservePerNodeBytes = 0L;
+
+        JsonWriter plansArr = new JsonWriter();
+        plansArr.beginArray();
+        if (nodeCount > 0) {
+            int baseLayers = totalLayers / nodeCount;
+            int remainder = totalLayers % nodeCount;
+            int maxLayersPerNode = Math.max(1, baseLayers + (remainder > 0 ? 1 : 0));
+            kvReservePerNodeBytes = kvShape.bytesForFullContext(maxLayersPerNode, contextLength);
+
+            for (int i = 0; i < nodeCount; i++) {
+                NodeView node = readyNodes.get(i);
+                int assignedLayers = baseLayers + (i < remainder ? 1 : 0);
+                long nodeKvReserve = assignedLayers > 0
+                        ? kvShape.bytesForFullContext(assignedLayers, contextLength)
+                        : 0L;
+
+                NodeCapabilities caps = node.capabilities();
+                GpuBackendType backend = resolveGpuBackend(caps == null ? null : caps.computeBackend());
+                long vramTotal = caps != null ? caps.vramTotalBytes() : 0L;
+                long vramFree = caps != null ? caps.vramAvailableBytes() : 0L;
+
+                NodeGpuCapacity capacity = new NodeGpuCapacity(
+                        node.nodeId(),
+                        backend,
+                        vramTotal,
+                        vramFree,
+                        safetyMarginPct);
+                OffloadPlan plan = GpuPlacementPlanner.planPartialOffload(
+                        architecture,
+                        capacity,
+                        assignedLayers,
+                        bytesPerLayer,
+                        nodeKvReserve);
+
+                totalGpuOffloadLayers += plan.gpuOffloadLayers();
+                totalCpuFallbackLayers += plan.cpuFallbackLayers();
+
+                plansArr.beginObject()
+                        .field("nodeId", plan.nodeId())
+                        .field("architecture", plan.architecture().name())
+                        .field("backend", plan.backend().name())
+                        .field("assignedLayers", plan.assignedLayers())
+                        .field("gpuOffloadLayers", plan.gpuOffloadLayers())
+                        .field("cpuFallbackLayers", plan.cpuFallbackLayers())
+                        .field("kvReserveBytes", nodeKvReserve)
+                        .field("estimatedVramUsedBytes", plan.estimatedVramUsedBytes())
+                        .endObject();
+            }
+        }
+        plansArr.endArray();
+
+        boolean feasible = nodeCount > 0 && (totalGpuOffloadLayers + totalCpuFallbackLayers == totalLayers);
+
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .fieldNullable("modelId", (modelId == null || modelId.isBlank()) ? null : modelId)
+                .field("architecture", architecture.name().toLowerCase(Locale.ROOT))
+                .field("totalLayers", totalLayers)
+                .field("bytesPerLayer", bytesPerLayer)
+                .field("contextLength", contextLength)
+                .field("kvHeads", kvHeads)
+                .field("headDim", headDim)
+                .field("kvDtype", kvDtype.name())
+                .field("safetyMarginPct", safetyMarginPct)
+                .field("kvReservePerNodeBytes", kvReservePerNodeBytes)
+                .field("totalGpuOffloadLayers", totalGpuOffloadLayers)
+                .field("totalCpuFallbackLayers", totalCpuFallbackLayers)
+                .field("feasible", feasible)
+                .fieldRaw("plans", plansArr.toString())
+                .endObject();
+        sendJson(exchange, 200, w.toString());
+    }
+
+    private static GpuBackendType resolveGpuBackend(String computeBackend) {
+        if (computeBackend == null || computeBackend.isBlank()) {
+            return GpuBackendType.CPU;
+        }
+        return switch (computeBackend.trim().toUpperCase(Locale.ROOT)) {
+            case "CUDA" -> GpuBackendType.CUDA;
+            case "VULKAN" -> GpuBackendType.VULKAN;
+            default -> GpuBackendType.CPU;
+        };
     }
 
     private int countActiveSessions() {

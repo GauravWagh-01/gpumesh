@@ -36,7 +36,6 @@ gpumesh_apply_warnings(gpumesh_mock_backend)
 # P2P TCP binary transport (Winsock2 on Windows, POSIX sockets elsewhere)
 add_library(gpumesh_transport STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/synchronization/src/tcp_transport.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/synchronization/src/peer_auth.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/synchronization/src/mtls_transport.cpp"
 )
 target_include_directories(gpumesh_transport
@@ -84,6 +83,7 @@ gpumesh_apply_warnings(gpumesh_scheduler_lib)
 # GGUF header parser, SHA-256, and two-pass manifest generator (Milestone 3)
 add_library(gpumesh_model_loader STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/model-loader/src/sha256.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/model-loader/src/architecture_registry.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/model-loader/src/gguf_manifest.cpp"
 )
 target_include_directories(gpumesh_model_loader
@@ -97,17 +97,19 @@ gpumesh_apply_warnings(gpumesh_model_loader)
 # Worker local global/ + layers/ artifact cache manager (Milestone 3)
 add_library(gpumesh_artifact_cache STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/model-sharding/src/artifact_cache.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/model-sharding/src/artifact_mtls_client.cpp"
 )
 target_include_directories(gpumesh_artifact_cache
     PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/model-sharding/include"
 )
-target_link_libraries(gpumesh_artifact_cache PUBLIC gpumesh_core gpumesh_model_loader)
+target_link_libraries(gpumesh_artifact_cache PUBLIC gpumesh_core gpumesh_model_loader gpumesh_transport)
 target_compile_features(gpumesh_artifact_cache PUBLIC cxx_std_20)
 gpumesh_apply_warnings(gpumesh_artifact_cache)
 
 # Milestone 4 llama.cpp adapter & Synthetic Local GGUF shard loader (ADR-018 / ADR-023)
 add_library(gpumesh_llama_cpp_adapter STATIC
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/src/gpu_capabilities.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/adapters/llama-cpp/src/synthetic_gguf_loader.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/adapters/llama-cpp/src/llama_cpp_backend.cpp"
 )
@@ -329,6 +331,19 @@ if(GPUMESH_BUILD_TESTS)
     gpumesh_apply_warnings(gpumesh_test_four_worker_sim)
     add_test(NAME gpumesh_test_four_worker_sim COMMAND gpumesh_test_four_worker_sim)
 
+    add_executable(gpumesh_test_mtls_ring_v2
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/simulation/test_mtls_ring_v2.cpp"
+    )
+    target_link_libraries(gpumesh_test_mtls_ring_v2
+        PRIVATE
+            gpumesh_worker_lib
+            gpumesh_mock_backend
+            gpumesh_transport
+            Threads::Threads
+    )
+    gpumesh_apply_warnings(gpumesh_test_mtls_ring_v2)
+    add_test(NAME gpumesh_test_mtls_ring_v2 COMMAND gpumesh_test_mtls_ring_v2)
+
     add_executable(gpumesh_test_gguf_manifest
         "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_gguf_manifest.cpp"
     )
@@ -357,6 +372,13 @@ if(GPUMESH_BUILD_TESTS)
     gpumesh_apply_warnings(gpumesh_test_artifact_cache)
     add_test(NAME gpumesh_test_artifact_cache COMMAND gpumesh_test_artifact_cache)
 
+    add_executable(gpumesh_test_artifact_mtls_client
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_artifact_mtls_client.cpp"
+    )
+    target_link_libraries(gpumesh_test_artifact_mtls_client PRIVATE gpumesh_artifact_cache gpumesh_model_loader Threads::Threads)
+    gpumesh_apply_warnings(gpumesh_test_artifact_mtls_client)
+    add_test(NAME gpumesh_test_artifact_mtls_client COMMAND gpumesh_test_artifact_mtls_client)
+
     add_executable(gpumesh_test_e2e_recovery_sim
         "${CMAKE_CURRENT_SOURCE_DIR}/../tests/simulation/test_e2e_recovery_sim.cpp"
     )
@@ -370,18 +392,27 @@ if(GPUMESH_BUILD_TESTS)
     gpumesh_apply_warnings(gpumesh_test_e2e_recovery_sim)
     add_test(NAME gpumesh_test_e2e_recovery_sim COMMAND gpumesh_test_e2e_recovery_sim)
 
-    add_executable(gpumesh_test_peer_auth
-        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_peer_auth.cpp"
+    add_executable(gpumesh_test_architecture_registry
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_architecture_registry.cpp"
     )
-    target_link_libraries(gpumesh_test_peer_auth
+    target_link_libraries(gpumesh_test_architecture_registry
         PRIVATE
-            gpumesh_transport
-            gpumesh_worker_lib
-            gpumesh_mock_backend
-            Threads::Threads
+            gpumesh_model_loader
+            gpumesh_llama_cpp_adapter
     )
-    gpumesh_apply_warnings(gpumesh_test_peer_auth)
-    add_test(NAME gpumesh_test_peer_auth COMMAND gpumesh_test_peer_auth)
+    gpumesh_apply_warnings(gpumesh_test_architecture_registry)
+    add_test(NAME gpumesh_test_architecture_registry COMMAND gpumesh_test_architecture_registry)
+
+    add_executable(gpumesh_test_gpu_offload
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_gpu_offload.cpp"
+    )
+    target_link_libraries(gpumesh_test_gpu_offload
+        PRIVATE
+            gpumesh_core
+            gpumesh_llama_cpp_adapter
+    )
+    gpumesh_apply_warnings(gpumesh_test_gpu_offload)
+    add_test(NAME gpumesh_test_gpu_offload COMMAND gpumesh_test_gpu_offload)
 
     add_executable(gpumesh_bench_pipeline
         "${CMAKE_CURRENT_SOURCE_DIR}/../tests/performance/bench_pipeline_transport.cpp"
@@ -394,6 +425,18 @@ if(GPUMESH_BUILD_TESTS)
     )
     gpumesh_apply_warnings(gpumesh_bench_pipeline)
     add_test(NAME gpumesh_bench_pipeline COMMAND gpumesh_bench_pipeline)
+
+    add_executable(gpumesh_bench_mtls
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/performance/bench_mtls_transport.cpp"
+    )
+    target_link_libraries(gpumesh_bench_mtls
+        PRIVATE
+            gpumesh_core
+            gpumesh_transport
+            Threads::Threads
+    )
+    gpumesh_apply_warnings(gpumesh_bench_mtls)
+    add_test(NAME gpumesh_bench_mtls COMMAND gpumesh_bench_mtls)
 
     if(GPUMESH_ENABLE_LLAMA_CPP)
         # Standalone live llama.cpp worker process (used by CoordinatorMain --mode llama)

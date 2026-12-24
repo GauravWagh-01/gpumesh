@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "gpumesh/compute_backend.hpp"
+#include "gpumesh/gpu_capabilities.hpp"
 #include "gpumesh/types.hpp"
 
 namespace gpumesh {
@@ -35,12 +36,23 @@ public:
     [[nodiscard]] const std::string& last_error() const noexcept { return last_error_; }
 
     // Live M4 configuration (used when GPUMESH_ENABLE_LLAMA_CPP is defined).
-    // `path` is the canonical Llama 3.x GGUF model file.
+    // `path` is the canonical GGUF model file (llama, mistral, qwen2).
     void set_source_gguf_path(std::string path);
     // Directory where SyntheticGgufShardLoader writes partial shard artifacts.
     void set_shard_output_dir(std::string dir);
-    // Number of layers offloaded to GPU (0 = CPU only).
+    // GPU backend type for layer offload (CPU = 0 layers offloaded).
+    void set_gpu_backend(GpuBackendType backend);
+    [[nodiscard]] GpuBackendType gpu_backend() const noexcept { return gpu_backend_; }
+    // Number of layers offloaded to GPU (0 = CPU only, < 0 = full shard offload).
     void set_gpu_layers(int32_t n_gpu_layers);
+    [[nodiscard]] int32_t gpu_layers() const noexcept { return gpu_layers_; }
+    // Primary GPU device index passed to llama_model_params::main_gpu.
+    void set_main_gpu(int32_t main_gpu);
+    [[nodiscard]] int32_t main_gpu() const noexcept { return main_gpu_; }
+    // Computes effective GPU layers to offload for a shard of `shard_layers`.
+    [[nodiscard]] uint32_t effective_gpu_layers_for_shard(uint32_t shard_layers) const noexcept;
+    // Probes compiled/runtime GPU backend capabilities.
+    [[nodiscard]] GpuBackendCapabilities capabilities() const;
     // Worker threads for decode/prefill (0 = hardware concurrency).
     void set_threads(int32_t n_threads);
 
@@ -67,7 +79,9 @@ private:
     std::string last_error_{};
     std::string source_gguf_path_{};
     std::string shard_output_dir_{};
+    GpuBackendType gpu_backend_ = GpuBackendType::CPU;
     int32_t gpu_layers_ = 0;
+    int32_t main_gpu_ = 0;
     int32_t threads_ = 0;
     std::unique_ptr<Impl> impl_;
 };

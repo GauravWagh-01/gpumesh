@@ -416,8 +416,8 @@ void test_tied_llama_manifest() {
     CHECK(json.find("\"output.weight\"") == std::string::npos);
 }
 
-void test_rejects_non_llama_architecture() {
-    const auto tmp_path = std::filesystem::temp_directory_path() / "gpumesh_test_qwen2.gguf";
+void test_rejects_unsupported_architecture() {
+    const auto tmp_path = std::filesystem::temp_directory_path() / "gpumesh_test_falcon.gguf";
     TempFileGuard guard(tmp_path);
 
     const std::vector<SyntheticTensorSpec> specs = {
@@ -430,16 +430,16 @@ void test_rejects_non_llama_architecture() {
     std::vector<uint64_t> rel_offsets;
     std::vector<std::string> tensor_sha;
     const auto bytes = build_synthetic_gguf(
-        "qwen2", 32u, specs, false, data_offset, rel_offsets, tensor_sha);
+        "falcon", 32u, specs, false, data_offset, rel_offsets, tensor_sha);
     write_bytes(tmp_path, bytes);
 
     gpumesh::ModelManifest manifest;
     std::string err;
-    CHECK(!gpumesh::inspect_gguf_header(tmp_path.string(), "qwen2-bad", manifest, err));
+    CHECK(!gpumesh::inspect_gguf_header(tmp_path.string(), "falcon-bad", manifest, err));
     CHECK(!err.empty());
 
     err.clear();
-    CHECK(!gpumesh::generate_gguf_manifest(tmp_path.string(), "qwen2-bad", manifest, err));
+    CHECK(!gpumesh::generate_gguf_manifest(tmp_path.string(), "falcon-bad", manifest, err));
     CHECK(!err.empty());
 }
 
@@ -472,7 +472,7 @@ int main() {
     test_sha256_nist_vectors();
     test_untied_llama_manifest();
     test_tied_llama_manifest();
-    test_rejects_non_llama_architecture();
+    test_rejects_unsupported_architecture();
     test_rejects_invalid_alignment();
 
     if (g_failures != 0) {

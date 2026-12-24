@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <system_error>
 
 #include "gpumesh/wire_protocol.hpp"
@@ -17,8 +18,12 @@
 #endif
 #include <winsock2.h>
 #include <afunix.h>
+#include <windows.h>
+#include <bcrypt.h>
 #else
+#include <fstream>
 #include <poll.h>
+#include <random>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -322,8 +327,42 @@ bool decode_ipc_frame(const uint8_t* data,
     return true;
 }
 
+// Defined in local_ipc.cpp (declared in local_ipc.hpp, which cannot be included
+// alongside worker_daemon.hpp due to conflicting IpcMessageType definitions).
+[[nodiscard]] bool constant_time_equal_bytes(const uint8_t* a,
+                                             const uint8_t* b,
+                                             std::size_t len) noexcept;
+
 std::array<uint8_t, kLaunchTokenSize> generate_launch_token() {
-    return gpumesh::net::generate_random_nonce();
+    std::array<uint8_t, kLaunchTokenSize> token{};
+#ifdef _WIN32
+    const NTSTATUS status = ::BCryptGenRandom(
+        nullptr,
+        token.data(),
+        static_cast<ULONG>(token.size()),
+        BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+    if (status < 0) {
+        throw std::runtime_error("BCryptGenRandom failed while generating launch token");
+    }
+#else
+    std::ifstream urandom("/dev/urandom", std::ios::binary);
+    if (urandom.is_open()) {
+        urandom.read(reinterpret_cast<char*>(token.data()),
+                     static_cast<std::streamsize>(token.size()));
+        if (urandom.gcount() == static_cast<std::streamsize>(token.size())) {
+            return token;
+        }
+    }
+    std::random_device rd;
+    for (std::size_t i = 0u; i < token.size(); i += 4u) {
+        const unsigned int v = rd();
+        token[i] = static_cast<uint8_t>(v & 0xFFu);
+        token[i + 1u] = static_cast<uint8_t>((v >> 8u) & 0xFFu);
+        token[i + 2u] = static_cast<uint8_t>((v >> 16u) & 0xFFu);
+        token[i + 3u] = static_cast<uint8_t>((v >> 24u) & 0xFFu);
+    }
+#endif
+    return token;
 }
 
 bool verify_launch_token(const std::array<uint8_t, kLaunchTokenSize>& expected,
@@ -332,7 +371,7 @@ bool verify_launch_token(const std::array<uint8_t, kLaunchTokenSize>& expected,
     if (presented == nullptr || presented_len != kLaunchTokenSize) {
         return false;
     }
-    return gpumesh::net::constant_time_equal(expected.data(), presented, kLaunchTokenSize);
+    return constant_time_equal_bytes(expected.data(), presented, kLaunchTokenSize);
 }
 
 std::vector<uint8_t> encode_hello_payload(

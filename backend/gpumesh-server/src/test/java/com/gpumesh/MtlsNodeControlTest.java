@@ -5,6 +5,7 @@ import com.gpumesh.control.JobOrchestrator.JobDispatch;
 import com.gpumesh.control.JobOrchestrator.JobSubmissionResult;
 import com.gpumesh.control.MtlsNodeControlServer;
 import com.gpumesh.control.NodeManager;
+import com.gpumesh.control.NodeManager.LinkProbeMetric;
 import com.gpumesh.control.NodeManager.NodeCapabilities;
 import com.gpumesh.control.NodeManager.NodeState;
 import com.gpumesh.control.NodeManager.NodeView;
@@ -13,6 +14,7 @@ import com.gpumesh.control.PipelineLifecycleManager;
 import com.gpumesh.control.PipelineLifecycleManager.AllocatePhase;
 import com.gpumesh.control.PipelineLifecycleManager.PipelineRecord;
 import com.gpumesh.control.PipelineLifecycleManager.PipelineState;
+import com.gpumesh.control.PipelineLifecycleManager.SecurityMode;
 import com.gpumesh.control.PipelineLifecycleManager.StageSpec;
 import com.gpumesh.control.TokenCommitManager;
 import com.gpumesh.control.TokenCommitManager.SessionSnapshot;
@@ -81,6 +83,12 @@ public final class MtlsNodeControlTest {
                 MtlsNodeControlTest::testImmediateStageFailureRecovery);
         run("5. Node/certificate revocation + disconnectNode -> subsequent TLS 1.3 mTLS reconnect fails handshake",
                 MtlsNodeControlTest::testRevocationRejectsReconnect);
+        run("6. RenewCertificate over TLS 1.3 mTLS (valid rotation + RevocationList broadcast + mismatched SAN rejected)",
+                MtlsNodeControlTest::testRenewCertificateOverMtlsAndRevocationBroadcast);
+        run("7. revokeNodeAndBroadcast disconnects stream, fails pipelines, and broadcasts RevocationList",
+                MtlsNodeControlTest::testRevokeNodeAndBroadcastFailsPipelinesAndDisconnects);
+        run("8. ProbePeer push and inbound ProbeResult records LinkProbeMetric with authenticated sourceNodeId",
+                MtlsNodeControlTest::testSendProbePeerAndInboundProbeResult);
 
         System.out.println("=== Summary: " + passed + " passed, " + failed + " failed ===");
         if (failed > 0) {
@@ -264,7 +272,23 @@ public final class MtlsNodeControlTest {
                 String pushA = readFrame(sockA.getInputStream());
                 String pushB = readFrame(sockB.getInputStream());
                 assertContains(pushA, "\"type\":\"AssignPipeline\"", "nodeA received AssignPipeline");
+                assertContains(pushA, "\"securityMode\":\"MTLS\"", "AssignPipeline defaults to securityMode MTLS");
                 assertContains(pushB, "\"pipelineId\":\"pipe-mtls-1\"", "nodeB received pipelineId");
+                assertContains(pushB, "\"securityMode\":\"MTLS\"", "nodeB received securityMode MTLS");
+
+                // Verify SecurityMode.MTLS is enforced exclusively (GPMA removed in v2-M2 exit)
+                assertEquals(1, SecurityMode.values().length, "only SecurityMode.MTLS exists");
+                assertEquals(SecurityMode.MTLS, SecurityMode.values()[0], "sole SecurityMode is MTLS");
+                PipelineRecord explicitMtls = lifecycle.createPipeline(
+                        "pipe-mtls-2", "llama-3-8b", "1.0.0", stages, SecurityMode.MTLS);
+                assertEquals(SecurityMode.MTLS, explicitMtls.securityMode(), "pipeline created with MTLS");
+                PipelineRecord explicitLoading = lifecycle.beginLoading("pipe-mtls-2", "cmd-assign-mtls-2");
+                assertEquals(SecurityMode.MTLS, explicitLoading.securityMode(), "beginLoading preserves MTLS");
+                assertTrue(server.sendAssignPipeline(nodeA.nodeId(), "cmd-assign-mtls-2", explicitLoading),
+                        "AssignPipeline MTLS -> A");
+                String pushMtls2 = readFrame(sockA.getInputStream());
+                assertContains(pushMtls2, "\"pipelineId\":\"pipe-mtls-2\"", "nodeA received pipe-mtls-2");
+                assertContains(pushMtls2, "\"securityMode\":\"MTLS\"", "AssignPipeline enforces securityMode MTLS");
 
                 // Stage 0 acks LOAD_SHARD -> still LOADING
                 writeFrame(sockA.getOutputStream(), "{"
@@ -564,6 +588,263 @@ public final class MtlsNodeControlTest {
             assertTrue(reconnectFailed, "revoked node TLS 1.3 mTLS reconnect must fail");
             assertTrue(!server.isNodeConnected(node.nodeId()), "revoked node remains disconnected");
         }
+    }
+
+    private static void testRenewCertificateOverMtlsAndRevocationBroadcast() throws Exception {
+        ClusterCertificateAuthority ca = ClusterCertificateAuthority.createSelfSigned("gpumesh-test-ca");
+        NodeEnrollmentService enrollment = new NodeEnrollmentService(ca, CLUSTER_ID, "127.0.0.1:9444");
+        NodeManager nodeManager = new NodeManager();
+
+        try (MtlsNodeControlServer server = new MtlsNodeControlServer(
+                "127.0.0.1", 0, ca, enrollment, nodeManager, null, null, null, CLUSTER_ID)) {
+            server.start();
+            int port = server.boundPort();
+
+            EnrolledClient nodeA = enrollNode(ca, enrollment, "renew-node-a", "linux-x86_64");
+            EnrolledClient nodeB = enrollNode(ca, enrollment, "renew-node-b", "linux-x86_64");
+            String oldSerialA = ClusterCertificateAuthority.formatSerialHex(nodeA.cert().getSerialNumber());
+
+            nodeManager.enrollNode(nodeA.nodeId(), "renew-node-a", "linux-x86_64");
+            nodeManager.rotateNodeCertificate(nodeA.nodeId(), oldSerialA,
+                    ClusterCertificateAuthority.toPem(nodeA.cert()));
+
+            try (SSLSocket sockA = connectMtls(nodeA, port);
+                 SSLSocket sockB = connectMtls(nodeB, port)) {
+                sendRegisterFrame(sockA, "renew-node-a", "linux-x86_64");
+                sendRegisterFrame(sockB, "renew-node-b", "linux-x86_64");
+                assertContains(readFrame(sockA.getInputStream()), "\"type\":\"Registered\"", "A Registered");
+                assertContains(readFrame(sockB.getInputStream()), "\"type\":\"Registered\"", "B Registered");
+
+                // 1. Mismatched CSR SPIFFE SAN (node-b SAN sent over node-a mTLS stream) -> PERMISSION_DENIED
+                KeyPair badKeys = ClusterCertificateAuthority.generateEcP256KeyPair();
+                String mismatchedCsr = ClusterCertificateAuthority.createPkcs10Csr(
+                        badKeys, "renew-node-b", "spiffe://gpumesh/" + CLUSTER_ID + "/node/" + nodeB.nodeId());
+                String badRenewJson = "{"
+                        + "\"type\":\"RenewCertificate\","
+                        + "\"commandId\":\"renew-bad-1\","
+                        + "\"csrPem\":\"" + escapeJson(mismatchedCsr) + "\""
+                        + "}";
+                writeFrame(sockA.getOutputStream(), badRenewJson);
+
+                String badReply = readFrame(sockA.getInputStream());
+                assertContains(badReply, "\"type\":\"CertificateRenewed\"", "bad renew type");
+                assertContains(badReply, "\"success\":false", "bad renew rejected");
+                assertContains(badReply, "\"errorCode\":\"PERMISSION_DENIED\"", "bad renew PERMISSION_DENIED");
+                assertTrue(!enrollment.isCertificateRevoked(oldSerialA), "old serial still valid after rejected renew");
+                assertEquals(oldSerialA, nodeManager.requireNodeView(nodeA.nodeId()).activeCertSerial(),
+                        "NodeManager activeCertSerial unchanged after rejected renew");
+
+                // 2. Valid CSR for caller's SPIFFE ID -> CertificateRenewed + old serial revoked + RevocationList broadcast
+                KeyPair newKeysA = ClusterCertificateAuthority.generateEcP256KeyPair();
+                String validCsr = ClusterCertificateAuthority.createPkcs10Csr(
+                        newKeysA, "renew-node-a", "spiffe://gpumesh/" + CLUSTER_ID + "/node/" + nodeA.nodeId());
+                String goodRenewJson = "{"
+                        + "\"type\":\"RenewCertificate\","
+                        + "\"commandId\":\"renew-ok-1\","
+                        + "\"csrPem\":\"" + escapeJson(validCsr) + "\""
+                        + "}";
+                writeFrame(sockA.getOutputStream(), goodRenewJson);
+
+                String goodReply = readFrame(sockA.getInputStream());
+                assertContains(goodReply, "\"type\":\"CertificateRenewed\"", "renew reply type");
+                assertContains(goodReply, "\"success\":true", "renew succeeded");
+                assertContains(goodReply, "\"nodeId\":\"" + nodeA.nodeId() + "\"", "renew nodeId");
+                assertContains(goodReply, "\"previousSerial\":\"" + oldSerialA + "\"", "renew previousSerial");
+                assertContains(goodReply, "\"certificatePem\":\"-----BEGIN CERTIFICATE-----", "renew cert PEM");
+
+                String newSerialA = extractJsonString(goodReply, "serial");
+                String newCertPemA = extractJsonString(goodReply, "certificatePem");
+                assertTrue(newSerialA != null && !newSerialA.isBlank(), "newSerialA present");
+                assertTrue(!oldSerialA.equals(newSerialA), "newSerialA differs from oldSerialA");
+                assertTrue(enrollment.isCertificateRevoked(oldSerialA), "oldSerialA revoked in enrollment");
+                assertTrue(!enrollment.isCertificateRevoked(newSerialA), "newSerialA not revoked");
+                assertEquals(newSerialA, nodeManager.requireNodeView(nodeA.nodeId()).activeCertSerial(),
+                        "NodeManager activeCertSerial rotated");
+
+                // Second connected node receives RevocationList containing oldSerialA
+                String revListB = readFrame(sockB.getInputStream());
+                assertContains(revListB, "\"type\":\"RevocationList\"", "nodeB received RevocationList");
+                assertContains(revListB, "\"" + oldSerialA + "\"", "RevocationList includes oldSerialA");
+
+                // New cert can connect via mTLS; old cert reconnect fails
+                X509Certificate newCertA = ClusterCertificateAuthority.parseCertificatePem(newCertPemA);
+                EnrolledClient renewedClientA = new EnrolledClient(
+                        nodeA.nodeId(), newKeysA, newCertA, ca.createClientSslContext(newKeysA, newCertA));
+                try (SSLSocket newSockA = connectMtls(renewedClientA, port)) {
+                    sendRegisterFrame(newSockA, "renew-node-a", "linux-x86_64");
+                    assertContains(readFrame(newSockA.getInputStream()), "\"type\":\"Registered\"",
+                            "renewed cert connects cleanly");
+                }
+
+                boolean oldCertRejected = false;
+                try (SSLSocket staleSock = (SSLSocket) nodeA.sslContext().getSocketFactory()
+                        .createSocket("127.0.0.1", port)) {
+                    staleSock.setEnabledProtocols(new String[]{"TLSv1.3"});
+                    staleSock.setSoTimeout(3_000);
+                    staleSock.startHandshake();
+                    sendRegisterFrame(staleSock, "renew-node-a", "linux-x86_64");
+                    readFrame(staleSock.getInputStream());
+                } catch (IOException expected) {
+                    oldCertRejected = true;
+                }
+                assertTrue(oldCertRejected, "revoked old certificate rejected on new mTLS connection");
+            }
+        }
+    }
+
+    private static void testRevokeNodeAndBroadcastFailsPipelinesAndDisconnects() throws Exception {
+        ClusterCertificateAuthority ca = ClusterCertificateAuthority.createSelfSigned("gpumesh-test-ca");
+        NodeEnrollmentService enrollment = new NodeEnrollmentService(ca, CLUSTER_ID, "127.0.0.1:9444");
+        NodeManager nodeManager = new NodeManager();
+        PipelineLifecycleManager lifecycle = new PipelineLifecycleManager();
+
+        try (MtlsNodeControlServer server = new MtlsNodeControlServer(
+                "127.0.0.1", 0, ca, enrollment, nodeManager, lifecycle, null, null, CLUSTER_ID)) {
+            server.start();
+            int port = server.boundPort();
+
+            EnrolledClient nodeA = enrollNode(ca, enrollment, "rev-pipe-a", "linux-x86_64");
+            EnrolledClient nodeB = enrollNode(ca, enrollment, "rev-pipe-b", "linux-x86_64");
+            String serialA = ClusterCertificateAuthority.formatSerialHex(nodeA.cert().getSerialNumber());
+
+            try (SSLSocket sockA = connectMtls(nodeA, port);
+                 SSLSocket sockB = connectMtls(nodeB, port)) {
+                sendRegisterFrame(sockA, "rev-pipe-a", "linux-x86_64");
+                sendRegisterFrame(sockB, "rev-pipe-b", "linux-x86_64");
+                assertContains(readFrame(sockA.getInputStream()), "\"type\":\"Registered\"", "A Registered");
+                assertContains(readFrame(sockB.getInputStream()), "\"type\":\"Registered\"", "B Registered");
+
+                List<StageSpec> abStages = List.of(
+                        new StageSpec(nodeA.nodeId(), "w-a", StageRole.FIRST, 0, 0, 15, "cuda", 16),
+                        new StageSpec(nodeB.nodeId(), "w-b", StageRole.LAST, 1, 16, 31, "cuda", 16));
+                lifecycle.createPipeline("pipe-active-ab", "llama-3-8b", "1.0.0", abStages);
+                lifecycle.beginLoading("pipe-active-ab", "cmd-ab");
+                lifecycle.markStageActivated("pipe-active-ab", 0, 1L);
+                lifecycle.markStageActivated("pipe-active-ab", 1, 1L);
+
+                List<StageSpec> aStages = List.of(
+                        new StageSpec(nodeA.nodeId(), "w-a2", StageRole.SINGLE, 0, 0, 31, "cuda", 32));
+                lifecycle.createPipeline("pipe-loading-a", "llama-3-8b", "1.0.0", aStages);
+                lifecycle.beginLoading("pipe-loading-a", "cmd-a");
+
+                List<StageSpec> bStages = List.of(
+                        new StageSpec(nodeB.nodeId(), "w-b2", StageRole.SINGLE, 0, 0, 31, "cuda", 32));
+                lifecycle.createPipeline("pipe-active-b", "llama-3-8b", "1.0.0", bStages);
+                lifecycle.beginLoading("pipe-active-b", "cmd-b");
+                lifecycle.markStageActivated("pipe-active-b", 0, 1L);
+
+                List<PipelineRecord> failedPipes = server.revokeNodeAndBroadcast(nodeA.nodeId(), "admin_revoke");
+                assertEquals(2, failedPipes.size(), "2 pipelines using nodeA failed");
+                assertEquals(PipelineState.FAILED,
+                        lifecycle.getPipeline("pipe-active-ab").orElseThrow().state(), "pipe-active-ab FAILED");
+                assertEquals(PipelineState.FAILED,
+                        lifecycle.getPipeline("pipe-loading-a").orElseThrow().state(), "pipe-loading-a FAILED");
+                assertEquals(PipelineState.ACTIVE,
+                        lifecycle.getPipeline("pipe-active-b").orElseThrow().state(), "unrelated pipe-active-b ACTIVE");
+
+                assertTrue(!server.isNodeConnected(nodeA.nodeId()), "nodeA disconnected");
+                assertTrue(enrollment.isNodeRevoked(nodeA.nodeId()), "nodeA revoked in enrollment");
+                assertTrue(nodeManager.requireNodeView(nodeA.nodeId()).certificateRevoked(),
+                        "nodeA revoked in NodeManager");
+
+                String revListB = readFrame(sockB.getInputStream());
+                assertContains(revListB, "\"type\":\"RevocationList\"", "nodeB received RevocationList");
+                assertContains(revListB, "\"" + nodeA.nodeId() + "\"", "RevocationList includes nodeA id");
+                assertContains(revListB, "\"" + serialA + "\"", "RevocationList includes nodeA serial");
+
+                boolean sockAClosed = false;
+                try {
+                    readFrame(sockA.getInputStream());
+                } catch (IOException expected) {
+                    sockAClosed = true;
+                }
+                assertTrue(sockAClosed, "nodeA stream closed by server");
+            }
+        }
+    }
+
+    private static void testSendProbePeerAndInboundProbeResult() throws Exception {
+        ClusterCertificateAuthority ca = ClusterCertificateAuthority.createSelfSigned("gpumesh-test-ca");
+        NodeEnrollmentService enrollment = new NodeEnrollmentService(ca, CLUSTER_ID, "127.0.0.1:9444");
+        NodeManager nodeManager = new NodeManager();
+
+        try (MtlsNodeControlServer server = new MtlsNodeControlServer(
+                "127.0.0.1", 0, ca, enrollment, nodeManager, null, null, null, CLUSTER_ID)) {
+            server.start();
+            EnrolledClient nodeA = enrollNode(ca, enrollment, "probe-node-a", "linux-x86_64");
+
+            try (SSLSocket sockA = connectMtls(nodeA, server.boundPort())) {
+                sendRegisterFrame(sockA, "probe-node-a", "linux-x86_64");
+                assertContains(readFrame(sockA.getInputStream()), "\"type\":\"Registered\"", "Registered");
+
+                assertTrue(server.sendProbePeer(nodeA.nodeId(), "probe-cmd-1", "node-peer-b", "10.0.0.2", 5001),
+                        "sendProbePeer returns true");
+                String probeReq = readFrame(sockA.getInputStream());
+                assertContains(probeReq, "\"type\":\"ProbePeer\"", "ProbePeer type");
+                assertContains(probeReq, "\"commandId\":\"probe-cmd-1\"", "ProbePeer commandId");
+                assertContains(probeReq, "\"targetNodeId\":\"node-peer-b\"", "ProbePeer targetNodeId");
+                assertContains(probeReq, "\"targetHost\":\"10.0.0.2\"", "ProbePeer targetHost");
+                assertContains(probeReq, "\"targetPort\":5001", "ProbePeer targetPort");
+
+                // Send ProbeResult back over mTLS stream (sourceNodeId comes strictly from conn.nodeId)
+                String probeResultJson = "{"
+                        + "\"type\":\"ProbeResult\","
+                        + "\"targetNodeId\":\"node-peer-b\","
+                        + "\"rttMs\":2.35,"
+                        + "\"bandwidthMbps\":9800.0,"
+                        + "\"packetLossPct\":0.05"
+                        + "}";
+                writeFrame(sockA.getOutputStream(), probeResultJson);
+
+                awaitCondition(() -> !nodeManager.getLinkProbesFrom(nodeA.nodeId()).isEmpty(),
+                        "LinkProbeMetric recorded from mTLS ProbeResult");
+                LinkProbeMetric recorded = nodeManager.getLinkProbesFrom(nodeA.nodeId()).getFirst();
+                assertEquals(nodeA.nodeId(), recorded.sourceNodeId(), "sourceNodeId matches authenticated nodeA");
+                assertEquals("node-peer-b", recorded.targetNodeId(), "targetNodeId matches");
+                assertEquals(2.35, recorded.rttMs(), "rttMs matches");
+                assertEquals(9800.0, recorded.bandwidthMbps(), "bandwidthMbps matches");
+                assertEquals(0.05, recorded.packetLossPct(), "packetLossPct matches");
+            }
+        }
+    }
+
+    private static String escapeJson(String raw) {
+        return raw.replace("\\", "\\\\")
+                .replace("\"", "\\\"")
+                .replace("\r", "\\r")
+                .replace("\n", "\\n");
+    }
+
+    private static String extractJsonString(String json, String key) {
+        String needle = "\"" + key + "\":\"";
+        int start = json.indexOf(needle);
+        if (start < 0) {
+            return null;
+        }
+        int idx = start + needle.length();
+        StringBuilder sb = new StringBuilder();
+        boolean escaped = false;
+        while (idx < json.length()) {
+            char c = json.charAt(idx++);
+            if (escaped) {
+                switch (c) {
+                    case 'n' -> sb.append('\n');
+                    case 'r' -> sb.append('\r');
+                    case 't' -> sb.append('\t');
+                    case '"' -> sb.append('"');
+                    case '\\' -> sb.append('\\');
+                    default -> sb.append(c);
+                }
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                return sb.toString();
+            } else {
+                sb.append(c);
+            }
+        }
+        return null;
     }
 
     private static void writeFrame(OutputStream out, String json) throws IOException {

@@ -1,6 +1,7 @@
 package com.gpumesh.control;
 
 import com.gpumesh.control.NodeManager.CachedArtifact;
+import com.gpumesh.control.NodeManager.LinkProbeMetric;
 import com.gpumesh.control.NodeManager.NodeCapabilities;
 import com.gpumesh.control.NodeManager.NodeState;
 import com.gpumesh.control.NodeManager.NodeView;
@@ -10,6 +11,7 @@ import com.gpumesh.control.NodeManager.WorkerStatus;
 import com.gpumesh.control.PipelineLifecycleManager.AllocatePhase;
 import com.gpumesh.control.PipelineLifecycleManager.PipelineRecord;
 import com.gpumesh.control.PipelineLifecycleManager.PipelineState;
+import com.gpumesh.control.PipelineLifecycleManager.SecurityMode;
 import com.gpumesh.control.PipelineLifecycleManager.StageSpec;
 import com.gpumesh.control.TokenCommitManager.CommitResult;
 import com.gpumesh.model.DomainTypes.FinishReason;
@@ -17,6 +19,9 @@ import com.gpumesh.model.DomainTypes.SamplingConfig;
 import com.gpumesh.model.DomainTypes.StopConfig;
 import com.gpumesh.security.ClusterCertificateAuthority;
 import com.gpumesh.security.NodeEnrollmentService;
+import com.gpumesh.security.NodeEnrollmentService.EnrollmentException;
+import com.gpumesh.security.NodeEnrollmentService.ErrorCode;
+import com.gpumesh.security.NodeEnrollmentService.RenewResult;
 
 import javax.net.ssl.KeyManagerFactory;
 import javax.net.ssl.SSLContext;
@@ -43,6 +48,8 @@ import java.security.cert.Certificate;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.LinkedHashMap;
@@ -52,6 +59,8 @@ import java.util.Map;
 import java.util.NoSuchElementException;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -91,6 +100,8 @@ public final class MtlsNodeControlServer implements AutoCloseable {
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final ConcurrentHashMap<String, NodeConnection> connections = new ConcurrentHashMap<>();
+    private final Set<String> trackedRevokedNodeIds = ConcurrentHashMap.newKeySet();
+    private final Set<String> trackedRevokedSerials = ConcurrentHashMap.newKeySet();
 
     private volatile SSLServerSocket serverSocket;
     private volatile ExecutorService executor;
@@ -295,10 +306,11 @@ public final class MtlsNodeControlServer implements AutoCloseable {
                 pipeline.generation(),
                 pipeline.modelId(),
                 pipeline.modelVersion(),
-                pipeline.stages());
+                pipeline.stages(),
+                pipeline.securityMode());
     }
 
-    /** Sends an {@code AssignPipeline} command to {@code nodeId}. */
+    /** Sends an {@code AssignPipeline} command to {@code nodeId} with default {@link SecurityMode#MTLS}. */
     public boolean sendAssignPipeline(
             String nodeId,
             String commandId,
@@ -308,11 +320,34 @@ public final class MtlsNodeControlServer implements AutoCloseable {
             String modelVersion,
             List<StageSpec> stages
     ) {
+        return sendAssignPipeline(
+                nodeId,
+                commandId,
+                pipelineId,
+                generation,
+                modelId,
+                modelVersion,
+                stages,
+                SecurityMode.MTLS);
+    }
+
+    /** Sends an {@code AssignPipeline} command to {@code nodeId} with explicit {@link SecurityMode}. */
+    public boolean sendAssignPipeline(
+            String nodeId,
+            String commandId,
+            String pipelineId,
+            long generation,
+            String modelId,
+            String modelVersion,
+            List<StageSpec> stages,
+            SecurityMode securityMode
+    ) {
         requireNonBlank(commandId, "commandId");
         requireNonBlank(pipelineId, "pipelineId");
         requireNonBlank(modelId, "modelId");
         requireNonBlank(modelVersion, "modelVersion");
         Objects.requireNonNull(stages, "stages must not be null");
+        Objects.requireNonNull(securityMode, "securityMode must not be null");
 
         JsonWriter stagesJson = new JsonWriter();
         stagesJson.beginArray();
@@ -338,6 +373,7 @@ public final class MtlsNodeControlServer implements AutoCloseable {
                 .field("generation", generation)
                 .field("modelId", modelId)
                 .field("modelVersion", modelVersion)
+                .field("securityMode", securityMode.name())
                 .fieldRaw("stages", stagesJson.toString())
                 .endObject();
         return sendCommand(nodeId, w.toString());
@@ -542,6 +578,89 @@ public final class MtlsNodeControlServer implements AutoCloseable {
         return sendCommand(nodeId, w.toString());
     }
 
+    /** Sends a {@code ProbePeer} command to {@code nodeId}. */
+    public boolean sendProbePeer(
+            String nodeId,
+            String commandId,
+            String targetNodeId,
+            String targetHost,
+            int targetPort
+    ) {
+        requireNonBlank(commandId, "commandId");
+        requireNonBlank(targetNodeId, "targetNodeId");
+        requireNonBlank(targetHost, "targetHost");
+        if (targetPort <= 0 || targetPort > 65535) {
+            throw new IllegalArgumentException("targetPort must be in [1, 65535]");
+        }
+
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .field("type", "ProbePeer")
+                .field("commandId", commandId)
+                .field("targetNodeId", targetNodeId)
+                .field("targetHost", targetHost)
+                .field("targetPort", targetPort)
+                .endObject();
+        return sendCommand(nodeId, w.toString());
+    }
+
+    /** Sends a {@code RevocationList} frame to a single connected node. */
+    public boolean sendRevocationList(
+            String nodeId,
+            Collection<String> revokedSerials,
+            Collection<String> revokedNodeIds
+    ) {
+        return sendCommand(nodeId, buildRevocationListJson(revokedSerials, revokedNodeIds));
+    }
+
+    /** Broadcasts a {@code RevocationList} frame to all currently connected nodes. */
+    public int broadcastRevocationList(
+            Collection<String> revokedSerials,
+            Collection<String> revokedNodeIds
+    ) {
+        String payload = buildRevocationListJson(revokedSerials, revokedNodeIds);
+        int sent = 0;
+        for (NodeConnection conn : new ArrayList<>(connections.values())) {
+            if (!conn.isClosed() && sendCommand(conn.nodeId, payload)) {
+                sent++;
+            }
+        }
+        return sent;
+    }
+
+    /** Broadcasts the current authoritative revocation state from {@link NodeEnrollmentService} and {@link NodeManager}. */
+    public int broadcastCurrentRevocationList() {
+        return broadcastCurrentRevocationListExcluding(null);
+    }
+
+    /**
+     * Revokes {@code nodeId}, closes its mTLS stream, fails any pipelines referencing it,
+     * and broadcasts the updated {@code RevocationList} to remaining connected nodes (§14.3).
+     */
+    public List<PipelineRecord> revokeNodeAndBroadcast(String nodeId, String reason) {
+        requireNonBlank(nodeId, "nodeId");
+        String effectiveReason = (reason == null || reason.isBlank()) ? "node_revoked" : reason;
+
+        NodeConnection active = connections.get(nodeId);
+        if (active != null && active.certSerialHex != null && !active.certSerialHex.isBlank()) {
+            trackedRevokedSerials.add(active.certSerialHex);
+        }
+        trackedRevokedNodeIds.add(nodeId);
+
+        enrollmentService.revokeNode(nodeId);
+        if (nodeManager.getNode(nodeId).isPresent()) {
+            nodeManager.revokeNode(nodeId);
+        }
+        disconnectNode(nodeId);
+
+        List<PipelineRecord> failedPipelines = pipelineLifecycleManager != null
+                ? pipelineLifecycleManager.failPipelinesForNode(nodeId, effectiveReason)
+                : List.of();
+
+        broadcastCurrentRevocationListExcluding(nodeId);
+        return failedPipelines;
+    }
+
     @Override
     public void close() {
         if (!closed.compareAndSet(false, true)) {
@@ -612,7 +731,7 @@ public final class MtlsNodeControlServer implements AutoCloseable {
                 return;
             }
 
-            conn = new NodeConnection(authenticatedNodeId, socket, session);
+            conn = new NodeConnection(authenticatedNodeId, serialHex, socket, session);
             NodeConnection previous = connections.put(authenticatedNodeId, conn);
             if (previous != null && previous != conn) {
                 previous.close();
@@ -665,6 +784,14 @@ public final class MtlsNodeControlServer implements AutoCloseable {
             }
             case "TokenEvent" -> {
                 handleTokenEvent(conn, root);
+                yield true;
+            }
+            case "RenewCertificate" -> {
+                handleRenewCertificate(conn, root);
+                yield true;
+            }
+            case "ProbeResult" -> {
+                handleProbeResult(conn, root);
                 yield true;
             }
             case "Leaving" -> {
@@ -881,6 +1008,181 @@ public final class MtlsNodeControlServer implements AutoCloseable {
         }
     }
 
+    private void handleRenewCertificate(NodeConnection conn, Map<String, Object> root) throws IOException {
+        String commandId = optionalString(root, "commandId");
+        String claimedNodeId = optionalString(root, "nodeId");
+        if (claimedNodeId != null && !claimedNodeId.isBlank() && !conn.nodeId.equals(claimedNodeId)) {
+            sendRenewError(conn, commandId, ErrorCode.PERMISSION_DENIED,
+                    "nodeId in RenewCertificate does not match authenticated mTLS identity");
+            return;
+        }
+
+        String currentSerial = conn.certSerialHex;
+        boolean revokedInManager = nodeManager.getNode(conn.nodeId)
+                .map(NodeView::certificateRevoked)
+                .orElse(false);
+        if (revokedInManager
+                || enrollmentService.isNodeRevoked(conn.nodeId)
+                || enrollmentService.isCertificateRevoked(currentSerial)) {
+            sendRenewError(conn, commandId, ErrorCode.PERMISSION_DENIED,
+                    "Node or certificate is revoked");
+            return;
+        }
+
+        String csrPem;
+        try {
+            csrPem = optionalString(root, "csrPem");
+        } catch (IllegalArgumentException ex) {
+            sendRenewError(conn, commandId, ErrorCode.INVALID_CSR, ex.getMessage());
+            return;
+        }
+        if (csrPem == null || csrPem.isBlank()) {
+            sendRenewError(conn, commandId, ErrorCode.INVALID_CSR, "Missing csrPem");
+            return;
+        }
+
+        RenewResult renewed;
+        try {
+            renewed = enrollmentService.renewCertificate(conn.nodeId, currentSerial, csrPem);
+        } catch (EnrollmentException ex) {
+            sendRenewError(conn, commandId, ex.errorCode(), ex.getMessage());
+            return;
+        }
+
+        enrollmentService.revokeCertificate(currentSerial);
+        trackedRevokedSerials.add(currentSerial);
+        if (nodeManager.getNode(conn.nodeId).isPresent()) {
+            nodeManager.rotateNodeCertificate(conn.nodeId, renewed.serial(), renewed.clientCertPem());
+        }
+        conn.certSerialHex = renewed.serial();
+
+        JsonWriter reply = new JsonWriter();
+        reply.beginObject()
+                .field("type", "CertificateRenewed")
+                .field("success", true)
+                .field("nodeId", conn.nodeId)
+                .field("serial", renewed.serial())
+                .field("previousSerial", currentSerial)
+                .field("certificatePem", renewed.clientCertPem())
+                .field("caCertificatePem", renewed.caCertPem())
+                .field("expiresAtUtc", renewed.notAfter().toString());
+        if (commandId != null && !commandId.isBlank()) {
+            reply.field("commandId", commandId);
+        }
+        reply.endObject();
+        conn.sendFrame(reply.toString());
+
+        broadcastCurrentRevocationListExcluding(conn.nodeId);
+    }
+
+    private static void sendRenewError(
+            NodeConnection conn,
+            String commandId,
+            ErrorCode errorCode,
+            String errorMessage
+    ) throws IOException {
+        JsonWriter reply = new JsonWriter();
+        reply.beginObject()
+                .field("type", "CertificateRenewed")
+                .field("success", false)
+                .field("nodeId", conn.nodeId)
+                .field("errorCode", errorCode.name())
+                .fieldNullable("errorMessage", errorMessage);
+        if (commandId != null && !commandId.isBlank()) {
+            reply.field("commandId", commandId);
+        }
+        reply.endObject();
+        conn.sendFrame(reply.toString());
+    }
+
+    private void handleProbeResult(NodeConnection conn, Map<String, Object> root) {
+        String targetNodeId = requireString(root, "targetNodeId");
+        double rttMs = requireDouble(root, "rttMs");
+        double bandwidthMbps = requireDouble(root, "bandwidthMbps");
+        double packetLossPct = optionalDouble(root, "packetLossPct", 0.0);
+        Instant measuredAtUtc = Instant.now();
+        String rawMeasured = optionalString(root, "measuredAtUtc");
+        if (rawMeasured != null && !rawMeasured.isBlank()) {
+            try {
+                measuredAtUtc = Instant.parse(rawMeasured.trim());
+            } catch (DateTimeParseException ex) {
+                throw new IllegalArgumentException("Invalid measuredAtUtc timestamp: " + rawMeasured);
+            }
+        }
+        nodeManager.recordLinkProbe(new LinkProbeMetric(
+                conn.nodeId,
+                targetNodeId,
+                rttMs,
+                bandwidthMbps,
+                packetLossPct,
+                measuredAtUtc));
+    }
+
+    private int broadcastCurrentRevocationListExcluding(String excludeNodeId) {
+        Set<String> serials = new TreeSet<>(enrollmentService.revokedSerials());
+        serials.addAll(trackedRevokedSerials);
+
+        Set<String> nodeIds = new TreeSet<>(trackedRevokedNodeIds);
+        for (NodeView view : nodeManager.listNodes()) {
+            if (view.certificateRevoked() || enrollmentService.isNodeRevoked(view.nodeId())) {
+                nodeIds.add(view.nodeId());
+            }
+        }
+
+        String payload = buildRevocationListJson(serials, nodeIds);
+        int sent = 0;
+        for (NodeConnection conn : new ArrayList<>(connections.values())) {
+            if (excludeNodeId != null && excludeNodeId.equals(conn.nodeId)) {
+                continue;
+            }
+            if (!conn.isClosed() && sendCommand(conn.nodeId, payload)) {
+                sent++;
+            }
+        }
+        return sent;
+    }
+
+    private static String buildRevocationListJson(
+            Collection<String> revokedSerials,
+            Collection<String> revokedNodeIds
+    ) {
+        JsonWriter serialsArr = new JsonWriter();
+        serialsArr.beginArray();
+        if (revokedSerials != null) {
+            for (String s : new TreeSet<>(filterNonBlank(revokedSerials))) {
+                serialsArr.stringValue(s);
+            }
+        }
+        serialsArr.endArray();
+
+        JsonWriter nodesArr = new JsonWriter();
+        nodesArr.beginArray();
+        if (revokedNodeIds != null) {
+            for (String id : new TreeSet<>(filterNonBlank(revokedNodeIds))) {
+                nodesArr.stringValue(id);
+            }
+        }
+        nodesArr.endArray();
+
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .field("type", "RevocationList")
+                .fieldRaw("revokedSerials", serialsArr.toString())
+                .fieldRaw("revokedNodeIds", nodesArr.toString())
+                .endObject();
+        return w.toString();
+    }
+
+    private static List<String> filterNonBlank(Collection<String> items) {
+        List<String> out = new ArrayList<>();
+        for (String item : items) {
+            if (item != null && !item.isBlank()) {
+                out.add(item);
+            }
+        }
+        return out;
+    }
+
     private void failPipelineIfActiveAtGeneration(String pipelineId, long generation, String reason) {
         Optional<PipelineRecord> pipeOpt = pipelineLifecycleManager.getPipeline(pipelineId);
         if (pipeOpt.isEmpty()) {
@@ -1065,14 +1367,16 @@ public final class MtlsNodeControlServer implements AutoCloseable {
 
     private static final class NodeConnection {
         final String nodeId;
+        volatile String certSerialHex;
         final SSLSocket socket;
         final SSLSession session;
         final OutputStream out;
         final Object writeLock = new Object();
         final AtomicBoolean closed = new AtomicBoolean(false);
 
-        NodeConnection(String nodeId, SSLSocket socket, SSLSession session) throws IOException {
+        NodeConnection(String nodeId, String certSerialHex, SSLSocket socket, SSLSession session) throws IOException {
             this.nodeId = nodeId;
+            this.certSerialHex = certSerialHex;
             this.socket = socket;
             this.session = session;
             this.out = socket.getOutputStream();
@@ -1450,6 +1754,18 @@ public final class MtlsNodeControlServer implements AutoCloseable {
             return fallback;
         }
         return requireInt(map, key);
+    }
+
+    private static double requireDouble(Map<String, Object> map, String key) {
+        Object value = map.get(key);
+        if (!(value instanceof Number num)) {
+            throw new IllegalArgumentException("Field '" + key + "' must be a number");
+        }
+        double d = num.doubleValue();
+        if (!Double.isFinite(d)) {
+            throw new IllegalArgumentException("Field '" + key + "' must be finite");
+        }
+        return d;
     }
 
     private static double optionalDouble(Map<String, Object> map, String key, double fallback) {

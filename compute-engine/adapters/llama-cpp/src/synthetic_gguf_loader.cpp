@@ -12,6 +12,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "gpumesh/architecture_registry.hpp"
+
 namespace gpumesh {
 namespace {
 
@@ -410,8 +412,10 @@ bool SyntheticGgufShardLoader::load_shard(const ShardAssignment& assignment,
         err_out = "invalid StageRole in ShardAssignment";
         return false;
     }
-    if (manifest.architecture != "llama") {
-        err_out = "unsupported manifest architecture (expected \"llama\"): " +
+    const auto arch_spec = ArchitectureRegistry::lookup(manifest.architecture);
+    if (!arch_spec.has_value() ||
+        !ArchitectureRegistry::is_supported(manifest.architecture, /*include_stretch=*/false)) {
+        err_out = "unsupported manifest architecture for shard loading: " +
                   manifest.architecture;
         return false;
     }
@@ -431,7 +435,7 @@ bool SyntheticGgufShardLoader::load_shard(const ShardAssignment& assignment,
     const uint64_t block_count_u64 =
         static_cast<uint64_t>(assignment.end_layer - assignment.start_layer) + 1u;
     if (block_count_u64 > std::numeric_limits<uint32_t>::max()) {
-        err_out = "assigned llama.block_count exceeds uint32_t range";
+        err_out = "assigned " + arch_spec->block_count_key + " exceeds uint32_t range";
         return false;
     }
     const auto block_count = static_cast<uint32_t>(block_count_u64);
@@ -608,7 +612,7 @@ bool SyntheticGgufShardLoader::load_shard(const ShardAssignment& assignment,
                 err_out = "failed to read source GGUF metadata value for key " + key;
                 return false;
             }
-            if (key == "general.alignment" || key == "llama.block_count" ||
+            if (key == "general.alignment" || key == arch_spec->block_count_key ||
                 key.rfind("gpumesh.", 0) == 0) {
                 continue;
             }
@@ -630,7 +634,7 @@ bool SyntheticGgufShardLoader::load_shard(const ShardAssignment& assignment,
     header.insert(header.end(), copied_kvs.begin(), copied_kvs.end());
 
     append_kv_u32(header, "general.alignment", static_cast<uint32_t>(kShardAlignment));
-    append_kv_u32(header, "llama.block_count", block_count);
+    append_kv_u32(header, arch_spec->block_count_key, block_count);
     append_kv_string(header, "gpumesh.stage_role", stage_role_to_string(assignment.role));
     append_kv_u32(header, "gpumesh.start_layer", assignment.start_layer);
     append_kv_u32(header, "gpumesh.end_layer", assignment.end_layer);

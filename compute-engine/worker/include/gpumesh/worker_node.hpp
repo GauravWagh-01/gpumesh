@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <functional>
@@ -8,13 +9,31 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "gpumesh/compute_backend.hpp"
+#include "gpumesh/mtls_transport.hpp"
 #include "gpumesh/tcp_transport.hpp"
 #include "gpumesh/types.hpp"
+#include "gpumesh/wire_protocol_v2.hpp"
 
 namespace gpumesh {
+
+enum class DataPlaneSecurityMode : uint8_t {
+    LOCAL_LOOPBACK = 0,
+    MTLS = 1,
+};
+
+struct MtlsDataPlaneConfig {
+    net::MtlsConfig server_tls{};
+    net::MtlsConfig client_tls{};
+    std::array<uint8_t, 16> pipeline_id{};
+    uint64_t pipeline_generation_id = 1u;
+    uint8_t stage_index = 0u;
+    std::string expected_prev_spiffe_id{};
+    std::string expected_next_spiffe_id{};
+};
 
 using TokenEventCallback = std::function<void(uint64_t session_id,
                                               uint32_t sequence_pos,
@@ -36,7 +55,8 @@ struct WorkerNodeConfig {
     ShardAssignment shard{};
     SessionConfig default_session_config{};
     uint32_t socket_timeout_ms = 5000;
-    std::string peer_auth_secret{};
+    DataPlaneSecurityMode security_mode = DataPlaneSecurityMode::LOCAL_LOOPBACK;
+    MtlsDataPlaneConfig mtls{};
     TokenEventCallback on_token_event{};
     SessionFinishedCallback on_session_finished{};
 };
@@ -60,6 +80,13 @@ public:
                             const std::vector<int32_t>& prompt_tokens,
                             const SessionConfig& config);
 
+    [[nodiscard]] uint64_t stale_generation_drops() const noexcept;
+    [[nodiscard]] uint64_t protocol_errors() const noexcept;
+    [[nodiscard]] uint64_t pipeline_generation_id() const noexcept;
+    void set_pipeline_generation(uint64_t generation_id);
+    bool update_revoked_serials(const std::unordered_set<std::string>& revoked_serials_hex,
+                                std::string* err_out = nullptr);
+
 private:
     struct SessionState {
         uint64_t session_id = 0;
@@ -75,11 +102,37 @@ private:
 
     void accept_loop();
     void handle_connection(std::shared_ptr<net::TcpSocket> socket);
+    void handle_mtls_connection(std::shared_ptr<net::MtlsSocket> socket,
+                                std::shared_ptr<net::MtlsContext> ctx);
     bool dispatch_frame(const FrameHeader& header, const std::vector<uint8_t>& payload);
+    bool dispatch_mtls_frame(const FrameHeaderV2& header,
+                             const std::vector<net::FrameEntryV2>& entries,
+                             const std::vector<uint8_t>& payload);
 
     bool handle_activation_frame(const FrameHeader& header, const std::vector<uint8_t>& payload);
     bool handle_token_frame(const FrameHeader& header, const std::vector<uint8_t>& payload);
     bool handle_terminal_frame(const FrameHeader& header, const std::vector<uint8_t>& payload);
+
+    bool process_activation(uint64_t session_id,
+                            uint32_t sequence_id,
+                            uint32_t sequence_pos,
+                            uint16_t stage_id,
+                            uint16_t tensor_id,
+                            Tensor activation_tensor);
+    bool process_token(uint64_t session_id,
+                       uint32_t sequence_id,
+                       uint32_t sequence_pos,
+                       int32_t token_id);
+    bool process_terminal(uint64_t session_id,
+                          uint32_t sequence_id,
+                          uint32_t sequence_pos,
+                          uint16_t stage_id,
+                          ExecutionStatus status,
+                          const std::string& error_msg,
+                          bool is_decode_complete,
+                          bool is_cancel,
+                          const FrameHeader* raw_v1_header,
+                          const std::vector<uint8_t>* raw_v1_payload);
 
     std::shared_ptr<SessionState> get_or_create_session(uint64_t session_id,
                                                         uint32_t sequence_id,
@@ -90,8 +143,25 @@ private:
                         const std::string& error);
 
     bool ensure_next_hop_connected_locked();
+    bool ensure_next_hop_mtls_connected_locked();
     [[nodiscard]] bool has_next_endpoint();
     bool send_raw_to_next_hop(const std::vector<uint8_t>& frame);
+    bool send_v2_to_next_hop(FrameTypeV2 frame_type,
+                              const std::vector<net::FrameEntryV2>& entries,
+                              const uint8_t* payload,
+                              std::size_t payload_size);
+    bool send_activation_to_next_hop(uint64_t session_id,
+                                     uint32_t sequence_id,
+                                     uint32_t sequence_pos,
+                                     uint16_t stage_id,
+                                     uint16_t tensor_id,
+                                     BatchPhaseV2 phase,
+                                     const Tensor& activation);
+    bool send_token_to_next_hop(uint64_t session_id,
+                                uint32_t sequence_id,
+                                uint32_t sequence_pos,
+                                uint16_t stage_id,
+                                int32_t token_id);
     bool send_error_to_next_hop(uint64_t session_id,
                                 uint32_t sequence_id,
                                 uint32_t sequence_pos,
@@ -102,6 +172,9 @@ private:
                                           uint32_t sequence_pos,
                                           uint16_t stage_id,
                                           ExecutionStatus status);
+
+    void rebuild_revoked_serials_locked();
+    [[nodiscard]] bool is_peer_serial_revoked(const std::string& peer_serial_hex) const;
 
     static Tensor make_prompt_token_tensor(const std::vector<int32_t>& prompt_tokens);
     static Tensor make_single_token_tensor(int32_t token_id);
@@ -115,14 +188,28 @@ private:
     net::TcpServer server_{};
     std::atomic<uint16_t> bound_port_{0};
     std::atomic<bool> running_{false};
+    std::atomic<uint64_t> pipeline_generation_id_{1u};
+    std::atomic<uint64_t> stale_generation_drops_{0u};
+    std::atomic<uint64_t> protocol_errors_{0u};
+
+    // Kept alive longer than any MtlsSocket created from them.
+    mutable std::mutex mtls_ctx_mutex_{};
+    std::shared_ptr<net::MtlsContext> server_mtls_ctx_{};
+    std::shared_ptr<net::MtlsContext> client_mtls_ctx_{};
+    std::unordered_set<std::string> normalized_revoked_serials_{};
 
     std::thread accept_thread_{};
     std::mutex conn_mutex_{};
     std::vector<std::shared_ptr<net::TcpSocket>> active_sockets_{};
+    std::vector<std::shared_ptr<net::MtlsSocket>> active_mtls_sockets_{};
     std::vector<std::thread> conn_threads_{};
 
     std::mutex next_hop_mutex_{};
     net::TcpSocket next_hop_socket_{};
+    std::shared_ptr<net::MtlsContext> next_hop_mtls_ctx_{};
+    std::shared_ptr<net::MtlsSocket> next_hop_mtls_socket_{};
+    uint64_t next_hop_link_seq_ = 1u;
+    uint64_t next_batch_id_ = 1u;
 
     std::mutex sessions_mutex_{};
     std::unordered_map<uint64_t, std::shared_ptr<SessionState>> sessions_{};

@@ -7,9 +7,11 @@
 #include <limits>
 #include <map>
 #include <sstream>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+#include "gpumesh/architecture_registry.hpp"
 #include "gpumesh/sha256.hpp"
 
 namespace gpumesh {
@@ -425,6 +427,74 @@ bool parse_layer_index(const std::string& name, int32_t& layer_out) {
     return true;
 }
 
+bool ends_with(const std::string& s, const char* suffix) {
+    const size_t suffix_len = std::char_traits<char>::length(suffix);
+    return s.size() >= suffix_len &&
+           s.compare(s.size() - suffix_len, suffix_len, suffix) == 0;
+}
+
+bool is_arch_numeric_key(const std::string& key) {
+    return ends_with(key, ".block_count") ||
+           ends_with(key, ".context_length") ||
+           ends_with(key, ".embedding_length") ||
+           ends_with(key, ".attention.head_count") ||
+           ends_with(key, ".attention.head_count_kv") ||
+           ends_with(key, ".attention.sliding_window");
+}
+
+bool is_integer_meta_type(uint32_t type_id) {
+    switch (static_cast<GgufValueType>(type_id)) {
+        case GgufValueType::UINT8:
+        case GgufValueType::UINT16:
+        case GgufValueType::UINT32:
+        case GgufValueType::UINT64:
+        case GgufValueType::INT32:
+        case GgufValueType::INT64:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool assign_u32_meta(const std::unordered_map<std::string, uint64_t>& values,
+                     const std::unordered_map<std::string, std::string>& errors,
+                     const std::string& key,
+                     uint32_t& out_val,
+                     bool& out_found,
+                     std::string& err_out) {
+    out_found = false;
+    if (const auto err_it = errors.find(key); err_it != errors.end()) {
+        err_out = err_it->second;
+        return false;
+    }
+    if (const auto val_it = values.find(key); val_it != values.end()) {
+        if (val_it->second > std::numeric_limits<uint32_t>::max()) {
+            err_out = "GGUF metadata key exceeds uint32_t range: " + key;
+            return false;
+        }
+        out_val = static_cast<uint32_t>(val_it->second);
+        out_found = true;
+    }
+    return true;
+}
+
+bool is_qkv_bias_tensor_name(const std::string& name) {
+    constexpr const char* kPrefix = "blk.";
+    constexpr size_t kPrefixLen = 4u;
+    if (name.compare(0, kPrefixLen, kPrefix) != 0) {
+        return false;
+    }
+    const size_t dot = name.find('.', kPrefixLen);
+    if (dot == std::string::npos || dot + 1u >= name.size()) {
+        return false;
+    }
+    const std::string suffix = name.substr(dot + 1u);
+    return suffix == "attn_q.bias" ||
+           suffix == "attn_k.bias" ||
+           suffix == "attn_v.bias" ||
+           suffix == "attn_qkv.bias";
+}
+
 void build_layers_index(ModelManifest& manifest, bool compute_digests) {
     std::map<int32_t, std::vector<const ManifestTensorEntry*>> by_layer;
     for (const auto& t : manifest.tensors) {
@@ -587,8 +657,8 @@ bool inspect_gguf_header(const std::string& gguf_path,
     bool has_architecture = false;
     std::string architecture;
     uint64_t alignment = kDefaultAlignment;
-    bool has_block_count = false;
-    uint64_t block_count = 0;
+    std::unordered_map<std::string, uint64_t> arch_numeric_values;
+    std::unordered_map<std::string, std::string> arch_numeric_errors;
 
     for (uint64_t i = 0; i < metadata_kv_count; ++i) {
         std::string key;
@@ -615,11 +685,26 @@ bool inspect_gguf_header(const std::string& gguf_path,
                 err_out = "general.alignment must be a power of two > 0";
                 return false;
             }
-        } else if (key == "llama.block_count") {
-            if (!read_unsigned_meta_value(reader, value_type, block_count, key, err_out)) {
-                return false;
+        } else if (is_arch_numeric_key(key)) {
+            if (is_integer_meta_type(value_type)) {
+                uint64_t val = 0;
+                std::string kv_err;
+                if (read_unsigned_meta_value(reader, value_type, val, key, kv_err)) {
+                    arch_numeric_values[key] = val;
+                } else {
+                    if (reader.pos() > file_size || kv_err.find("EOF") != std::string::npos ||
+                        kv_err.find("short read") != std::string::npos) {
+                        err_out = kv_err;
+                        return false;
+                    }
+                    arch_numeric_errors[key] = kv_err;
+                }
+            } else {
+                arch_numeric_errors[key] = "GGUF metadata key has non-integer type: " + key;
+                if (!skip_gguf_value(reader, value_type, 0u, err_out)) {
+                    return false;
+                }
             }
-            has_block_count = true;
         } else {
             if (!skip_gguf_value(reader, value_type, 0u, err_out)) {
                 return false;
@@ -631,9 +716,34 @@ bool inspect_gguf_header(const std::string& gguf_path,
         err_out = "missing required GGUF metadata key: general.architecture";
         return false;
     }
-    if (architecture != "llama") {
-        err_out = "unsupported model architecture (ADR-017 freezes architecture to \"llama\"): " +
-                  architecture;
+    const auto arch_spec = ArchitectureRegistry::lookup(architecture);
+    if (!arch_spec.has_value() ||
+        !ArchitectureRegistry::is_supported(architecture, /*include_stretch=*/true)) {
+        err_out = "unsupported model architecture: " + architecture;
+        return false;
+    }
+
+    bool has_block_count = false;
+    uint32_t block_count = 0;
+    uint32_t context_length = 0;
+    uint32_t embedding_length = 0;
+    uint32_t head_count = 0;
+    uint32_t head_count_kv = 0;
+    uint32_t sliding_window = 0;
+    bool unused_found = false;
+
+    if (!assign_u32_meta(arch_numeric_values, arch_numeric_errors,
+                         arch_spec->block_count_key, block_count, has_block_count, err_out) ||
+        !assign_u32_meta(arch_numeric_values, arch_numeric_errors,
+                         arch_spec->context_length_key, context_length, unused_found, err_out) ||
+        !assign_u32_meta(arch_numeric_values, arch_numeric_errors,
+                         arch_spec->embedding_length_key, embedding_length, unused_found, err_out) ||
+        !assign_u32_meta(arch_numeric_values, arch_numeric_errors,
+                         arch_spec->head_count_key, head_count, unused_found, err_out) ||
+        !assign_u32_meta(arch_numeric_values, arch_numeric_errors,
+                         arch_spec->head_count_kv_key, head_count_kv, unused_found, err_out) ||
+        !assign_u32_meta(arch_numeric_values, arch_numeric_errors,
+                         arch_spec->sliding_window_key, sliding_window, unused_found, err_out)) {
         return false;
     }
 
@@ -646,6 +756,7 @@ bool inspect_gguf_header(const std::string& gguf_path,
     std::unordered_set<std::string> seen_names;
     seen_names.reserve(static_cast<size_t>(tensor_count));
 
+    bool has_qkv_bias = false;
     for (uint64_t i = 0; i < tensor_count; ++i) {
         ManifestTensorEntry entry;
         uint32_t n_dims = 0;
@@ -696,8 +807,12 @@ bool inspect_gguf_header(const std::string& gguf_path,
         int32_t layer_idx = -1;
         if (parse_layer_index(entry.name, layer_idx)) {
             if (has_block_count && static_cast<uint64_t>(layer_idx) >= block_count) {
-                err_out = "tensor layer index exceeds llama.block_count: " + entry.name;
+                err_out = "tensor layer index exceeds " + arch_spec->block_count_key + ": " +
+                          entry.name;
                 return false;
+            }
+            if (is_qkv_bias_tensor_name(entry.name)) {
+                has_qkv_bias = true;
             }
             entry.layer = layer_idx;
         } else if (entry.name == "token_embd.weight") {
@@ -765,12 +880,20 @@ bool inspect_gguf_header(const std::string& gguf_path,
     }
 
     out.model_id = model_id;
-    out.architecture = architecture;
+    out.architecture = arch_spec->name;
     out.format = "GGUF";
     out.version = 1u;
     out.gguf_version = version;
     out.alignment = alignment;
     out.tensor_data_offset = data_section_offset;
+    out.block_count = block_count;
+    out.context_length = context_length;
+    out.embedding_length = embedding_length;
+    out.head_count = head_count;
+    out.head_count_kv = head_count_kv;
+    out.sliding_window = sliding_window;
+    out.has_qkv_bias = has_qkv_bias;
+    out.architecture_spec = *arch_spec;
     out.artifact_filename = filename;
     out.artifact_size_bytes = file_size;
     out.artifact_sha256.clear();
@@ -991,7 +1114,28 @@ std::string serialize_manifest_json(const ModelManifest& m) {
         }
         oss << '\n';
     }
-    oss << "  ]\n";
+    const bool has_extended_meta =
+        m.block_count > 0u || m.context_length > 0u || m.embedding_length > 0u ||
+        m.head_count > 0u || m.head_count_kv > 0u || m.sliding_window > 0u ||
+        m.has_qkv_bias || (m.architecture_spec.has_value() && m.architecture_spec->stretch_only);
+    if (has_extended_meta) {
+        oss << "  ],\n";
+        oss << "  \"metadata\": {\n";
+        oss << "    \"block_count\": " << m.block_count << ",\n";
+        oss << "    \"context_length\": " << m.context_length << ",\n";
+        oss << "    \"embedding_length\": " << m.embedding_length << ",\n";
+        oss << "    \"head_count\": " << m.head_count << ",\n";
+        oss << "    \"head_count_kv\": " << m.head_count_kv << ",\n";
+        oss << "    \"sliding_window\": " << m.sliding_window << ",\n";
+        oss << "    \"has_qkv_bias\": " << (m.has_qkv_bias ? "true" : "false") << ",\n";
+        oss << "    \"stretch_only\": "
+            << ((m.architecture_spec.has_value() && m.architecture_spec->stretch_only) ? "true"
+                                                                                       : "false")
+            << "\n";
+        oss << "  }\n";
+    } else {
+        oss << "  ]\n";
+    }
     oss << "}\n";
     return oss.str();
 }
