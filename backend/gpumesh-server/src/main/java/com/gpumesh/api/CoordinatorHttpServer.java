@@ -41,6 +41,8 @@ import com.gpumesh.scheduler.GpuPlacementPlanner.ModelArchitecture;
 import com.gpumesh.scheduler.GpuPlacementPlanner.NodeGpuCapacity;
 import com.gpumesh.scheduler.GpuPlacementPlanner.OffloadPlan;
 import com.gpumesh.scheduler.KvAdmissionController;
+import com.gpumesh.scheduler.KvAdmissionController.AdmissionResult;
+import com.gpumesh.scheduler.KvAdmissionController.AdmissionStatus;
 import com.gpumesh.scheduler.KvAdmissionController.KvDtype;
 import com.gpumesh.scheduler.KvAdmissionController.ModelKvShape;
 import com.gpumesh.scheduler.PipelineScheduler.InsufficientVramException;
@@ -70,6 +72,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -251,6 +254,7 @@ public final class CoordinatorHttpServer {
                         (_, _) -> {},
                         (_, _, _, _, _) -> {});
         this.pipelineLifecycleManager = new PipelineLifecycleManager();
+        this.orchestrator.setKvAdmissionController(this.kvAdmissionController);
     }
 
     public JobOrchestrator orchestrator() {
@@ -926,14 +930,30 @@ public final class CoordinatorHttpServer {
                 globalsBytes,
                 kvBytes,
                 createdAt);
+        KvAdmissionOutcome kvOutcome = admitKvForSession(
+                sessionId, modelId, totalLayers, nCtx, kvBytes, body, createdAt);
+        if (!kvOutcome.admitted()) {
+            sendKvRejection(exchange, modelId, kvOutcome.requiredBytes(), kvOutcome.candidateNodeIds());
+            return;
+        }
         if (v2Sessions.putIfAbsent(sessionId, record) != null) {
+            kvAdmissionController.releaseSession(sessionId);
             throw new IllegalStateException("Session already exists: " + sessionId);
         }
+        record.kvNodeId = kvOutcome.nodeId();
+        record.kvReservedBytes = kvOutcome.reservedBytes();
         try {
             tokenCommitManager.createSession(sessionId, 1L);
         } catch (RuntimeException ex) {
             v2Sessions.remove(sessionId, record);
+            kvAdmissionController.releaseSession(sessionId);
             throw ex;
+        }
+        for (String evictedId : kvOutcome.evictedSessionIds()) {
+            evictV2SessionForKv(evictedId);
+        }
+        if (!kvOutcome.evictedSessionIds().isEmpty()) {
+            totalKvEvictions.addAndGet(kvOutcome.evictedSessionIds().size());
         }
 
         JsonWriter w = new JsonWriter();
@@ -943,9 +963,226 @@ public final class CoordinatorHttpServer {
                 .field("nCtx", nCtx)
                 .field("state", "CREATED")
                 .field("sessionState", "CREATED")
-                .field("createdAtUtc", createdAt.toString())
-                .endObject();
+                .field("createdAtUtc", createdAt.toString());
+        if (kvOutcome.nodeId() != null) {
+            w.field("kvNodeId", kvOutcome.nodeId())
+                    .field("kvReservedBytes", kvOutcome.reservedBytes())
+                    .fieldRaw("kvEvictedSessionIds", serializeStringArray(kvOutcome.evictedSessionIds()));
+        }
+        if (kvOutcome.placement() != null) {
+            OffloadPlan placement = kvOutcome.placement();
+            JsonWriter planJson = new JsonWriter();
+            planJson.beginObject()
+                    .field("nodeId", placement.nodeId())
+                    .field("architecture", placement.architecture().name())
+                    .field("backend", placement.backend().name())
+                    .field("assignedLayers", placement.assignedLayers())
+                    .field("gpuOffloadLayers", placement.gpuOffloadLayers())
+                    .field("cpuFallbackLayers", placement.cpuFallbackLayers())
+                    .field("estimatedVramUsedBytes", placement.estimatedVramUsedBytes())
+                    .endObject();
+            w.fieldRaw("placement", planJson.toString());
+        }
+        w.endObject();
         sendJson(exchange, 201, w.toString());
+    }
+
+    private record KvAdmissionOutcome(
+            boolean admitted,
+            String nodeId,
+            long reservedBytes,
+            long requiredBytes,
+            List<String> evictedSessionIds,
+            List<String> candidateNodeIds,
+            OffloadPlan placement
+    ) {
+    }
+
+    private KvAdmissionOutcome admitKvForSession(
+            String sessionId,
+            String modelId,
+            int requestedTotalLayers,
+            int nCtx,
+            long fallbackKvBytes,
+            Map<String, Object> body,
+            Instant now
+    ) {
+        ModelCatalogEntry entry = modelCatalog.get(modelId).orElse(null);
+        int layers = entry != null ? entry.totalLayers() : requestedTotalLayers;
+        int kvHeads = body.containsKey("kvHeads")
+                ? requireInt(body, "kvHeads")
+                : (entry != null ? entry.kvHeads() : 0);
+        int headDim = body.containsKey("headDim")
+                ? requireInt(body, "headDim")
+                : (entry != null ? entry.headDim() : 0);
+        String rawKvDtype = optionalString(body, "kvDtype");
+        if (rawKvDtype == null || rawKvDtype.isBlank()) {
+            rawKvDtype = entry != null ? entry.kvDtype() : null;
+        }
+        long requiredBytes;
+        if (kvHeads > 0 && headDim > 0 && rawKvDtype != null && !rawKvDtype.isBlank()) {
+            KvDtype dtype;
+            try {
+                dtype = KvDtype.valueOf(rawKvDtype.trim().toUpperCase(Locale.ROOT));
+            } catch (IllegalArgumentException ex) {
+                throw new IllegalArgumentException("Unsupported kvDtype: " + rawKvDtype);
+            }
+            requiredBytes = new ModelKvShape(layers, kvHeads, headDim, dtype)
+                    .bytesForFullContext(layers, nCtx);
+        } else {
+            requiredBytes = Math.max(0L, fallbackKvBytes);
+        }
+
+        String requestedNodeId = optionalString(body, "nodeId");
+        List<NodeView> schedulable = nodeManager.listNodes().stream()
+                .filter(NodeView::isSchedulable)
+                .toList();
+        List<NodeView> candidates;
+        if (requestedNodeId != null && !requestedNodeId.isBlank()) {
+            NodeView node = nodeManager.listNodes().stream()
+                    .filter(n -> n.nodeId().equals(requestedNodeId))
+                    .findFirst()
+                    .orElseThrow(() -> new NoSuchElementException("Unknown node: " + requestedNodeId));
+            if (!node.isSchedulable()) {
+                throw new IllegalStateException("Node is not schedulable: " + requestedNodeId);
+            }
+            candidates = List.of(node);
+        } else {
+            candidates = schedulable.stream()
+                    .sorted(Comparator.comparingLong(
+                                    (NodeView node) -> freeKvBytesForNode(node))
+                            .reversed()
+                            .thenComparing(NodeView::nodeId))
+                    .toList();
+        }
+        if (candidates.isEmpty()) {
+            // No schedulable node: keep v1.2-style session creation working without KV placement.
+            return new KvAdmissionOutcome(true, null, 0L, requiredBytes, List.of(), List.of(), null);
+        }
+
+        List<String> candidateIds = candidates.stream().map(NodeView::nodeId).toList();
+        long nowMs = now.toEpochMilli();
+        for (NodeView node : candidates) {
+            String nodeId = node.nodeId();
+            if (!kvAdmissionController.hasNodeBudget(nodeId)) {
+                long derivedBudget = deriveNodeKvBudget(node);
+                if (derivedBudget <= 0L) {
+                    continue;
+                }
+                kvAdmissionController.setNodeKvBudget(nodeId, derivedBudget);
+            }
+            AdmissionResult result = kvAdmissionController.admitSession(
+                    sessionId, nodeId, requiredBytes, nowMs);
+            if (result.status() == AdmissionStatus.REJECTED_INSUFFICIENT_KV) {
+                continue;
+            }
+            OffloadPlan placement = computeSessionPlacement(entry, node, layers, requiredBytes, body);
+            return new KvAdmissionOutcome(
+                    true,
+                    nodeId,
+                    result.reservedBytes(),
+                    requiredBytes,
+                    result.evictedSessionIds(),
+                    candidateIds,
+                    placement);
+        }
+        return new KvAdmissionOutcome(false, null, 0L, requiredBytes, List.of(), candidateIds, null);
+    }
+
+    private long deriveNodeKvBudget(NodeView node) {
+        NodeCapabilities caps = node.capabilities();
+        if (caps == null) {
+            return 0L;
+        }
+        if (caps.vramAvailableBytes() > 0L) {
+            return caps.vramAvailableBytes();
+        }
+        return Math.max(0L, caps.ramAvailableBytes());
+    }
+
+    private long freeKvBytesForNode(NodeView node) {
+        String nodeId = node.nodeId();
+        long budget = kvAdmissionController.hasNodeBudget(nodeId)
+                ? kvAdmissionController.nodeBudget(nodeId)
+                : deriveNodeKvBudget(node);
+        return Math.max(0L, budget - kvAdmissionController.reservedBytes(nodeId));
+    }
+
+    private OffloadPlan computeSessionPlacement(
+            ModelCatalogEntry entry,
+            NodeView node,
+            int assignedLayers,
+            long kvReserveBytes,
+            Map<String, Object> body
+    ) {
+        NodeCapabilities caps = node.capabilities();
+        if (caps == null || caps.computeBackend() == null || caps.computeBackend().isBlank()) {
+            return null;
+        }
+        long bytesPerLayer;
+        if (entry != null && entry.sizeBytes() > 0L && entry.totalLayers() > 0) {
+            bytesPerLayer = Math.max(1L, (entry.sizeBytes() + entry.totalLayers() - 1L) / entry.totalLayers());
+        } else if (body.containsKey("bytesPerLayer")) {
+            bytesPerLayer = requireLong(body, "bytesPerLayer");
+        } else {
+            return null;
+        }
+        if (bytesPerLayer <= 0L) {
+            return null;
+        }
+        int safetyMarginPct = optionalInt(body, "safetyMarginPct", 10);
+        if (safetyMarginPct < 0 || safetyMarginPct > 100) {
+            throw new IllegalArgumentException("safetyMarginPct must be in [0, 100]");
+        }
+        ModelArchitecture architecture = entry != null
+                ? ModelArchitecture.fromString(entry.architecture())
+                : ModelArchitecture.LLAMA;
+        GpuBackendType backend = resolveGpuBackend(caps.computeBackend());
+        NodeGpuCapacity capacity = new NodeGpuCapacity(
+                node.nodeId(), backend, caps.vramTotalBytes(), caps.vramAvailableBytes(), safetyMarginPct);
+        return orchestrator.planGpuPlacement(
+                architecture, capacity, assignedLayers, bytesPerLayer, kvReserveBytes);
+    }
+
+    private void evictV2SessionForKv(String evictedId) {
+        V2SessionRecord v2 = v2Sessions.remove(evictedId);
+        if (v2 == null) {
+            return;
+        }
+        String orchSessionId;
+        synchronized (v2.streamLock) {
+            orchSessionId = v2.activeOrchestratorSessionId;
+            if (v2.turnLive) {
+                finishTurnLocked(v2, v2.activeTurnId, FinishReason.CANCELLED, orchSessionId, null);
+            }
+            v2.state = "EVICTED";
+            for (V2StreamSubscriber sub : v2.streamSubscribers) {
+                sub.offerClose();
+            }
+            v2.streamSubscribers.clear();
+        }
+        if (orchSessionId != null) {
+            orchestrator.cancelSession(orchSessionId);
+        }
+        orchestratorToV2SessionId.values().removeIf(evictedId::equals);
+    }
+
+    private static void sendKvRejection(
+            HttpExchange exchange,
+            String modelId,
+            long requiredBytes,
+            List<String> nodeIds
+    ) throws IOException {
+        JsonWriter w = new JsonWriter();
+        w.beginObject()
+                .field("error", "REJECTED_INSUFFICIENT_KV")
+                .field("message", "Insufficient KV cache capacity for model " + modelId
+                        + " (requiredBytes=" + requiredBytes + ")")
+                .field("modelId", modelId)
+                .field("requiredBytes", requiredBytes)
+                .fieldRaw("nodes", serializeStringArray(nodeIds))
+                .endObject();
+        sendJson(exchange, 409, w.toString());
     }
 
     private void handleDeleteSession(HttpExchange exchange, String sessionId) throws IOException {
@@ -966,6 +1203,7 @@ public final class CoordinatorHttpServer {
             if (orchSessionId != null) {
                 orchestrator.cancelSession(orchSessionId);
             }
+            kvAdmissionController.releaseSession(sessionId);
             orchestratorToV2SessionId.values().removeIf(sessionId::equals);
             JsonWriter w = new JsonWriter();
             w.beginObject()
@@ -986,6 +1224,7 @@ public final class CoordinatorHttpServer {
         if (knownInOrchestrator) {
             orchestrator.cancelSession(sessionId);
         }
+        kvAdmissionController.releaseSession(sessionId);
         JsonWriter w = new JsonWriter();
         w.beginObject()
                 .field("sessionId", sessionId)
@@ -1009,6 +1248,7 @@ public final class CoordinatorHttpServer {
             if (orchSessionId != null) {
                 orchestrator.cancelSession(orchSessionId);
             }
+            kvAdmissionController.releaseSession(sessionId);
             JsonWriter w = new JsonWriter();
             w.beginObject()
                     .field("sessionId", sessionId)
@@ -1024,6 +1264,7 @@ public final class CoordinatorHttpServer {
             sendError(exchange, 404, "NOT_FOUND", "Unknown session: " + sessionId);
             return;
         }
+        kvAdmissionController.releaseSession(sessionId);
         String stateName = stateOpt.get().name();
         JsonWriter w = new JsonWriter();
         w.beginObject()
@@ -1972,6 +2213,9 @@ public final class CoordinatorHttpServer {
             ensureTokenCommitSession(sessionId);
             nextTokenIndex = tokenCommitManager.startTurn(sessionId, turnId);
             generation = tokenCommitManager.snapshot(sessionId).pipelineGeneration();
+            if (v2Session.kvNodeId != null) {
+                kvAdmissionController.markActive(sessionId, System.currentTimeMillis());
+            }
             v2Session.activeTurnId = turnId;
             v2Session.turnLive = true;
             v2Session.state = "GENERATING";
@@ -2104,6 +2348,15 @@ public final class CoordinatorHttpServer {
             case ERROR, WORKER_LOST -> "FAILED";
             default -> "COMPLETED";
         };
+        if (v2.kvNodeId != null) {
+            if (effectiveFinish == FinishReason.CANCELLED
+                    || effectiveFinish == FinishReason.ERROR
+                    || effectiveFinish == FinishReason.WORKER_LOST) {
+                kvAdmissionController.releaseSession(v2.sessionId);
+            } else {
+                kvAdmissionController.markIdle(v2.sessionId, System.currentTimeMillis());
+            }
+        }
         for (V2StreamSubscriber sub : v2.streamSubscribers) {
             sub.offerComplete(turnId, effectiveFinish, v2.lastTokenIndex);
         }
@@ -2876,6 +3129,8 @@ public final class CoordinatorHttpServer {
         final CopyOnWriteArrayList<V2StreamSubscriber> streamSubscribers = new CopyOnWriteArrayList<>();
         final java.util.Set<String> rolledUpOrchestratorSessions = new java.util.HashSet<>();
 
+        volatile String kvNodeId;
+        volatile long kvReservedBytes;
         String state = "CREATED";
         String activeTurnId;
         String activeOrchestratorSessionId;

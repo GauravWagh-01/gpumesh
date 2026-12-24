@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace gpumesh {
 
@@ -41,6 +42,17 @@ struct PartialOffloadResult {
     uint64_t estimated_vram_used_bytes = 0;
 };
 
+// §10.3 per-layer placement cost input: ms_per_layer_i for each transformer layer i.
+struct LayerTimingProfile {
+    GpuBackendType backend = GpuBackendType::CPU;
+    uint32_t layer_count = 0;
+    std::vector<double> ms_per_layer{};
+    double avg_ms_per_layer = 0.0;
+};
+
+// Probes the active GPU backend with dynamic runtime loading (CUDA driver nvcuda/libcuda,
+// Vulkan loader vulkan-1/libvulkan). Falls back cleanly to CPU-only when no runtime or device
+// is available. VRAM fields are only populated when a concrete device is discovered.
 [[nodiscard]] GpuBackendCapabilities probe_gpu_backend_capabilities();
 
 // §9.1 KV accounting: 2 * layers * head_count_kv * head_dim * kv_element_bytes.
@@ -56,5 +68,14 @@ struct PartialOffloadResult {
                                                               uint32_t assigned_layers,
                                                               uint64_t bytes_per_layer,
                                                               uint64_t kv_reserve_bytes) noexcept;
+
+// §10.3 per-layer timing benchmark helper. When `effective_bandwidth_gbps` is > 0 and the
+// backend is a GPU backend, that bandwidth is used for ms_per_layer_i. Otherwise (CPU backend,
+// GPU runtime absent, or bandwidth <= 0) a bounded host memcpy probe measures memory bandwidth
+// and scales `layer_bytes` per layer. Deterministic inputs give deterministic outputs.
+[[nodiscard]] LayerTimingProfile measure_ms_per_layer_i(GpuBackendType backend,
+                                                        uint32_t layer_count,
+                                                        uint64_t layer_bytes,
+                                                        double effective_bandwidth_gbps = 0.0);
 
 }  // namespace gpumesh

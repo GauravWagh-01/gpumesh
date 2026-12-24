@@ -3,6 +3,8 @@ project(gpumesh_compute_engine VERSION 0.1.0 LANGUAGES CXX)
 
 option(GPUMESH_BUILD_TESTS "Build GPUmesh unit and simulation tests" ON)
 option(GPUMESH_ENABLE_LLAMA_CPP "Enable the live llama.cpp backend (requires a local llama.cpp clone and prebuilt libraries)" OFF)
+option(GPUMESH_ENABLE_CUDA "Enable CUDA device probing/offload support (dynamic CUDA driver probe; forwards GGML_CUDA to llama.cpp)" OFF)
+option(GPUMESH_ENABLE_VULKAN "Enable Vulkan device probing/offload support (dynamic Vulkan loader probe; forwards GGML_VULKAN to llama.cpp)" OFF)
 set(GPUMESH_LLAMA_CPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/llama.cpp"
     CACHE PATH "Path to a local llama.cpp clone")
 set(GPUMESH_LLAMA_CPP_BUILD_DIR "${GPUMESH_LLAMA_CPP_DIR}/build"
@@ -121,6 +123,29 @@ target_link_libraries(gpumesh_llama_cpp_adapter PUBLIC gpumesh_core gpumesh_mode
 target_compile_features(gpumesh_llama_cpp_adapter PUBLIC cxx_std_20)
 gpumesh_apply_warnings(gpumesh_llama_cpp_adapter)
 
+# v2-M3 GPU backend probing options (dynamic runtime loading, graceful CPU fallback).
+set(GPUMESH_LLAMA_CPP_GPU_ARGS "")
+if(GPUMESH_ENABLE_CUDA)
+    target_compile_definitions(gpumesh_llama_cpp_adapter PUBLIC GPUMESH_ENABLE_CUDA=1)
+    list(APPEND GPUMESH_LLAMA_CPP_GPU_ARGS "-DGGML_CUDA=ON")
+endif()
+if(GPUMESH_ENABLE_VULKAN)
+    target_compile_definitions(gpumesh_llama_cpp_adapter PUBLIC GPUMESH_ENABLE_VULKAN=1)
+    list(APPEND GPUMESH_LLAMA_CPP_GPU_ARGS "-DGGML_VULKAN=ON")
+endif()
+if(NOT WIN32)
+    target_link_libraries(gpumesh_llama_cpp_adapter PUBLIC ${CMAKE_DL_LIBS})
+endif()
+
+if((GPUMESH_ENABLE_CUDA OR GPUMESH_ENABLE_VULKAN) AND EXISTS "${GPUMESH_LLAMA_CPP_DIR}/CMakeLists.txt")
+    # Forward GPU backend options to a llama.cpp rebuild (GGML_CUDA / GGML_VULKAN).
+    add_custom_target(gpumesh_llama_cpp_gpu_rebuild
+        COMMAND ${CMAKE_COMMAND} -S "${GPUMESH_LLAMA_CPP_DIR}" -B "${GPUMESH_LLAMA_CPP_BUILD_DIR}" ${GPUMESH_LLAMA_CPP_GPU_ARGS}
+        COMMAND ${CMAKE_COMMAND} --build "${GPUMESH_LLAMA_CPP_BUILD_DIR}" --config Release -j 4
+        COMMENT "Rebuilding llama.cpp with forwarded GPU options (${GPUMESH_LLAMA_CPP_GPU_ARGS})"
+        VERBATIM)
+endif()
+
 if(GPUMESH_ENABLE_LLAMA_CPP)
     get_filename_component(GPUMESH_LLAMA_CPP_DIR "${GPUMESH_LLAMA_CPP_DIR}" ABSOLUTE)
     get_filename_component(GPUMESH_LLAMA_CPP_BUILD_DIR "${GPUMESH_LLAMA_CPP_BUILD_DIR}" ABSOLUTE)
@@ -147,12 +172,33 @@ if(GPUMESH_ENABLE_LLAMA_CPP)
         endif()
     endforeach()
 
+    # If llama.cpp was rebuilt with forwarded GPU options, link the matching backend archives.
+    if(GPUMESH_ENABLE_CUDA)
+        foreach(_gpumesh_gpu_lib
+            "${GPUMESH_LLAMA_CPP_BUILD_DIR}/ggml/src/ggml-cuda/libggml-cuda.a")
+            if(EXISTS "${_gpumesh_gpu_lib}")
+                list(APPEND GPUMESH_LLAMA_CPP_LIBRARIES "${_gpumesh_gpu_lib}")
+            endif()
+        endforeach()
+    endif()
+    if(GPUMESH_ENABLE_VULKAN)
+        foreach(_gpumesh_gpu_lib
+            "${GPUMESH_LLAMA_CPP_BUILD_DIR}/ggml/src/ggml-vulkan/libggml-vulkan.a")
+            if(EXISTS "${_gpumesh_gpu_lib}")
+                list(APPEND GPUMESH_LLAMA_CPP_LIBRARIES "${_gpumesh_gpu_lib}")
+            endif()
+        endforeach()
+    endif()
+
     target_compile_definitions(gpumesh_llama_cpp_adapter PUBLIC GPUMESH_ENABLE_LLAMA_CPP=1)
     target_include_directories(gpumesh_llama_cpp_adapter PUBLIC
         "${GPUMESH_LLAMA_CPP_DIR}/include"
         "${GPUMESH_LLAMA_CPP_DIR}/ggml/include"
     )
     target_link_libraries(gpumesh_llama_cpp_adapter PUBLIC ${GPUMESH_LLAMA_CPP_LIBRARIES})
+    if(GPUMESH_ENABLE_LLAMA_CPP AND (GPUMESH_ENABLE_CUDA OR GPUMESH_ENABLE_VULKAN))
+        message(STATUS "GPUmesh GPU offload enabled: ${GPUMESH_LLAMA_CPP_GPU_ARGS}")
+    endif()
     if(WIN32)
         target_link_libraries(gpumesh_llama_cpp_adapter PUBLIC ws2_32)
     endif()

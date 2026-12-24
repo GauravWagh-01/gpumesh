@@ -52,6 +52,10 @@ public final class V2M3PlacementAndKvTest {
                 V2M3PlacementAndKvTest::testPartialGpuOffloadPlacement);
         run("HTTP v2-M3: multi-arch POST /api/v1/models (mistral, qwen2), POST /api/v1/cluster/placement-plan, GET /api/v1/cluster/capabilities",
                 V2M3PlacementAndKvTest::testHttpMultiArchPlacementAndCapabilities);
+        run("HTTP v2-M3: POST /api/v1/sessions KV admission, active-session rejection, placement, DELETE/cancel release",
+                V2M3PlacementAndKvTest::testHttpSessionKvAdmissionAndRelease);
+        run("HTTP v2-M3: oldest-first idle eviction on POST /api/v1/sessions frees KV for a new session",
+                V2M3PlacementAndKvTest::testHttpSessionIdleEviction);
 
         System.out.printf("Summary: %d passed, %d failed%n", passed, failed);
         if (failed > 0) {
@@ -315,6 +319,180 @@ public final class V2M3PlacementAndKvTest {
         } finally {
             server.stop();
         }
+    }
+
+    private static final long TINY_KV_BYTES = 2L * 2L * 1L * 8L * 1024L * 2L; // 64 KiB: 2 layers, 1 kvHead, dim 8, FP16, nCtx 1024
+
+    private static void registerTinyKvModelAndNode(
+            HttpClient client,
+            String baseUrl,
+            String bearerToken,
+            NodeManager nodeManager
+    ) throws Exception {
+        String modelPayload = "{"
+                + "\"modelId\":\"tiny-qwen2-kv\","
+                + "\"architecture\":\"qwen2\","
+                + "\"version\":\"1.0.0\","
+                + "\"totalLayers\":2,"
+                + "\"sizeBytes\":2097152,"
+                + "\"kvHeads\":1,"
+                + "\"headDim\":8,"
+                + "\"kvDtype\":\"FP16\""
+                + "}";
+        HttpResponse<String> modelResp = post(client, baseUrl + "/api/v1/models", modelPayload, bearerToken);
+        assertEquals(201, modelResp.statusCode(), "POST /api/v1/models tiny-qwen2-kv returns 201");
+
+        long mib = 1024L * 1024L;
+        NodeCapabilities cudaCaps = new NodeCapabilities(
+                "linux", "x86_64", 8, 16L * mib, 12L * mib,
+                "Tiny CUDA GPU", "NVIDIA", "CUDA",
+                24L * mib, 16L * mib, 1_000_000_000L, 64L * mib, 48L * mib,
+                List.of("FP16"), 4);
+        ProtocolVersions vers = new ProtocolVersions("2.1.0", "2.1.0", "abc1234", 1, 2, 1);
+        nodeManager.registerNode("node-kv-cuda", "kv-box", "linux-x86_64", cudaCaps, vers, List.of(), Instant.now());
+    }
+
+    private static void testHttpSessionKvAdmissionAndRelease() throws Exception {
+        JobOrchestrator orchestrator = new JobOrchestrator();
+        ModelCatalogRegistry catalog = new ModelCatalogRegistry();
+        NodeManager nodeManager = new NodeManager();
+        String bearerToken = "m3-kv-token";
+        CoordinatorHttpServer server = new CoordinatorHttpServer(
+                orchestrator,
+                "127.0.0.1",
+                0,
+                new AuthConfig(bearerToken, null),
+                catalog,
+                nodeManager);
+        server.start();
+        String baseUrl = "http://127.0.0.1:" + server.boundPort();
+
+        try (HttpClient client = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(5))
+                .build()) {
+            registerTinyKvModelAndNode(client, baseUrl, bearerToken, nodeManager);
+            server.kvAdmissionController().setNodeKvBudget("node-kv-cuda", 3L * TINY_KV_BYTES);
+
+            // 1. Three full-context KV sessions fill the 3-session budget with placement metadata.
+            for (String sid : List.of("kv-s1", "kv-s2", "kv-s3")) {
+                HttpResponse<String> resp = post(client, baseUrl + "/api/v1/sessions",
+                        "{\"sessionId\":\"" + sid + "\",\"modelId\":\"tiny-qwen2-kv\",\"nCtx\":1024}",
+                        bearerToken);
+                assertEquals(201, resp.statusCode(), "POST /api/v1/sessions " + sid + " returns 201");
+                assertContains(resp.body(), "\"kvNodeId\":\"node-kv-cuda\"", sid + " kvNodeId");
+                assertContains(resp.body(), "\"kvReservedBytes\":" + TINY_KV_BYTES, sid + " kvReservedBytes");
+                assertContains(resp.body(), "\"placement\":{", sid + " placement object");
+                assertContains(resp.body(), "\"backend\":\"CUDA\"", sid + " placement backend CUDA");
+                assertContains(resp.body(), "\"gpuOffloadLayers\":2", sid + " placement gpuOffloadLayers");
+            }
+            assertEquals(3L * TINY_KV_BYTES, server.kvAdmissionController().reservedBytes("node-kv-cuda"),
+                    "3 sessions reserved full-context KV");
+
+            // 2. Fourth session is rejected with structured REJECTED_INSUFFICIENT_KV (409).
+            HttpResponse<String> rejected = post(client, baseUrl + "/api/v1/sessions",
+                    "{\"sessionId\":\"kv-s4\",\"modelId\":\"tiny-qwen2-kv\",\"nCtx\":1024}",
+                    bearerToken);
+            assertEquals(409, rejected.statusCode(), "fourth active session returns 409");
+            assertContains(rejected.body(), "\"error\":\"REJECTED_INSUFFICIENT_KV\"", "rejection code");
+            assertContains(rejected.body(), "\"requiredBytes\":" + TINY_KV_BYTES, "rejection requiredBytes");
+            assertContains(rejected.body(), "\"nodes\":[\"node-kv-cuda\"]", "rejection node list");
+
+            // Active sessions are never evicted.
+            assertEquals(200, get(client, baseUrl + "/api/v1/sessions/kv-s1", bearerToken).statusCode(),
+                    "kv-s1 survives active-session rejection");
+            assertEquals(3L * TINY_KV_BYTES, server.kvAdmissionController().reservedBytes("node-kv-cuda"),
+                    "rejection does not change reserved bytes");
+
+            // 3. DELETE releases the KV reservation.
+            HttpResponse<String> deleted = delete(client, baseUrl + "/api/v1/sessions/kv-s2", bearerToken);
+            assertEquals(200, deleted.statusCode(), "DELETE kv-s2 returns 200");
+            assertEquals(2L * TINY_KV_BYTES, server.kvAdmissionController().reservedBytes("node-kv-cuda"),
+                    "DELETE releases kv-s2 reservation");
+
+            // 4. New session is admitted into the freed space.
+            HttpResponse<String> admitted = post(client, baseUrl + "/api/v1/sessions",
+                    "{\"sessionId\":\"kv-s4\",\"modelId\":\"tiny-qwen2-kv\",\"nCtx\":1024}",
+                    bearerToken);
+            assertEquals(201, admitted.statusCode(), "kv-s4 admitted after DELETE");
+            assertEquals(3L * TINY_KV_BYTES, server.kvAdmissionController().reservedBytes("node-kv-cuda"),
+                    "budget full again after kv-s4");
+
+            // 5. Cancel releases the KV reservation.
+            HttpResponse<String> cancelled = post(client, baseUrl + "/api/v1/sessions/kv-s1/cancel",
+                    "{}", bearerToken);
+            assertEquals(200, cancelled.statusCode(), "POST cancel kv-s1 returns 200");
+            assertEquals(2L * TINY_KV_BYTES, server.kvAdmissionController().reservedBytes("node-kv-cuda"),
+                    "cancel releases kv-s1 reservation");
+
+            // 6. Capabilities report KV admission state.
+            HttpResponse<String> caps = get(client, baseUrl + "/api/v1/cluster/capabilities", bearerToken);
+            assertEquals(200, caps.statusCode(), "GET capabilities returns 200");
+            assertContains(caps.body(), "\"totalReservedBytes\":" + (2L * TINY_KV_BYTES),
+                    "capabilities totalReservedBytes after cancel");
+        } finally {
+            server.stop();
+        }
+    }
+
+    private static void testHttpSessionIdleEviction() throws Exception {
+        JobOrchestrator orchestrator = new JobOrchestrator();
+        ModelCatalogRegistry catalog = new ModelCatalogRegistry();
+        NodeManager nodeManager = new NodeManager();
+        String bearerToken = "m3-evict-token";
+        CoordinatorHttpServer server = new CoordinatorHttpServer(
+                orchestrator,
+                "127.0.0.1",
+                0,
+                new AuthConfig(bearerToken, null),
+                catalog,
+                nodeManager);
+        server.start();
+        String baseUrl = "http://127.0.0.1:" + server.boundPort();
+
+        try (HttpClient client = HttpClient.newBuilder()
+                .connectTimeout(Duration.ofSeconds(5))
+                .build()) {
+            registerTinyKvModelAndNode(client, baseUrl, bearerToken, nodeManager);
+            server.kvAdmissionController().setNodeKvBudget("node-kv-cuda", 2L * TINY_KV_BYTES);
+
+            assertEquals(201, post(client, baseUrl + "/api/v1/sessions",
+                    "{\"sessionId\":\"idle-s1\",\"modelId\":\"tiny-qwen2-kv\",\"nCtx\":1024}",
+                    bearerToken).statusCode(), "idle-s1 admitted");
+            assertEquals(201, post(client, baseUrl + "/api/v1/sessions",
+                    "{\"sessionId\":\"idle-s2\",\"modelId\":\"tiny-qwen2-kv\",\"nCtx\":1024}",
+                    bearerToken).statusCode(), "idle-s2 admitted");
+
+            // idle-s1 becomes idle first; idle-s2 stays active (protected).
+            server.kvAdmissionController().markIdle("idle-s1", 1000L);
+
+            HttpResponse<String> evictResp = post(client, baseUrl + "/api/v1/sessions",
+                    "{\"sessionId\":\"idle-s3\",\"modelId\":\"tiny-qwen2-kv\",\"nCtx\":1024}",
+                    bearerToken);
+            assertEquals(201, evictResp.statusCode(), "idle-s3 admitted after evicting idle-s1");
+            assertContains(evictResp.body(), "\"kvEvictedSessionIds\":[\"idle-s1\"]",
+                    "POST /api/v1/sessions reports idle-s1 eviction");
+            assertEquals(404, get(client, baseUrl + "/api/v1/sessions/idle-s1", bearerToken).statusCode(),
+                    "evicted idle-s1 is removed");
+            assertEquals(200, get(client, baseUrl + "/api/v1/sessions/idle-s2", bearerToken).statusCode(),
+                    "active idle-s2 is preserved");
+            assertEquals(2L * TINY_KV_BYTES, server.kvAdmissionController().reservedBytes("node-kv-cuda"),
+                    "reserved bytes stay at budget after eviction swap");
+
+            HttpResponse<String> caps = get(client, baseUrl + "/api/v1/cluster/capabilities", bearerToken);
+            assertContains(caps.body(), "\"totalEvictions\":1", "capabilities records 1 KV eviction");
+        } finally {
+            server.stop();
+        }
+    }
+
+    private static HttpResponse<String> delete(HttpClient client, String url, String bearerToken) throws Exception {
+        HttpRequest.Builder builder = HttpRequest.newBuilder(URI.create(url))
+                .DELETE()
+                .timeout(Duration.ofSeconds(5));
+        if (bearerToken != null) {
+            builder.header("Authorization", "Bearer " + bearerToken);
+        }
+        return client.send(builder.build(), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
     }
 
     private static HttpResponse<String> get(HttpClient client, String url, String bearerToken) throws Exception {

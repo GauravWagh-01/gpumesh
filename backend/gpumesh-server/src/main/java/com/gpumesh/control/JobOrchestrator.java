@@ -13,6 +13,8 @@ import com.gpumesh.model.DomainTypes.TokenEvent;
 import com.gpumesh.model.DomainTypes.WorkerMetrics;
 import com.gpumesh.model.DomainTypes.WorkerSnapshot;
 import com.gpumesh.model.DomainTypes.WorkerState;
+import com.gpumesh.scheduler.GpuPlacementPlanner;
+import com.gpumesh.scheduler.KvAdmissionController;
 import com.gpumesh.scheduler.PipelineScheduler;
 import com.gpumesh.scheduler.PipelineScheduler.InsufficientVramException;
 import com.gpumesh.scheduler.PipelineScheduler.ModelRequirements;
@@ -353,6 +355,7 @@ public final class JobOrchestrator {
     private final ConcurrentHashMap<String, WorkerEntry> workers = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, SessionRecord> sessions = new ConcurrentHashMap<>();
     private volatile JobDispatcher dispatcher;
+    private volatile KvAdmissionController kvAdmissionController = new KvAdmissionController();
     private volatile int defaultTotalLayers = 32;
     private volatile long defaultWeightsBytes = 1024L * 1024L * 1024L;
     private volatile long defaultGlobalsBytes = 128L * 1024L * 1024L;
@@ -391,6 +394,41 @@ public final class JobOrchestrator {
     /** Installs the dispatcher that sends scheduled sessions to workers. */
     public void setDispatcher(JobDispatcher dispatcher) {
         this.dispatcher = dispatcher;
+    }
+
+    /** Returns the KV admission controller shared with the control-plane server. */
+    public KvAdmissionController kvAdmissionController() {
+        return kvAdmissionController;
+    }
+
+    /** Installs the KV admission controller that owns session KV reservations. */
+    public void setKvAdmissionController(KvAdmissionController kvAdmissionController) {
+        this.kvAdmissionController = Objects.requireNonNull(
+                kvAdmissionController, "kvAdmissionController must not be null");
+    }
+
+    /** Plans partial GPU layer offload via {@link GpuPlacementPlanner} (§10.5). */
+    public GpuPlacementPlanner.OffloadPlan planGpuPlacement(
+            GpuPlacementPlanner.ModelArchitecture architecture,
+            GpuPlacementPlanner.NodeGpuCapacity node,
+            int assignedLayers,
+            long bytesPerLayer,
+            long kvReserveBytes
+    ) {
+        return GpuPlacementPlanner.planPartialOffload(
+                architecture, node, assignedLayers, bytesPerLayer, kvReserveBytes);
+    }
+
+    private void releaseKvReservation(String sessionId) {
+        KvAdmissionController controller = this.kvAdmissionController;
+        if (controller == null) {
+            return;
+        }
+        try {
+            controller.releaseSession(sessionId);
+        } catch (RuntimeException ignored) {
+            // Releasing an untracked or already released reservation is a no-op.
+        }
     }
 
     /** Sets the model size defaults used when a job request omits these fields. */
@@ -624,6 +662,7 @@ public final class JobOrchestrator {
         if (record == null) {
             return;
         }
+        releaseKvReservation(sessionId);
 
         TokenChunkPayload payload;
         List<TokenSubscriber> notifyList;
@@ -798,6 +837,7 @@ public final class JobOrchestrator {
             }
 
             if (completedInPlace) {
+                releaseKvReservation(sessionId);
                 deliverTerminalAndClose(notifyList, terminalPayload);
                 recoveredSessionIds.add(sessionId);
                 continue;
@@ -825,10 +865,12 @@ public final class JobOrchestrator {
                 if (dispatchSucceeded) {
                     recoveredSessionIds.add(sessionId);
                 } else {
+                    releaseKvReservation(sessionId);
                     failedSessionIds.add(sessionId);
                 }
             } else {
                 if (terminalPayload != null) {
+                    releaseKvReservation(sessionId);
                     deliverTerminalAndClose(notifyList, terminalPayload);
                 }
                 failedSessionIds.add(sessionId);
@@ -853,6 +895,7 @@ public final class JobOrchestrator {
         if (record == null) {
             return Optional.empty();
         }
+        releaseKvReservation(sessionId);
 
         List<TokenSubscriber> toClose = List.of();
         SessionState resultingState;
@@ -999,6 +1042,7 @@ public final class JobOrchestrator {
                 record.finalSummary = record.buildSummary(
                         record.completedAt, ExecutionStatus.COMPLETED, effectiveReason);
                 record.subscribers.clear();
+                releaseKvReservation(sessionId);
             }
         }
 

@@ -8,6 +8,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "gpumesh/gguf_manifest.hpp"
@@ -87,18 +88,24 @@ std::vector<uint8_t> make_pattern(uint64_t size, uint8_t seed) {
     return data;
 }
 
-std::vector<uint8_t> build_synthetic_gguf(uint32_t block_count,
-                                          uint32_t alignment,
-                                          const std::vector<SyntheticTensorSpec>& tensors) {
+std::vector<uint8_t> build_synthetic_gguf(
+    uint32_t block_count,
+    uint32_t alignment,
+    const std::vector<SyntheticTensorSpec>& tensors,
+    const std::string& architecture = "llama",
+    const std::vector<std::pair<std::string, uint32_t>>& extra_u32_kvs = {}) {
     std::vector<uint8_t> buf;
     append_u32_le(buf, 0x46554747u);  // "GGUF"
     append_u32_le(buf, 3u);           // version 3
     append_u64_le(buf, static_cast<uint64_t>(tensors.size()));
-    append_u64_le(buf, 3u);           // 3 metadata KVs
+    append_u64_le(buf, static_cast<uint64_t>(3u + extra_u32_kvs.size()));
 
-    append_kv_string(buf, "general.architecture", "llama");
+    append_kv_string(buf, "general.architecture", architecture);
     append_kv_u32(buf, "general.alignment", alignment);
-    append_kv_u32(buf, "llama.block_count", block_count);
+    append_kv_u32(buf, architecture + ".block_count", block_count);
+    for (const auto& extra : extra_u32_kvs) {
+        append_kv_u32(buf, extra.first, extra.second);
+    }
 
     std::vector<uint64_t> rel_offsets;
     rel_offsets.reserve(tensors.size());
@@ -300,17 +307,19 @@ void verify_shard(const std::string& shard_path,
                   uint32_t expected_start,
                   uint32_t expected_end,
                   bool expected_tied,
-                  const std::set<std::string>& expected_names) {
+                  const std::set<std::string>& expected_names,
+                  const std::string& expected_arch = "llama",
+                  uint32_t expected_kv_count = 8u) {
     ParsedShardGguf parsed;
     CHECK(parse_shard_gguf(shard_path, parsed));
     CHECK(parsed.magic == 0x46554747u);
     CHECK(parsed.version == 3u);
-    CHECK(parsed.kv_count == 8u);
+    CHECK(parsed.kv_count == expected_kv_count);
     CHECK(parsed.data_section_offset % 32u == 0u);
 
-    CHECK(parsed.str_kvs.at("general.architecture") == "llama");
+    CHECK(parsed.str_kvs.at("general.architecture") == expected_arch);
     CHECK(parsed.u32_kvs.at("general.alignment") == 32u);
-    CHECK(parsed.u32_kvs.at("llama.block_count") == (expected_end - expected_start + 1u));
+    CHECK(parsed.u32_kvs.at(expected_arch + ".block_count") == (expected_end - expected_start + 1u));
     CHECK(parsed.str_kvs.at("gpumesh.stage_role") == expected_role);
     CHECK(parsed.u32_kvs.at("gpumesh.start_layer") == expected_start);
     CHECK(parsed.u32_kvs.at("gpumesh.end_layer") == expected_end);
@@ -524,12 +533,143 @@ void test_rope_freqs_included_in_all_stages() {
                  {"rope_freqs.weight", "blk.2.attn_q.weight", "output_norm.weight", "output.weight"});
 }
 
+void test_mistral_sliding_window_sharding() {
+    const auto tmp_dir =
+        std::filesystem::temp_directory_path() / "gpumesh_test_synthetic_gguf_loader_mistral";
+    TempDirGuard guard(tmp_dir);
+    const auto source_path = tmp_dir / "mistral_2l.gguf";
+    const auto out_dir = tmp_dir / "shards";
+    const std::vector<SyntheticTensorSpec> specs = {
+        {"token_embd.weight", {32, 2}, 1u, 32u * 2u * 2u, 1u},
+        {"blk.0.attn_q.weight", {32, 1}, 2u, 18u, 2u},
+        {"blk.0.attn_k.weight", {32, 1}, 2u, 18u, 3u},
+        {"blk.1.attn_q.weight", {32, 1}, 2u, 18u, 4u},
+        {"blk.1.attn_k.weight", {32, 1}, 2u, 18u, 5u},
+        {"output_norm.weight", {16}, 0u, 16u * 4u, 6u},
+        {"output.weight", {32, 2}, 1u, 32u * 2u * 2u, 7u},
+    };
+    write_bytes(source_path, build_synthetic_gguf(
+                               2u, 32u, specs, "mistral",
+                               {{"mistral.attention.sliding_window", 4096u}}));
+
+    gpumesh::ModelManifest manifest;
+    std::string err;
+    CHECK(gpumesh::generate_gguf_manifest(source_path.string(), "mistral-2l-test", manifest, err));
+    CHECK(err.empty());
+    CHECK(manifest.architecture == "mistral");
+    CHECK(manifest.sliding_window == 4096u);
+
+    gpumesh::SyntheticGgufShardLoader loader;
+    std::string shard_path;
+    CHECK(loader.load_shard({"mistral-2l-test", "1", 0u, 0u, gpumesh::StageRole::FIRST, ""},
+                            manifest, source_path.string(), out_dir.string(), shard_path, err));
+    CHECK(err.empty());
+    verify_shard(shard_path, manifest, "FIRST", 0u, 0u, false,
+                 {"token_embd.weight", "blk.0.attn_q.weight", "blk.0.attn_k.weight"},
+                 "mistral", 9u);
+    ParsedShardGguf parsed_first;
+    CHECK(parse_shard_gguf(shard_path, parsed_first));
+    CHECK(parsed_first.u32_kvs.at("mistral.attention.sliding_window") == 4096u);
+
+    CHECK(loader.load_shard({"mistral-2l-test", "1", 1u, 1u, gpumesh::StageRole::LAST, ""},
+                            manifest, source_path.string(), out_dir.string(), shard_path, err));
+    CHECK(err.empty());
+    verify_shard(shard_path, manifest, "LAST", 1u, 1u, false,
+                 {"blk.1.attn_q.weight", "blk.1.attn_k.weight",
+                  "output_norm.weight", "output.weight"},
+                 "mistral", 9u);
+}
+
+void test_qwen2_qkv_bias_sharding() {
+    const auto tmp_dir =
+        std::filesystem::temp_directory_path() / "gpumesh_test_synthetic_gguf_loader_qwen2";
+    TempDirGuard guard(tmp_dir);
+    const auto source_path = tmp_dir / "qwen2_2l.gguf";
+    const auto out_dir = tmp_dir / "shards";
+    const std::vector<SyntheticTensorSpec> specs = {
+        {"token_embd.weight", {32, 2}, 1u, 32u * 2u * 2u, 11u},
+        {"blk.0.attn_q.weight", {32, 1}, 2u, 18u, 12u},
+        {"blk.0.attn_q.bias", {16}, 0u, 16u * 4u, 13u},
+        {"blk.0.attn_k.bias", {16}, 0u, 16u * 4u, 14u},
+        {"blk.0.attn_v.bias", {16}, 0u, 16u * 4u, 15u},
+        {"blk.1.attn_q.weight", {32, 1}, 2u, 18u, 16u},
+        {"blk.1.attn_q.bias", {16}, 0u, 16u * 4u, 17u},
+        {"blk.1.attn_k.bias", {16}, 0u, 16u * 4u, 18u},
+        {"blk.1.attn_v.bias", {16}, 0u, 16u * 4u, 19u},
+        {"output_norm.weight", {16}, 0u, 16u * 4u, 20u},
+        {"output.weight", {32, 2}, 1u, 32u * 2u * 2u, 21u},
+    };
+    write_bytes(source_path, build_synthetic_gguf(2u, 32u, specs, "qwen2"));
+
+    gpumesh::ModelManifest manifest;
+    std::string err;
+    CHECK(gpumesh::generate_gguf_manifest(source_path.string(), "qwen2-2l-test", manifest, err));
+    CHECK(err.empty());
+    CHECK(manifest.architecture == "qwen2");
+    CHECK(manifest.has_qkv_bias);
+
+    gpumesh::SyntheticGgufShardLoader loader;
+    std::string shard_path;
+    CHECK(loader.load_shard({"qwen2-2l-test", "1", 0u, 0u, gpumesh::StageRole::FIRST, ""},
+                            manifest, source_path.string(), out_dir.string(), shard_path, err));
+    CHECK(err.empty());
+    verify_shard(shard_path, manifest, "FIRST", 0u, 0u, false,
+                 {"token_embd.weight", "blk.0.attn_q.weight",
+                  "blk.0.attn_q.bias", "blk.0.attn_k.bias", "blk.0.attn_v.bias"},
+                 "qwen2", 8u);
+
+    CHECK(loader.load_shard({"qwen2-2l-test", "1", 1u, 1u, gpumesh::StageRole::LAST, ""},
+                            manifest, source_path.string(), out_dir.string(), shard_path, err));
+    CHECK(err.empty());
+    verify_shard(shard_path, manifest, "LAST", 1u, 1u, false,
+                 {"blk.1.attn_q.weight",
+                  "blk.1.attn_q.bias", "blk.1.attn_k.bias", "blk.1.attn_v.bias",
+                  "output_norm.weight", "output.weight"},
+                 "qwen2", 8u);
+}
+
+void test_gemma2_stretch_rejected() {
+    const auto tmp_dir =
+        std::filesystem::temp_directory_path() / "gpumesh_test_synthetic_gguf_loader_gemma2";
+    TempDirGuard guard(tmp_dir);
+    const auto source_path = tmp_dir / "gemma2_1l.gguf";
+    const auto out_dir = tmp_dir / "shards";
+    const std::vector<SyntheticTensorSpec> specs = {
+        {"token_embd.weight", {32, 2}, 1u, 32u * 2u * 2u, 31u},
+        {"blk.0.attn_q.weight", {32, 1}, 2u, 18u, 32u},
+        {"output_norm.weight", {16}, 0u, 16u * 4u, 33u},
+    };
+    write_bytes(source_path, build_synthetic_gguf(
+                               1u, 32u, specs, "gemma2",
+                               {{"gemma2.attention.sliding_window", 4096u}}));
+
+    gpumesh::ModelManifest manifest;
+    std::string err;
+    CHECK(gpumesh::generate_gguf_manifest(source_path.string(), "gemma2-1l-test", manifest, err));
+    CHECK(err.empty());
+    CHECK(manifest.architecture == "gemma2");
+    CHECK(manifest.sliding_window == 4096u);
+    CHECK(manifest.architecture_spec.has_value());
+    CHECK(manifest.architecture_spec->stretch_only);
+
+    gpumesh::SyntheticGgufShardLoader loader;
+    std::string shard_path;
+    err.clear();
+    CHECK(!loader.load_shard({"gemma2-1l-test", "1", 0u, 0u, gpumesh::StageRole::SINGLE, ""},
+                             manifest, source_path.string(), out_dir.string(), shard_path, err));
+    CHECK(!err.empty());
+    CHECK(shard_path.empty());
+}
+
 }  // namespace
 
 int main() {
     test_untied_four_layer_sharding();
     test_tied_last_shard_includes_token_embd();
     test_rope_freqs_included_in_all_stages();
+    test_mistral_sliding_window_sharding();
+    test_qwen2_qkv_bias_sharding();
+    test_gemma2_stretch_rejected();
 
     if (g_failures != 0) {
         std::cerr << g_failures << " test check(s) failed.\n";

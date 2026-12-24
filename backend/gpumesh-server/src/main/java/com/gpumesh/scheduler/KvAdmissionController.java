@@ -6,6 +6,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Optional;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -244,6 +245,45 @@ public final class KvAdmissionController {
         lock.lock();
         try {
             return reservedBytesLocked(nodeId);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Returns whether an explicit KV budget was configured for {@code nodeId}. */
+    public boolean hasNodeBudget(String nodeId) {
+        if (nodeId == null || nodeId.isBlank()) {
+            throw new IllegalArgumentException("nodeId must not be null or blank");
+        }
+        lock.lock();
+        try {
+            return nodeBudgets.containsKey(nodeId);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Returns the configured KV budget for {@code nodeId}, or {@code 0} when unset. */
+    public long nodeBudget(String nodeId) {
+        if (nodeId == null || nodeId.isBlank()) {
+            throw new IllegalArgumentException("nodeId must not be null or blank");
+        }
+        lock.lock();
+        try {
+            return nodeBudgets.getOrDefault(nodeId, 0L);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** Returns the current KV reservation held by {@code sessionId}, if any. */
+    public Optional<SessionReservation> reservation(String sessionId) {
+        if (sessionId == null || sessionId.isBlank()) {
+            throw new IllegalArgumentException("sessionId must not be null or blank");
+        }
+        lock.lock();
+        try {
+            return Optional.ofNullable(sessions.get(sessionId));
         } finally {
             lock.unlock();
         }
