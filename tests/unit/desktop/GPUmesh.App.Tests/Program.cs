@@ -22,12 +22,14 @@ var tests = new (string Name, Func<Task> Run)[]
     ("PromptWorkspaceViewModel_SubmittedPromptTracksSubmitAndPreservesOnCancel", TestPromptWorkspaceSubmittedPromptAsync),
     ("PromptWorkspaceViewModel_RefreshModelsPopulatesCatalogAndSelectsDefaultModel", TestPromptWorkspaceRefreshModelsAsync),
     ("PromptWorkspaceViewModel_PersistsLoadsSelectsAndDeletesChatHistory", TestPromptWorkspaceChatHistoryAsync),
+    ("ChatHistory_RenameNormalizesReordersAndIgnoresBlank", TestChatHistoryRenameEdgeCasesAsync),
     ("Adr013_NoTokenizationOrChatTemplateTypesInAppOrAgent", () => Task.Run(TestAdr013NoTokenizationInAppOrAgent)),
     ("ClusterMonitorViewModel_RefreshPopulatesWorkersAndTelemetry", TestClusterMonitorRefreshAsync),
     ("ClusterMonitorViewModel_RefreshPopulatesNodesAndClusterStatus", TestClusterMonitorNodesAndStatusAsync),
     ("ClusterMonitorViewModel_TopologyGpuCardsLinksAndDrainResume", TestClusterMonitorTopologyAndGpuAsync),
     ("ClusterMonitorViewModel_Handles404ForV2EndpointsGracefully", TestClusterMonitorHandlesNotFoundAsync),
     ("ClusterMonitorViewModel_TelemetryStreamStartsUpdatesAndStopsCleanly", TestClusterMonitorStreamAsync),
+    ("ClusterMonitorViewModel_StreamRestartsAndDisposeIsIdempotent", TestClusterMonitorStreamRestartAndDisposeAsync),
     ("SettingsViewModel_RoundTripsSettingsAndControlsLocalAgent", TestSettingsViewModelRoundTripAndAgentAsync),
     ("SettingsViewModel_SaveCommandValidatesCoordinatorUrl", () => Task.Run(TestSettingsViewModelSaveCommandUrlValidation)),
     ("SettingsViewModel_PersistsStaticRuntimeSettingsAndResetsDefaults", TestSettingsViewModelStaticRuntimeAndResetAsync)
@@ -763,6 +765,99 @@ static async Task TestClusterMonitorStreamAsync()
     Assert(vm.TelemetryEvents.Count >= 2, $"Expected >= 2 telemetry events, got {vm.TelemetryEvents.Count}");
     await vm.StopTelemetryStreamCommand.ExecuteAsync();
     Assert(!vm.IsTelemetryStreaming, "IsTelemetryStreaming should be false after stop");
+}
+
+static async Task TestChatHistoryRenameEdgeCasesAsync()
+{
+    var tempDir = Path.Combine(Path.GetTempPath(), $"gpumesh-app-rename-{Guid.NewGuid():N}");
+    try
+    {
+        var store = new JsonChatHistoryStore(tempDir);
+        var now = DateTimeOffset.UtcNow;
+        var older = new ChatThreadRecord(
+            "t-old", "Old", "llama", now.AddMinutes(-10), now.AddMinutes(-10),
+            [new ChatMessageRecord("user", "hi", now.AddMinutes(-10))]);
+        var newer = new ChatThreadRecord(
+            "t-new", "New", "llama", now.AddMinutes(-5), now.AddMinutes(-5), []);
+        await store.SaveThreadAsync(older);
+        await store.SaveThreadAsync(newer);
+
+        var coordinator = new FakeAppCoordinatorClient([]);
+        var vm = new PromptWorkspaceViewModel(coordinator, chatHistoryStore: store);
+        await vm.LoadConversationsCommand.ExecuteAsync();
+        AssertEqual(2, vm.Conversations.Count, "Two stored threads loaded");
+        AssertEqual("t-new", vm.Conversations[0].ThreadId, "Newest thread is first before rename");
+
+        vm.SelectConversation(vm.Conversations[1]);
+        await vm.RenameConversationAsync("t-old", "  Renamed\nTitle  ");
+        AssertEqual("t-old", vm.Conversations[0].ThreadId, "Renamed thread moves to the top");
+        AssertEqual("Renamed Title", vm.Conversations[0].Title, "Renamed title is single-line and trimmed");
+        AssertEqual("Renamed Title", vm.ActiveConversation?.Title, "Active conversation title updated");
+        AssertEqual("Renamed Title", (await store.LoadThreadAsync("t-old"))?.Title, "Normalized title persisted");
+
+        await vm.RenameConversationAsync("t-old", "\n \r");
+        AssertEqual("Renamed Title", vm.Conversations[0].Title, "Whitespace-only rename is ignored");
+        Assert(await store.RenameThreadAsync("missing-thread", "X") is null, "Rename missing thread returns null");
+
+        var traversalThrew = false;
+        try
+        {
+            await store.RenameThreadAsync("../escape", "X");
+        }
+        catch (ArgumentException)
+        {
+            traversalThrew = true;
+        }
+        Assert(traversalThrew, "Rename rejects path traversal thread IDs");
+    }
+    finally
+    {
+        if (Directory.Exists(tempDir))
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+}
+
+static async Task TestClusterMonitorStreamRestartAndDisposeAsync()
+{
+    var coordinator = new FakeAppCoordinatorClient([], []);
+    var calls = 0;
+
+    async IAsyncEnumerable<ClusterTelemetrySnapshot> OneShot(
+        [EnumeratorCancellation] CancellationToken ct = default)
+    {
+        calls++;
+        await Task.Yield();
+        yield return new ClusterTelemetrySnapshot(
+            DateTimeOffset.UtcNow, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, []);
+    }
+
+    var vm = new ClusterMonitorViewModel(coordinator, telemetryStreamProvider: OneShot);
+    await vm.StartTelemetryStreamCommand.ExecuteAsync();
+
+    var deadline = DateTime.UtcNow.AddSeconds(2);
+    while ((calls < 1 || vm.IsTelemetryStreaming || vm.TelemetryEvents.Count < 1) && DateTime.UtcNow < deadline)
+    {
+        await Task.Delay(10);
+    }
+
+    AssertEqual(1, calls, "One-shot stream provider called once");
+    Assert(!vm.IsTelemetryStreaming, "Natural stream completion clears IsTelemetryStreaming");
+    AssertEqual(1, vm.TelemetryEvents.Count, "First stream appended one snapshot");
+
+    await vm.StartTelemetryStreamCommand.ExecuteAsync();
+    deadline = DateTime.UtcNow.AddSeconds(2);
+    while ((calls < 2 || vm.TelemetryEvents.Count < 2) && DateTime.UtcNow < deadline)
+    {
+        await Task.Delay(10);
+    }
+
+    AssertEqual(2, calls, "Stream restarts after natural completion");
+    Assert(vm.TelemetryEvents.Count >= 2, "Restarted stream appends a new snapshot");
+
+    await vm.DisposeAsync();
+    await vm.DisposeAsync();
 }
 
 static async Task TestSettingsViewModelRoundTripAndAgentAsync()

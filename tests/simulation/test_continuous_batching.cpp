@@ -696,6 +696,98 @@ void test_single_worker_continuous_batching() {
     CHECK(node.batch_scheduler_stale_drops() == 0u);
 }
 
+void test_single_worker_kv_preemption() {
+    gpumesh::MockBackendConfig backend_cfg{};
+    backend_cfg.hidden_size = 32u;
+    backend_cfg.vocab_size = 32000u;
+    backend_cfg.prefill_latency_ms = 0u;
+    backend_cfg.decode_latency_ms = 0u;
+    backend_cfg.deterministic_seed = 314159ULL;
+
+    const gpumesh::SessionConfig session_cfg =
+        make_session_config(/*context_length=*/32u, /*max_tokens=*/3u, /*seed=*/1111ULL);
+
+    gpumesh::BatchSchedulerConfig sched_cfg{};
+    sched_cfg.n_batch = 32u;
+    sched_cfg.prefill_chunk_size = 4u;
+    sched_cfg.max_prefill_per_decode_batch = 8u;
+    sched_cfg.min_prefill_tokens_per_batch = 4u;
+    sched_cfg.max_batch_sequences = 4u;
+    sched_cfg.max_inflight_batches = 4u;
+    sched_cfg.pipeline_generation_id = 1u;
+    sched_cfg.kv_tokens_per_page = 16u;
+    sched_cfg.kv_page_bytes = 2048u;
+    sched_cfg.kv_total_pages = 4u;  // exactly two 32-token sessions
+
+    MultiSessionTracker tracker;
+    gpumesh::WorkerNodeConfig ncfg{};
+    ncfg.worker_id = "cb-kv-single";
+    ncfg.role = gpumesh::StageRole::SINGLE;
+    ncfg.shard = make_shard(gpumesh::StageRole::SINGLE, 0, 31);
+    ncfg.default_session_config = session_cfg;
+    ncfg.enable_continuous_batching = true;
+    ncfg.batch_scheduler = sched_cfg;
+    ncfg.on_token_event = [&tracker](uint64_t sid,
+                                     uint32_t pos,
+                                     int32_t tok,
+                                     bool is_final,
+                                     gpumesh::ExecutionStatus st) {
+        tracker.on_token(sid, pos, tok, is_final, st);
+    };
+    ncfg.on_session_finished = [&tracker](uint64_t sid,
+                                          gpumesh::ExecutionStatus st,
+                                          const std::string& err) {
+        tracker.on_finished(sid, st, err);
+    };
+
+    auto backend = std::make_shared<gpumesh::MockComputeBackend>(backend_cfg);
+    gpumesh::WorkerNode node(std::move(ncfg), backend);
+    CHECK(node.start());
+
+    constexpr auto kTimeout = std::chrono::milliseconds(8000);
+    const std::vector<int32_t> prompt_a = make_prompt(5u, 10);
+    const std::vector<int32_t> prompt_b = make_prompt(5u, 50);
+
+    CHECK(node.submit_batched_turn(7101ULL, prompt_a, session_cfg));
+    CHECK(tracker.wait_for_all_finished({7101ULL}, kTimeout));
+    CHECK(tracker.status_for(7101ULL) == gpumesh::ExecutionStatus::STOP_MAX_TOKENS);
+    std::vector<int32_t> baseline_a;
+    for (const auto& ev : tracker.tokens_for(7101ULL)) {
+        baseline_a.push_back(ev.token_id);
+    }
+    CHECK(baseline_a.size() == 3u);
+
+    CHECK(node.submit_batched_turn(7102ULL, prompt_b, session_cfg));
+    CHECK(tracker.wait_for_all_finished({7102ULL}, kTimeout));
+    CHECK(tracker.status_for(7102ULL) == gpumesh::ExecutionStatus::STOP_MAX_TOKENS);
+    CHECK(tracker.tokens_for(7101ULL).size() == 3u);
+
+    // KV budget is full of idle sessions. Resubmitting an evicted session ID
+    // must preempt (even when it picks the same idle victim) and finish cleanly.
+    CHECK(node.submit_batched_turn(7101ULL, prompt_a, session_cfg));
+    CHECK(tracker.wait_for_token_count(7101ULL, 6u, kTimeout));
+    CHECK(tracker.status_for(7101ULL) == gpumesh::ExecutionStatus::STOP_MAX_TOKENS);
+    CHECK(tracker.tokens_for(7101ULL).size() == 6u);
+    const auto second_run = tracker.tokens_for(7101ULL);
+    CHECK(second_run.size() == 6u);
+    if (second_run.size() == 6u) {
+        for (std::size_t i = 0; i < 3u; ++i) {
+            CHECK(second_run[3u + i].token_id == baseline_a[i]);
+        }
+    }
+
+    // A brand-new session also preempts an idle victim when the budget is full.
+    CHECK(node.submit_batched_turn(7105ULL, prompt_a, session_cfg));
+    CHECK(tracker.wait_for_all_finished({7105ULL}, kTimeout));
+    CHECK(tracker.status_for(7105ULL) == gpumesh::ExecutionStatus::STOP_MAX_TOKENS);
+    CHECK(tracker.tokens_for(7105ULL).size() == 3u);
+    // Preempted idle sessions already finished; they must not flip to ERROR.
+    CHECK(tracker.status_for(7102ULL) == gpumesh::ExecutionStatus::STOP_MAX_TOKENS);
+
+    node.stop();
+    CHECK(node.batch_scheduler_inflight_batches() == 0u);
+}
+
 } // namespace
 
 int main() {
@@ -722,6 +814,7 @@ int main() {
     test_fixed_seed_batched_vs_single_parity(pki);
     test_chunked_prefill_bounded_decode_latency(pki);
     test_single_worker_continuous_batching();
+    test_single_worker_kv_preemption();
 
     if (g_failures != 0) {
         std::cerr << "FAILED: " << g_failures << " check(s) failed.\n";

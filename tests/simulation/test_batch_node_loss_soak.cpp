@@ -498,6 +498,9 @@ int main() {
         CHECK(ring.first_tracker.wait_finished({kSessionA, kSessionB}, kTimeout));
         const auto failure_latency = std::chrono::steady_clock::now() - kill_time;
         CHECK(failure_latency < std::chrono::seconds(8));
+        // Stall handling must drop abandoned inflight batch credits so the
+        // scheduler is not permanently blocked by max_inflight_batches.
+        CHECK(ring.first->batch_scheduler_inflight_batches() == 0u);
 
         for (uint64_t sid : {kSessionA, kSessionB}) {
             CHECK(ring.first_tracker.status_for(sid) == gpumesh::ExecutionStatus::ERROR);

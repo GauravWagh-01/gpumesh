@@ -64,11 +64,16 @@ class BatchScheduler {
 public:
     explicit BatchScheduler(BatchSchedulerConfig config = {});
 
+    // When kv_exhausted is non-null, it is set to true only when the optional
+    // paged KV budget could not satisfy this turn. Other rejections (busy
+    // session, invalid prompt/context) leave it false so callers can preempt
+    // safely only for KV pressure.
     bool submit_turn(uint64_t session_id,
                      const std::vector<int32_t>& prompt_tokens,
                      const SessionConfig& config,
                      std::array<uint8_t, 16> turn_id = {},
-                     bool is_idle = false);
+                     bool is_idle = false,
+                     bool* kv_exhausted = nullptr);
 
     bool mark_session_idle(uint64_t session_id, bool idle);
 
@@ -82,12 +87,18 @@ public:
 
     bool on_credit(uint64_t batch_id, uint64_t generation_id);
 
+    // Cancels a session turn and releases its paged KV reservation.
     bool cancel_session(uint64_t session_id);
 
     void evict_session(uint64_t session_id);
 
+    // Drops inflight batch tracking after a ring reset/peer-loss stall so
+    // abandoned credits cannot permanently consume max_inflight_batches.
+    void reset_inflight_batches();
+
     bool preempt_for_kv_pressure(PreemptedSessionInfo& out_preempted);
 
+    // Generation bumps fence old work and release session KV reservations.
     void set_pipeline_generation(uint64_t generation_id);
 
     [[nodiscard]] uint64_t pipeline_generation_id() const noexcept;

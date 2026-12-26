@@ -23,25 +23,39 @@ bool BatchScheduler::submit_turn(uint64_t session_id,
                                  const std::vector<int32_t>& prompt_tokens,
                                  const SessionConfig& config,
                                  std::array<uint8_t, 16> turn_id,
-                                 bool is_idle) {
-    if (prompt_tokens.empty() || config.context_length == 0u) {
+                                 bool is_idle,
+                                 bool* kv_exhausted) {
+    if (kv_exhausted != nullptr) {
+        *kv_exhausted = false;
+    }
+    if (prompt_tokens.empty() || config.context_length == 0u ||
+        prompt_tokens.size() > static_cast<std::size_t>(config.context_length)) {
         return false;
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
     const auto existing = sessions_.find(session_id);
     if (existing != sessions_.end()) {
-        const SessionState& prev = existing->second;
+        SessionState& state = existing->second;
         const bool turn_active =
-            !prev.is_idle && !prev.turn_cancelled &&
-            (prev.prefill_offset < prev.prompt_tokens.size() ||
-             prev.decode_ready ||
-             prev.awaiting_token);
+            !state.is_idle && !state.turn_cancelled &&
+            (state.prefill_offset < state.prompt_tokens.size() ||
+             state.decode_ready ||
+             state.awaiting_token);
         if (turn_active) {
             return false;
         }
 
-        SessionState& state = existing->second;
+        // Reserve KV capacity before mutating the existing turn state so a
+        // failed resubmit leaves the idle session exactly as it was.
+        if (kv_allocator_ &&
+            !kv_allocator_->ensure_capacity(session_id, config.context_length)) {
+            if (kv_exhausted != nullptr) {
+                *kv_exhausted = true;
+            }
+            return false;
+        }
+
         state.turn_id = turn_id;
         state.config = config;
         state.prompt_tokens = prompt_tokens;
@@ -54,9 +68,6 @@ bool BatchScheduler::submit_turn(uint64_t session_id,
         state.turn_cancelled = false;
         state.started = false;
         state.needs_truncate = true;
-        if (kv_allocator_ && !kv_allocator_->ensure_capacity(session_id, config.context_length)) {
-            return false;
-        }
         state.submit_seq = ++sequence_counter_;
         state.last_activity_seq = state.submit_seq;
         state.committed_tokens.clear();
@@ -64,6 +75,9 @@ bool BatchScheduler::submit_turn(uint64_t session_id,
     }
 
     if (kv_allocator_ && !kv_allocator_->allocate_session(session_id, config.context_length)) {
+        if (kv_exhausted != nullptr) {
+            *kv_exhausted = true;
+        }
         return false;
     }
 
@@ -333,13 +347,11 @@ bool BatchScheduler::cancel_session(uint64_t session_id) {
     if (it == sessions_.end()) {
         return false;
     }
-    SessionState& s = it->second;
-    s.turn_cancelled = true;
-    s.decode_ready = false;
-    s.awaiting_token = false;
-    s.prefill_offset = s.prompt_tokens.size();
-    s.is_idle = true;
-    s.last_activity_seq = ++sequence_counter_;
+    sessions_.erase(it);
+    preemption_counts_.erase(session_id);
+    if (kv_allocator_) {
+        (void)kv_allocator_->evict_session(session_id);
+    }
     return true;
 }
 
@@ -350,6 +362,12 @@ void BatchScheduler::evict_session(uint64_t session_id) {
     if (kv_allocator_) {
         (void)kv_allocator_->evict_session(session_id);
     }
+}
+
+void BatchScheduler::reset_inflight_batches() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    inflight_batch_ids_.clear();
+    inflight_batches_atomic_.store(0u, std::memory_order_release);
 }
 
 bool BatchScheduler::preempt_for_kv_pressure(PreemptedSessionInfo& out_preempted) {
@@ -427,6 +445,15 @@ void BatchScheduler::set_pipeline_generation(uint64_t generation_id) {
     next_batch_id_ = 1u;
     inflight_batch_ids_.clear();
     inflight_batches_atomic_.store(0u, std::memory_order_release);
+    // Old-generation sessions can no longer complete; release their KV pages
+    // so replay under the new generation starts from a clean budget.
+    if (kv_allocator_) {
+        for (const auto& kv : sessions_) {
+            (void)kv_allocator_->evict_session(kv.first);
+        }
+    }
+    sessions_.clear();
+    preemption_counts_.clear();
 }
 
 uint64_t BatchScheduler::pipeline_generation_id() const noexcept {

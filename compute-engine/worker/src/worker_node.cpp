@@ -392,6 +392,19 @@ void WorkerNode::set_pipeline_generation(uint64_t generation_id) {
             batch_scheduler_->set_pipeline_generation(generation_id);
         }
     }
+    // Old-generation worker sessions cannot finish; notify them once and erase
+    // their state so KV and session maps do not stay occupied after the bump.
+    std::vector<std::shared_ptr<SessionState>> stale;
+    {
+        std::lock_guard<std::mutex> lock(sessions_mutex_);
+        stale.reserve(sessions_.size());
+        for (const auto& kv : sessions_) {
+            stale.push_back(kv.second);
+        }
+    }
+    for (const auto& state : stale) {
+        finish_session(state, ExecutionStatus::ERROR, "pipeline generation changed");
+    }
     scheduler_cv_.notify_all();
 }
 
@@ -632,10 +645,36 @@ bool WorkerNode::submit_batched_turn(uint64_t session_id,
     }
 
     bool submitted = false;
+    std::vector<uint64_t> preempted_ids;
     {
         std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
         if (batch_scheduler_) {
-            submitted = batch_scheduler_->submit_turn(session_id, prompt_tokens, config, turn_id);
+            bool kv_exhausted = false;
+            submitted = batch_scheduler_->submit_turn(
+                session_id, prompt_tokens, config, turn_id, false, &kv_exhausted);
+            // Admission failure under KV pressure: evict victims (idle LRU
+            // first) and retry until the budget fits or nothing is left.
+            while (!submitted && kv_exhausted) {
+                PreemptedSessionInfo preempted{};
+                if (!batch_scheduler_->preempt_for_kv_pressure(preempted)) {
+                    break;
+                }
+                if (preempted.session_id != session_id) {
+                    preempted_ids.push_back(preempted.session_id);
+                }
+                kv_exhausted = false;
+                submitted = batch_scheduler_->submit_turn(
+                    session_id, prompt_tokens, config, turn_id, false, &kv_exhausted);
+            }
+        }
+    }
+    for (uint64_t preempted_id : preempted_ids) {
+        auto preempted_state = get_or_create_session(
+            preempted_id, 0u, config_.default_session_config, false);
+        if (preempted_state) {
+            finish_session(preempted_state,
+                           ExecutionStatus::ERROR,
+                           "preempted for KV pressure");
         }
     }
     if (!submitted) {
@@ -741,6 +780,8 @@ void WorkerNode::scheduler_loop() {
                     for (uint64_t sid : stalled_ids) {
                         batch_scheduler_->evict_session(sid);
                     }
+                    // Abandoned ring batches will never return credits.
+                    batch_scheduler_->reset_inflight_batches();
                 }
             }
             {

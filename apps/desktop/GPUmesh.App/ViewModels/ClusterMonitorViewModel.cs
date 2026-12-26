@@ -37,6 +37,7 @@ public sealed class ClusterMonitorViewModel : ObservableObject, IAsyncDisposable
 
     private CancellationTokenSource? _streamCts;
     private Task? _streamTask;
+    private int _disposed;
     private bool _isTelemetryStreaming;
     private string _statusText = "Ready";
     private string _lastUpdatedText = "Never";
@@ -192,12 +193,22 @@ public sealed class ClusterMonitorViewModel : ObservableObject, IAsyncDisposable
 
     public async Task StartTelemetryStreamAsync()
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
         await _streamLifecycleLock.WaitAsync().ConfigureAwait(false);
         try
         {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
             if (_streamTask is { IsCompleted: false })
             {
                 return;
+            }
+
+            if (_streamTask is not null)
+            {
+                // Previous run ended by itself; release its token source before restart.
+                _streamCts?.Dispose();
+                _streamCts = null;
+                _streamTask = null;
             }
 
             var cts = new CancellationTokenSource();
@@ -261,6 +272,11 @@ public sealed class ClusterMonitorViewModel : ObservableObject, IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+
         await StopTelemetryStreamAsync().ConfigureAwait(false);
         _streamLifecycleLock.Dispose();
     }

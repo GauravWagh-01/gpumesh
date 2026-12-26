@@ -30,6 +30,11 @@ PagedKvAllocator::PagedKvAllocator(PagedKvConfig config) : config_(config) {
     if (config_.page_bytes == 0u) {
         config_.page_bytes = 1u;
     }
+    // Physical page IDs are uint32_t, so page 0..UINT32_MAX-1 is the hard cap.
+    const uint64_t max_page_ids = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max());
+    if (config_.total_pages > max_page_ids) {
+        config_.total_pages = max_page_ids;
+    }
     config_.low_watermark_ratio = clamp_ratio(config_.low_watermark_ratio, 0.70);
     config_.high_watermark_ratio = clamp_ratio(config_.high_watermark_ratio, 0.90);
     if (config_.low_watermark_ratio > config_.high_watermark_ratio) {
@@ -88,7 +93,9 @@ double PagedKvAllocator::fragmentation_pct_locked() const noexcept {
 
 void PagedKvAllocator::update_watermark_locked(bool was_high, bool was_low) {
     const double ratio = page_usage_ratio_locked();
-    const bool is_high = config_.total_pages > 0u && ratio >= config_.high_watermark_ratio;
+    // Zero usage is never "above high watermark", even when high watermark is 0.
+    const bool is_high = config_.total_pages > 0u && used_pages_ > 0u &&
+                         ratio >= config_.high_watermark_ratio;
     const bool is_low = config_.total_pages == 0u || ratio <= config_.low_watermark_ratio;
     if (!was_high && is_high) {
         ++high_watermark_crossings_;
@@ -134,7 +141,7 @@ bool PagedKvAllocator::allocate_session(uint64_t session_id, uint32_t tokens_nee
         ++used_pages_;
         ++total_allocations_;
     }
-    table.capacity_tokens = needed * config_.tokens_per_page;
+    table.capacity_tokens = static_cast<uint64_t>(needed) * config_.tokens_per_page;
 
     const uint64_t sid = session_id;
     sessions_.emplace(sid, std::move(table));
@@ -177,7 +184,7 @@ bool PagedKvAllocator::ensure_capacity(uint64_t session_id, uint32_t total_token
         added.push_back(page);
     }
     table.physical_pages.insert(table.physical_pages.end(), added.begin(), added.end());
-    table.capacity_tokens = needed * config_.tokens_per_page;
+    table.capacity_tokens = static_cast<uint64_t>(needed) * config_.tokens_per_page;
     used_pages_ += extra;
     total_allocations_ += extra;
     update_watermark_locked(was_high, was_low);
@@ -222,7 +229,8 @@ void PagedKvAllocator::set_watermarks(double low_watermark_ratio, double high_wa
         std::swap(config_.low_watermark_ratio, config_.high_watermark_ratio);
     }
     const double ratio = page_usage_ratio_locked();
-    was_above_high_ = config_.total_pages > 0u && ratio >= config_.high_watermark_ratio;
+    was_above_high_ = config_.total_pages > 0u && used_pages_ > 0u &&
+                      ratio >= config_.high_watermark_ratio;
     was_below_low_ = config_.total_pages == 0u || ratio <= config_.low_watermark_ratio;
 }
 
@@ -272,7 +280,7 @@ uint64_t PagedKvAllocator::page_bytes() const noexcept {
 
 bool PagedKvAllocator::above_high_watermark() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return config_.total_pages > 0u &&
+    return config_.total_pages > 0u && used_pages_ > 0u &&
            page_usage_ratio_locked() >= config_.high_watermark_ratio;
 }
 

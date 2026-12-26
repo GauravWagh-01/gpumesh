@@ -75,7 +75,7 @@ public:
 private:
     struct SessionTable {
         std::vector<uint32_t> physical_pages{};
-        uint32_t capacity_tokens = 0u;
+        uint64_t capacity_tokens = 0u;
     };
 
     uint32_t pages_needed_for_tokens_locked(uint32_t tokens) const noexcept;

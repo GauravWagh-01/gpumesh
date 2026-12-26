@@ -150,6 +150,12 @@ public sealed class JsonChatHistoryStore : IChatHistoryStore
     public async Task<ChatThreadRecord?> RenameThreadAsync(string threadId, string newTitle, CancellationToken ct = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(newTitle, nameof(newTitle));
+        var normalizedTitle = newTitle.Replace('\r', ' ').Replace('\n', ' ').Trim();
+        if (normalizedTitle.Length == 0)
+        {
+            throw new ArgumentException("Title must contain non-whitespace characters.", nameof(newTitle));
+        }
+
         var thread = await LoadThreadAsync(threadId, ct).ConfigureAwait(false);
         if (thread is null)
         {
@@ -158,7 +164,7 @@ public sealed class JsonChatHistoryStore : IChatHistoryStore
 
         var updated = thread with
         {
-            Title = newTitle.Trim(),
+            Title = normalizedTitle,
             UpdatedAtUtc = DateTimeOffset.UtcNow
         };
         await SaveThreadAsync(updated, ct).ConfigureAwait(false);

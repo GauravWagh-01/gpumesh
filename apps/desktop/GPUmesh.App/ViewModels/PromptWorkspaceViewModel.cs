@@ -443,14 +443,17 @@ public sealed class PromptWorkspaceViewModel : ObservableObject
 
             _dispatch(() =>
             {
-                for (var i = 0; i < Conversations.Count; i++)
+                // Rename updates UpdatedAtUtc, so the thread moves to the top of
+                // the newest-first conversation list.
+                for (var i = Conversations.Count - 1; i >= 0; i--)
                 {
                     if (string.Equals(Conversations[i].ThreadId, threadId, StringComparison.Ordinal))
                     {
-                        Conversations[i] = updated;
-                        break;
+                        Conversations.RemoveAt(i);
                     }
                 }
+
+                Conversations.Insert(0, updated);
 
                 if (ActiveConversation is not null &&
                     string.Equals(ActiveConversation.ThreadId, threadId, StringComparison.Ordinal))
