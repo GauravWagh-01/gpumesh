@@ -1,6 +1,6 @@
-# GPUmesh User Manual (v1.2-frozen)
+# GPUmesh User Manual (v2.1 Release Candidate)
 
-This guide explains how to build, test, run, and troubleshoot every component of **GPUmesh** on Windows (PowerShell).
+This guide explains how to build, test, run, and troubleshoot every component of **GPUmesh** on Windows (PowerShell; Linux/Git Bash notes where relevant). The frozen v1.2 core remains compatible; v2.1 adds continuous batching, paged KV, mTLS NodeControl, node enrollment, topology/GPU monitoring, and full-stack smoke tooling.
 
 ---
 
@@ -43,11 +43,11 @@ GPUmesh splits Large Language Model (LLM) inference across multiple GPUs/workers
 ### Repository Layout
 | Folder | Purpose |
 |---|---|
-| `compute-engine/` | C++20 pipeline runtime, P2P TCP transport, `peer_auth`, `TensorBufferPool`, `MockComputeBackend`, `LlamaCppBackend` |
-| `backend/gpumesh-server/` | Java 25 control plane (`JobOrchestrator`, `PipelineScheduler`, `TelemetryHub`, `CoordinatorHttpServer`, `ControlPlaneAuth`) + `native-tokenizer/` |
+| `compute-engine/` | C++20 pipeline runtime: `BatchScheduler`, `PagedKvAllocator`, GPMS v2/mTLS transport, `gpumesh-worker-daemon`, `MockComputeBackend`, `LlamaCppBackend` |
+| `backend/gpumesh-server/` | Java 25 control plane (`CoordinatorMain`, `CoordinatorHttpServer`, `MtlsNodeControlServer`, enrollment/CA, token commit, lifecycle, KV admission/placement) + `native-tokenizer/` |
 | `apps/desktop/GPUmesh.App.WinUI/` | Unpackaged WinUI 3 Windows desktop app (`GPUmesh.App.WinUI.exe`) |
 | `apps/desktop/GPUmesh.{App,Agent,Hardware,Network,Runtime,Security}/` | Portable `.NET 10` ViewModels, worker supervisor, hardware probe, HTTP/WS client, settings store, HMAC/token helpers |
-| `infrastructure/scripts/artifact_server.py` | HTTP/1.1 Range server for canonical GGUF + `manifest.json` |
+| `infrastructure/scripts/` | `artifact_server.py` (HTTP/mTLS Range server), `full_stack_mtls_smoke.py`, `run_v2_cluster.ps1/.sh`, firewall/validation scripts |
 | `infrastructure/database/schema.sql` | PostgreSQL DDL for all 13 entities |
 | `tests/` | Unit, integration, simulation, and performance benchmark suites |
 | `docs/` | Frozen architecture (`ARCHITECTURE_v1.2-frozen.md`), protocols, security runbook (`security/M6_REMOTE_WORKERS.md`), M7 notes |
@@ -75,8 +75,8 @@ dotnet build apps\desktop\GPUmesh.App.WinUI\GPUmesh.App.WinUI.csproj --no-restor
 > **Start the Coordinator first** (section 5E). The app needs it to submit prompts and show workers.
 
 ### Tabs in the App
-1. **Prompt Workspace** — Set `Model ID`, `Max Tokens`, `Temperature`, `Top P`, `Top K`, optional `Stop Sequences` (one per line), enter a **Raw Prompt**, and click **Submit Prompt** or **Cancel Session**.
-2. **Cluster Monitor** — Click **Refresh Workers** or start/stop the live **Telemetry Stream** to view workers, sessions, and cluster telemetry events.
+1. **Prompt Workspace** — Select a Coordinator model (catalog metadata shows architecture, layers, size, runtime mode, tied embeddings), set sampling/stop options, enter a **Raw Prompt**, submit or cancel, and manage persisted chat threads (select, rename, delete).
+2. **Cluster Monitor** — View cluster status, workers, sessions, live pipeline topology, per-node GPU cards (VRAM used/reserved/free, utilization, temperature, offloaded layers), link probes (RTT/loss), and **Drain**/**Resume** node actions. Use **Refresh** or start/stop the live **Telemetry Stream**.
 3. **Settings & Worker Agent** — Configure `Coordinator Base URL`, `Default Model ID`, default sampling settings, save/load settings, and start/stop the local **Worker Agent**.
 
 ### Settings File Location
@@ -100,11 +100,12 @@ cmake -S compute-engine -B compute-engine\build -G "MinGW Makefiles" -DGPUMESH_E
 # Build
 cmake --build compute-engine\build -j 4
 
-# Fast tests (10/10, < 1 second)
-ctest --test-dir compute-engine\build -E "gpumesh_test_llama_cpp_" --output-on-failure
+# Fast tests (25/25, ~30 s; includes batching, paged KV, soak, mTLS, benchmarks)
+ctest --test-dir compute-engine\build -E "gpumesh_test_llama_cpp_|gpumesh_test_win_uds" --output-on-failure
+.\compute-engine\build\gpumesh_test_win_uds.exe
 
-# Full suite including live Llama 3.2 1B inference & recovery (~7.5 min on CPU)
-ctest --test-dir compute-engine\build --output-on-failure
+# Live Llama 3.2 1B inference & recovery tests (~2-5 min on CPU)
+ctest --test-dir compute-engine\build -R "gpumesh_test_llama_cpp_" --output-on-failure
 ```
 
 ### B. Java 25 Control Plane (Zero External JARs)
@@ -122,19 +123,29 @@ $SRCS = Get-ChildItem "$ROOT\src\main\java","$ROOT\src\test\java" -Recurse -Filt
 & "$JDK\java.exe" -cp $OUT com.gpumesh.TokenizerControlPlaneTest
 & "$JDK\java.exe" -cp $OUT com.gpumesh.RemoteWorkerSecurityTest
 & "$JDK\java.exe" -cp $OUT com.gpumesh.SchedulerOptimizationTest
-
-# End-to-end mock chain & ADR-010 session recovery (starts CoordinatorMain + mock C++ workers)
 & "$JDK\java.exe" -cp $OUT com.gpumesh.EndToEndCoordinatorMockTest
 & "$JDK\java.exe" -cp $OUT com.gpumesh.SessionRecoveryControlPlaneTest
+& "$JDK\java.exe" -cp $OUT com.gpumesh.ClusterIdentityTest
+& "$JDK\java.exe" -cp $OUT com.gpumesh.TokenCommitLifecycleTest
+& "$JDK\java.exe" -cp $OUT com.gpumesh.V2InvariantSelfTest
+& "$JDK\java.exe" -cp $OUT com.gpumesh.V2ControlPlaneSelfTest
+& "$JDK\java.exe" -cp $OUT com.gpumesh.V2M2DrainAndProbeTest
+& "$JDK\java.exe" -cp $OUT com.gpumesh.V2PipelineLifecycleTest
+& "$JDK\java.exe" -cp $OUT com.gpumesh.MtlsNodeControlTest
+& "$JDK\java.exe" -cp $OUT com.gpumesh.V2M3PlacementAndKvTest
+& "$JDK\java.exe" -cp $OUT com.gpumesh.V2NegativeHardeningTest
 ```
+All **16** suites pass with Java 25 `-Xlint:all -Werror`.
 
 ### C. `.NET 10` Desktop Unit Tests
 ```powershell
 Set-Location "D:\GPU Project\GPUmesh"
-dotnet run --project tests\unit\desktop\GPUmesh.Contracts.Tests\GPUmesh.Contracts.Tests.csproj
-dotnet run --project tests\unit\desktop\GPUmesh.Modules.Tests\GPUmesh.Modules.Tests.csproj
-dotnet run --project tests\unit\desktop\GPUmesh.App.Tests\GPUmesh.App.Tests.csproj
+dotnet run --project tests\unit\desktop\GPUmesh.Contracts.Tests\GPUmesh.Contracts.Tests.csproj --no-restore --disable-build-servers -p:UseSharedCompilation=false
+dotnet run --project tests\unit\desktop\GPUmesh.Modules.Tests\GPUmesh.Modules.Tests.csproj --no-restore --disable-build-servers -p:UseSharedCompilation=false
+dotnet run --project tests\unit\desktop\GPUmesh.App.Tests\GPUmesh.App.Tests.csproj --no-restore --disable-build-servers -p:UseSharedCompilation=false
+dotnet build apps\desktop\GPUmesh.App.WinUI\GPUmesh.App.WinUI.csproj --no-restore --disable-build-servers -p:UseSharedCompilation=false -c Release -p:Platform=x64
 ```
+Verified: Contracts **19/19**, Modules **17/17**, App **19/19**, WinUI Release `win-x64` **0 warnings, 0 errors**.
 
 ### D. Python Integration & Spec Checks
 ```powershell
@@ -165,7 +176,7 @@ python infrastructure\scripts\artifact_server.py `
   --auth-token "replace-with-strong-token" `
   --manifest-hmac-key "replace-with-hmac-secret"
 ```
-All CLI flags: `--root` (required), `--host` (default `127.0.0.1`), `--port` (default `8080`), `--quiet`, `--auth-token`, `--manifest-hmac-key`.
+All CLI flags: `--root` (required), `--host` (default `127.0.0.1`), `--port` (default `8080`), `--quiet`, `--auth-token`, `--manifest-hmac-key`. mTLS flags: `--tls-cert`, `--tls-key`, `--tls-ca`, `--require-spiffe-prefix`, `--revoked-serial` (repeatable). With mTLS enabled, node client certificates are verified against the cluster CA and optional SPIFFE URI prefix, and Range fetches return `206` without a bearer token.
 
 ### B. Native `llama.cpp` Tokenizer Sidecar
 Build once:
@@ -200,8 +211,10 @@ For a full 4-worker ring, run `python infrastructure\scripts\run_4worker_sim.py`
 ### D. Running Performance Benchmarks
 ```powershell
 python tests\performance\run_benchmarks.py --include-specs --out benchmark_report.json
+.\compute-engine\build\gpumesh_bench_pipeline.exe
+.\compute-engine\build\gpumesh_bench_mtls.exe
 ```
-Prints a Markdown table with `TOKEN_ID` round-trip latency (`p50/p95/p99`), 64 KiB `ACTIVATION_DATA` throughput (baseline vs tuned scatter-gather), and `TensorBufferPool` hit rate.
+`run_benchmarks.py` prints `TOKEN_ID` latency (`p50/p95/p99`), 64 KiB `ACTIVATION_DATA` throughput (baseline vs tuned scatter-gather), and `TensorBufferPool` hit rate. `gpumesh_bench_mtls` reports TLS 1.3 PING/PONG RTT and GPMS v2 `ACTIVATIONS` throughput (`4 KiB`, `64 KiB`, `1 MiB`). Current local numbers are recorded in `docs/architecture/V2_FREEZE_REPORT.md` and `M7_OPTIMIZATION_NOTES.md`.
 
 ### E. Coordinator Server (End-to-End: App → Coordinator → C++ Workers → App)
 
@@ -220,7 +233,7 @@ $SRCS = Get-ChildItem "backend\gpumesh-server\src\main\java","backend\gpumesh-se
 & "C:\Program Files\Java\jdk-25.0.5.1\bin\java.exe" -cp $OUT com.gpumesh.CoordinatorMain --mode llama --workers 4 --port 8080
 ```
 
-Key options: `--mode mock|llama`, `--workers N` (number of pipeline stages), `--total-layers N` (default 4 mock, 16 llama), `--threads N` (llama workers, default 4), `--model <gguf>`, `--sidecar <exe>`, `--bearer-token <token>`, `--manifest-key <key>`.
+Key options: `--mode mock|llama`, `--workers N` (number of pipeline stages), `--total-layers N` (default 4 mock, 16 llama), `--threads N` (llama workers, default 4), `--model <gguf>`, `--sidecar <exe>`, `--bearer-token <token>`, `--manifest-key <key>`, and `--mtls-port <port>` (starts `MtlsNodeControlServer` with the shared cluster CA/enrollment service).
 
 Then start the WinUI app (section 3) or submit a job with `curl.exe`:
 
@@ -238,6 +251,38 @@ How it works:
 - Each worker prints `TOKEN session=.. pos=.. token=.. final=.. status=..` lines on stdout. The Coordinator detokenizes them through the sidecar, enforces `stopSequences`, and streams UTF-8 chunks.
 - Cancel (`POST /api/v1/sessions/{id}/cancel`) stops the worker processes.
 - In `--mode llama`, workers need `compute-engine/build/gpumesh_llama_worker.exe` (built with `-DGPUMESH_ENABLE_LLAMA_CPP=ON`); each worker loads only its own layer range from a temporary synthetic shard directory.
+
+### F. Full-Stack mTLS Cluster (Coordinator + Artifact mTLS + Enrolled Daemons)
+
+Automated smoke test:
+```powershell
+Set-Location "D:\GPU Project\GPUmesh"
+python infrastructure\scripts\full_stack_mtls_smoke.py
+```
+It starts `CoordinatorMain --mode mock --mtls-port <port>`, mints single-use enrollment tokens, enrolls 4 `gpumesh-worker-daemon` workers with CA pin, runs 4 `gpumesh_mock_worker` processes, and checks mTLS heartbeats, 2-turn inference, SSE `Last-Event-ID` replay, node drain/resume, certificate rotation, and an mTLS Range artifact fetch.
+
+Persistent cluster launch scripts:
+```powershell
+.\infrastructure\scripts\run_v2_cluster.ps1 -ArtifactRoot "D:\GPU Project\GPUmesh\models\test-models" -Workers 4 -HttpPort 8080 -MtlsPort 8443 -ArtifactPort 8444
+```
+```bash
+./infrastructure/scripts/run_v2_cluster.sh --artifact-root ./models/test-models --workers 4 --http-port 8080 --mtls-port 8443 --artifact-port 8444
+```
+Flags: `--artifact-root` (required), `--workers` (default 4), `--http-port` (8080), `--mtls-port` (8443), `--artifact-port` (8444), `--total-layers` (4), `--mode mock|llama`, `--mock-worker`, `--daemon`, `--build-dir`, `--classes-dir` (PowerShell equivalents: `-ArtifactRoot`, `-Workers`, `-HttpPort`, `-MtlsPort`, `-ArtifactPort`, `-TotalLayers`, `-Mode`, `-MockWorker`, `-Daemon`, `-BuildDir`, `-ClassesDir`). Press Ctrl+C to stop everything; logs stay in the printed run directory.
+
+Manual daemon enrollment and run:
+```powershell
+# Mint a single-use token via POST /api/v1/nodes/enrollment-tokens, then:
+.\compute-engine\build\gpumesh-worker-daemon.exe enroll `
+  --coordinator 127.0.0.1:8080 --token <token> --ca-pin <ca-sha256> `
+  --node-name worker-1 --platform windows-x86_64 --identity-dir .\identity_worker1
+# Use the enrolled nodeId printed by enroll as --node-name for run:
+.\compute-engine\build\gpumesh-worker-daemon.exe run `
+  --socket-path C:\Temp\gm1.sock --worker-exe .\compute-engine\build\gpumesh_mock_worker.exe `
+  --identity-dir .\identity_worker1 --coordinator-mtls 127.0.0.1:8443 `
+  --ca-pin <ca-sha256> --node-name <enrolled-node-id>
+```
+On Windows, keep the AF_UNIX socket path short (under ~100 characters). `enroll` supports `--tls` for HTTPS enrollment; `run` connects to `--coordinator-mtls` over TLS 1.3 mTLS with the enrolled client certificate.
 
 ---
 
@@ -271,6 +316,7 @@ How it works:
   ```
   (Uses pinned Spring Boot `3.5.16`, gRPC `1.86.0`, Protobuf `4.37.0`, and Flyway `V1__init_schema.sql`. Environment variables: `GPUMESH_SERVER_PORT=8080`, `GPUMESH_GRPC_PORT=9090`, `GPUMESH_DB_URL`, `GPUMESH_DB_USER`, `GPUMESH_DB_PASSWORD`.)
 - **Two-PC LAN Testing:** Follow `docs/security/M6_REMOTE_WORKERS.md` for default ports (`8080`, `8081`, `5000–5004`), Private-profile Windows Firewall rules, bearer tokens, manifest HMACs, and mutual P2P HMAC secrets.
+- **Offline fallbacks completed locally:** Target 4B (full-stack mTLS smoke harness + cluster launch scripts) and Target 5B (negative security tests + §22.1 benchmark refresh) are implemented and verified without Spring Boot/PostgreSQL, a second PC, or GPU hardware. The remaining external gates are tracked in `PROGRESS.md` and `docs/architecture/V2_FREEZE_REPORT.md`.
 
 ---
 

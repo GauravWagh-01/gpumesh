@@ -1,6 +1,6 @@
 # GPUmesh Development Progress (v1.2-frozen)
 
-**Current Milestone:** v1.2-frozen Core Complete (`a6f700f`, `6e23612`); Ready for **v2.1 Freeze Checklist (§22.1) & `v2-M1`** (`docs/architecture/ARCHITECTURE_v2.1.md`)
+**Current Milestone:** **v2.1 Release Candidate (`v2.1-rc1`)** — local 4-stack implementation complete and verified (C++20, Java 25, .NET 10/WinUI, Python); remaining external gates are hardware/online-only (Spring Boot + PostgreSQL, 2-PC LAN, CUDA/Vulkan GPU, external Mistral/Qwen2 GGUF parity)
 **Repository:** `D:/GPU Project/GPUmesh` (`https://github.com/GauravWagh-01/gpumesh`, branch `main`)
 **Schedule:** `CRON_TZ=Asia/Kolkata 0 6,11,16,21 * * *`
 
@@ -85,6 +85,24 @@
 - [x] **v2-M4 — Continuous Batching & Desktop v2 (Complete):** `llama_batch_ext_get_embeddings` / `llama_batch_ext_get_logits` patch (`0002-gpumesh-m4-batch-outputs.patch`), `FIRST`-owned `BatchScheduler` (chunked prefill, decode priority, anti-starvation, credit flow control, generation fencing, preemption), `MockComputeBackend`/`LlamaCppBackend` multi-sequence `run_batch`, `WorkerNode` `GPMS` v2 `entry_count >= 1` batched ring, `PagedKvAllocator` + paged KV budget in `BatchScheduler`, Desktop v2 live topology/GPU cards/link probes + drain/resume + chat rename/delete + model metadata, and node-loss soak test (`test_paged_kv`, `test_batch_scheduler`, `test_continuous_batching`, `test_batch_node_loss_soak`, live Llama 3.2 1B batched parity)
 
 ## Latest Run Log
+### 2026-12-26 — Target 6: Final 4-Stack Verification, Documentation Sync & `v2.1-rc1` Readiness
+- **C++20 (`-Wall -Wextra -Wpedantic`, 0 warnings)**:
+  - Full `cmake --build compute-engine/build -j 4` built all **28** targets cleanly.
+  - Fast CTest (`-E "gpumesh_test_llama_cpp_|gpumesh_test_win_uds"`): **25/25 PASSED** (`30.12s`), including `gpumesh_test_paged_kv`, `gpumesh_test_batch_node_loss_soak`, `gpumesh_test_continuous_batching`, `gpumesh_test_wire_v2`, `gpumesh_test_mtls_transport`, `gpumesh_test_mtls_ring_v2`, `gpumesh_bench_pipeline`, `gpumesh_bench_mtls`.
+  - `gpumesh_test_win_uds.exe`: **PASS** (Windows AF_UNIX UDS + launch token + bidirectional IPC).
+  - Live `llama.cpp` CTest (`-R "gpumesh_test_llama_cpp_"`): **2/2 PASSED** (`gpumesh_test_llama_cpp_live` `187.15s`, `gpumesh_test_llama_cpp_recovery` `323.55s`; total `510.71s`).
+- **Java 25 (`-Xlint:all -Werror`, 0 warnings)**:
+  - Clean compile of all main + test sources; **16/16 suites, 100/100 tests PASSED**: ControlPlane `14`, HttpControlPlane `9`, Tokenizer `3`, RemoteWorkerSecurity `7`, SchedulerOptimization `7` (`122438 plans/sec`), EndToEndCoordinatorMock `3`, SessionRecovery `5`, ClusterIdentity `5`, TokenCommitLifecycle `5`, V2Invariant `5`, V2ControlPlane `8`, V2M2DrainAndProbe `5`, V2PipelineLifecycle `5`, MtlsNodeControl `8`, V2M3PlacementAndKv `8`, V2NegativeHardening `3`.
+- **.NET 10 (`TreatWarningsAsErrors`) & WinUI 3**:
+  - `GPUmesh.Contracts.Tests` **19/19**, `GPUmesh.Modules.Tests` **17/17**, `GPUmesh.App.Tests` **19/19 PASSED** (**55/55**).
+  - `GPUmesh.App.WinUI` Release `win-x64` build: **0 warnings, 0 errors**.
+- **Python & Full-Stack mTLS**:
+  - `validate_specs.py` **5/5**, `test_artifact_range_cache.py` **7/7**, `test_artifact_auth.py` **12/12 PASS**.
+  - `full_stack_mtls_smoke.py` **PASS**: CoordinatorMain + mTLS NodeControl + mTLS artifact server + 4 enrolled daemons + 2 inference turns + SSE replay + drain/resume/rotate + mTLS Range fetch.
+- **Documentation Sync**:
+  - Updated `README.md`, `docs/USER_MANUAL.md`, `PROGRESS.md`, `docs/architecture/V2_FREEZE_REPORT.md`, and `docs/architecture/M7_OPTIMIZATION_NOTES.md` with v2.1 build/run commands, daemon enrollment/mTLS flags, cluster scripts, UI features, exact test counts, and refreshed benchmarks.
+- **Release Readiness:** Local `v2.1-rc1` candidate on `main`; remaining gates need external hardware/services only.
+
 ### 2026-12-26 — Target 5B: Security/Fuzz Negative Tests & §22.1 Benchmark Refresh (Offline Day 5 Fallback)
 - **C++20 Negative Tests (`test_wire_v2.cpp`, `test_mtls_transport.cpp`)**:
   - Expanded `gpumesh_test_wire_v2` with malformed GPMS v2 coverage: truncated header/frame, bad magic/version/header_len/frame_type/entry_len/dtype/phase, entry-table out of bounds, payload out of bounds, plus existing oversized `body_len`, unaligned offsets, overlapping entries, and token payload length checks.
