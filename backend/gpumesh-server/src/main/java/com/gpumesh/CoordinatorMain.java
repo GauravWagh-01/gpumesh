@@ -3,8 +3,12 @@ package com.gpumesh;
 import com.gpumesh.api.CoordinatorHttpServer;
 import com.gpumesh.control.JobOrchestrator;
 import com.gpumesh.control.LocalWorkerPipeline;
+import com.gpumesh.control.MtlsNodeControlServer;
+import com.gpumesh.control.TokenCommitManager;
 import com.gpumesh.model.DomainTypes.SamplingConfig;
+import com.gpumesh.security.ClusterCertificateAuthority;
 import com.gpumesh.security.ControlPlaneAuth.AuthConfig;
+import com.gpumesh.security.NodeEnrollmentService;
 import com.gpumesh.tokenizer.ByteTokenizerService;
 import com.gpumesh.tokenizer.SidecarTokenizerService;
 import com.gpumesh.tokenizer.TokenizerService;
@@ -55,6 +59,7 @@ public final class CoordinatorMain {
         Path llamaWorkerPath = Path.of(DEFAULT_LLAMA_WORKER);
         String bearerToken = System.getenv("GPUMESH_BEARER_TOKEN");
         String manifestKey = System.getenv("GPUMESH_MANIFEST_KEY");
+        int mtlsPort = -1;
         boolean help = false;
     }
 
@@ -146,9 +151,42 @@ public final class CoordinatorMain {
         orchestrator.setDispatcher(pipeline);
 
         AuthConfig authConfig = new AuthConfig(options.bearerToken, options.manifestKey);
+        ClusterCertificateAuthority clusterCa =
+                ClusterCertificateAuthority.createSelfSigned("gpumesh-ca");
+        String clusterId = "gpumesh-local";
+        NodeEnrollmentService enrollmentService = new NodeEnrollmentService(
+                clusterCa, clusterId, options.host + ":" + options.port);
+        TokenCommitManager tokenCommitManager = new TokenCommitManager(
+                (_, _) -> {},
+                (_, _, _, _, _) -> {});
         CoordinatorHttpServer server = new CoordinatorHttpServer(
-                orchestrator, options.host, options.port, authConfig);
+                orchestrator,
+                options.host,
+                options.port,
+                authConfig,
+                null,
+                null,
+                clusterCa,
+                enrollmentService,
+                tokenCommitManager);
         server.start();
+
+        MtlsNodeControlServer mtlsServer = null;
+        if (options.mtlsPort >= 0) {
+            mtlsServer = new MtlsNodeControlServer(
+                    options.host,
+                    options.mtlsPort,
+                    clusterCa,
+                    enrollmentService,
+                    server.nodeManager(),
+                    server.pipelineLifecycleManager(),
+                    server.tokenCommitManager(),
+                    orchestrator,
+                    clusterId);
+            mtlsServer.start();
+            server.setMtlsNodeControlServer(mtlsServer);
+        }
+        final MtlsNodeControlServer mtlsForHook = mtlsServer;
 
         Path shardRootForHook = shardRoot;
         Thread shutdownHook = new Thread(() -> {
@@ -156,6 +194,9 @@ public final class CoordinatorMain {
                 pipeline.close();
             } catch (RuntimeException ignored) {
                 // Best-effort shutdown.
+            }
+            if (mtlsForHook != null) {
+                mtlsForHook.close();
             }
             server.stop();
             tokenizer.close();
@@ -183,6 +224,10 @@ public final class CoordinatorMain {
         System.out.println("  Worker:    " + workerExecutable);
         System.out.println("  Auth:      " + (authConfig.isBearerAuthEnabled()
                 ? "bearer token enabled" : "disabled (local open mode)"));
+        if (mtlsServer != null) {
+            System.out.println("  mTLS:      " + options.host + ":" + mtlsServer.boundPort());
+            System.out.println("  CA pin:    " + clusterCa.caFingerprintSha256());
+        }
         System.out.flush();
 
         new CountDownLatch(1).await();
@@ -213,11 +258,15 @@ public final class CoordinatorMain {
                 case "--llama-worker" -> options.llamaWorkerPath = Path.of(value(args, ++i, flag));
                 case "--bearer-token" -> options.bearerToken = value(args, ++i, flag);
                 case "--manifest-key" -> options.manifestKey = value(args, ++i, flag);
+                case "--mtls-port" -> options.mtlsPort = parseInt(value(args, ++i, flag), flag);
                 default -> throw new IllegalArgumentException("Unknown option: " + flag);
             }
         }
         if (options.port < 0 || options.port > 65535) {
             throw new IllegalArgumentException("--port must be in [0, 65535]");
+        }
+        if (options.mtlsPort < -1 || options.mtlsPort > 65535) {
+            throw new IllegalArgumentException("--mtls-port must be in [0, 65535]");
         }
         if (options.workers <= 0) {
             throw new IllegalArgumentException("--workers must be > 0");
@@ -267,6 +316,7 @@ public final class CoordinatorMain {
                 "  --llama-worker <path>    gpumesh_llama_worker executable",
                 "  --bearer-token <token>   Require Authorization: Bearer on /api/v1/*",
                 "  --manifest-key <key>     Enable HMAC manifest signing",
+                "  --mtls-port <port>       Start mTLS node control server on port (0 picks a free port)",
                 "  --help                   Show this help",
                 "",
                 "Environment: GPUMESH_BEARER_TOKEN, GPUMESH_MANIFEST_KEY"));
