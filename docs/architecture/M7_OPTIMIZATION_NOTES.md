@@ -97,6 +97,23 @@ python tests/performance/run_benchmarks.py `
 
 The `--out <json_path>` report captures `timestamp_utc`, host `platform` metadata (`system`, `release`, `machine`, `processor`, `python_version`), `raw_records`, flattened `metrics`, and optional `spec_validation` status (`validate_specs.py`) for longitudinal regression tracking.
 
+### 4.3 2026-12-26 Refresh (v2.1 RC — Target 5B)
+
+Measured locally on Windows (loopback; MSYS2 UCRT64 `g++ 15.2.0`, JDK `25.0.5.1`):
+
+| Benchmark | Result |
+| --- | --- |
+| `gpumesh_bench_pipeline` `TOKEN_ID` ping-pong (500 iters) | `p50=42.40 us`, `p95=56.12 us`, `p99=62.51 us`, `mean=44.36 us` |
+| `gpumesh_bench_pipeline` `ACTIVATION_DATA` 64 KiB (200 frames) | baseline `1287.96 MB/s`, tuned `1864.55 MB/s`, `1.45x`, pool hit rate `99.50%` |
+| `gpumesh_bench_pipeline` total elapsed | `58.75 ms` |
+| `gpumesh_bench_mtls` PING/PONG RTT (200 iters) | `min=54.80 us`, `p50=60.10 us`, `p99=119.83 us`, `max=235.90 us` |
+| `gpumesh_bench_mtls` `ACTIVATIONS` 4 KiB | `99.48 MB/s`, `p50=45.90 us`, `p99=90.96 us` |
+| `gpumesh_bench_mtls` `ACTIVATIONS` 64 KiB | `539.27 MB/s`, `p50=118.20 us`, `p99=201.97 us` |
+| `gpumesh_bench_mtls` `ACTIVATIONS` 1 MiB (50 iters) | `611.72 MB/s`, `p50=1564.25 us`, `p99=2068.92 us` |
+| `SchedulerOptimizationTest` micro-benchmark (5,000 plans x 8 workers) | `40.84`–`46.32 ms` (`107934`–`122438 plans/sec`) |
+
+The mTLS 1 MiB result (~`612 MB/s`) remains above the 1 Gbit/s LAN wire rate (~`119 MB/s`), so TLS protocol overhead is not the bottleneck on loopback; physical LAN/Wi-Fi validation remains an external hardware gate. Negative security tests in the same refresh cover malformed GPMS v2 frames, expired/revoked/rogue certificates, wrong SPIFFE identity, token replay/expiry/rate-limit lockout, duplicate/conflicting token acks, malformed `Last-Event-ID`, and stale generation fencing.
+
 ---
 
 ## 5. Future Hardware-Specific Tuning Checklist

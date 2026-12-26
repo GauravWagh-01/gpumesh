@@ -338,6 +338,119 @@ void test_validation_rejections() {
         CHECK(!gpumesh::encode_frame_v2(hdr, {e}, std::vector<uint8_t>(8u, 0u), out_bytes, err));
         CHECK(err == gpumesh::ValidationErrorV2::INVALID_PAYLOAD_LENGTH);
     }
+
+    // 5) Truncated header (< 64 bytes) and truncated frame body
+    {
+        gpumesh::FrameHeaderV2 hdr{};
+        hdr.frame_type = gpumesh::FrameTypeV2::PING;
+        std::array<uint8_t, gpumesh::kWireV2HeaderSize> raw{};
+        gpumesh::encode_header_v2(hdr, raw);
+        gpumesh::FrameHeaderV2 out{};
+        CHECK(!gpumesh::decode_header_v2(raw.data(), gpumesh::kWireV2HeaderSize - 1u, out, err));
+        CHECK(err == gpumesh::ValidationErrorV2::BUFFER_TOO_SHORT);
+        CHECK(!gpumesh::decode_header_v2(nullptr, gpumesh::kWireV2HeaderSize, out, err));
+        CHECK(err == gpumesh::ValidationErrorV2::BUFFER_TOO_SHORT);
+
+        gpumesh::FrameHeaderV2 frame_hdr{};
+        frame_hdr.frame_type = gpumesh::FrameTypeV2::ACTIVATIONS;
+        frame_hdr.dtype = gpumesh::WireDtypeV2::F32;
+        frame_hdr.entry_count = 1u;
+        frame_hdr.body_len = gpumesh::kWireV2EntrySize;
+        gpumesh::encode_header_v2(frame_hdr, raw);
+        gpumesh::FrameV2 decoded{};
+        CHECK(!gpumesh::decode_frame_v2(raw.data(), raw.size(), decoded, err));
+        CHECK(err == gpumesh::ValidationErrorV2::BUFFER_TOO_SHORT);
+    }
+
+    // 6) Header validation: bad magic, version, header_len, frame_type, entry_len, dtype
+    {
+        gpumesh::FrameHeaderV2 hdr{};
+        hdr.frame_type = gpumesh::FrameTypeV2::ACTIVATIONS;
+        std::array<uint8_t, gpumesh::kWireV2HeaderSize> raw{};
+        gpumesh::FrameHeaderV2 out{};
+
+        hdr.magic = 0xDEADBEEFu;
+        gpumesh::encode_header_v2(hdr, raw);
+        CHECK(!gpumesh::decode_header_v2(raw.data(), raw.size(), out, err));
+        CHECK(err == gpumesh::ValidationErrorV2::INVALID_MAGIC);
+
+        hdr.magic = gpumesh::kWireV2Magic;
+        hdr.version = 3u;
+        gpumesh::encode_header_v2(hdr, raw);
+        CHECK(!gpumesh::decode_header_v2(raw.data(), raw.size(), out, err));
+        CHECK(err == gpumesh::ValidationErrorV2::UNSUPPORTED_VERSION);
+
+        hdr.version = gpumesh::kWireV2Version;
+        hdr.header_len = 32u;
+        gpumesh::encode_header_v2(hdr, raw);
+        CHECK(!gpumesh::decode_header_v2(raw.data(), raw.size(), out, err));
+        CHECK(err == gpumesh::ValidationErrorV2::INVALID_HEADER_LEN);
+
+        hdr.header_len = static_cast<uint16_t>(gpumesh::kWireV2HeaderSize);
+        hdr.frame_type = static_cast<gpumesh::FrameTypeV2>(99u);
+        gpumesh::encode_header_v2(hdr, raw);
+        CHECK(!gpumesh::decode_header_v2(raw.data(), raw.size(), out, err));
+        CHECK(err == gpumesh::ValidationErrorV2::INVALID_FRAME_TYPE);
+
+        hdr.frame_type = gpumesh::FrameTypeV2::ACTIVATIONS;
+        hdr.entry_len = 32u;
+        gpumesh::encode_header_v2(hdr, raw);
+        CHECK(!gpumesh::decode_header_v2(raw.data(), raw.size(), out, err));
+        CHECK(err == gpumesh::ValidationErrorV2::INVALID_ENTRY_LEN);
+
+        hdr.entry_len = static_cast<uint16_t>(gpumesh::kWireV2EntrySize);
+        hdr.entry_count = 2u;
+        hdr.body_len = gpumesh::kWireV2EntrySize; // too small for 2-entry table
+        gpumesh::encode_header_v2(hdr, raw);
+        CHECK(!gpumesh::decode_header_v2(raw.data(), raw.size(), out, err));
+        CHECK(err == gpumesh::ValidationErrorV2::ENTRY_TABLE_OUT_OF_BOUNDS);
+
+        hdr.entry_count = 0u;
+        hdr.body_len = 0u;
+        hdr.dtype = static_cast<gpumesh::WireDtypeV2>(99u);
+        gpumesh::encode_header_v2(hdr, raw);
+        CHECK(!gpumesh::decode_header_v2(raw.data(), raw.size(), out, err));
+        CHECK(err == gpumesh::ValidationErrorV2::INVALID_DTYPE);
+    }
+
+    // 7) Entry phase and payload bounds validation
+    {
+        gpumesh::FrameHeaderV2 hdr{};
+        hdr.frame_type = gpumesh::FrameTypeV2::ACTIVATIONS;
+        hdr.dtype = gpumesh::WireDtypeV2::F32;
+        hdr.entry_count = 1u;
+        hdr.body_len = 128u;
+
+        gpumesh::BatchEntryV2 bad_phase{};
+        bad_phase.token_count = 1u;
+        bad_phase.phase = static_cast<gpumesh::BatchPhaseV2>(99u);
+        bad_phase.payload_offset = 0u;
+        bad_phase.payload_len = 64u;
+
+        std::vector<uint8_t> raw(gpumesh::kWireV2HeaderSize + hdr.body_len, 0u);
+        std::array<uint8_t, gpumesh::kWireV2HeaderSize> raw_hdr{};
+        std::array<uint8_t, gpumesh::kWireV2EntrySize> raw_ent{};
+        gpumesh::encode_header_v2(hdr, raw_hdr);
+        gpumesh::encode_entry_v2(bad_phase, raw_ent);
+        std::copy(raw_hdr.begin(), raw_hdr.end(), raw.begin());
+        std::copy(raw_ent.begin(), raw_ent.end(), raw.begin() + gpumesh::kWireV2HeaderSize);
+
+        gpumesh::FrameV2 out{};
+        CHECK(!gpumesh::decode_frame_v2(raw.data(), raw.size(), out, err));
+        CHECK(err == gpumesh::ValidationErrorV2::INVALID_PHASE);
+
+        gpumesh::BatchEntryV2 bad_bounds{};
+        bad_bounds.token_count = 1u;
+        bad_bounds.phase = gpumesh::BatchPhaseV2::DECODE;
+        bad_bounds.payload_offset = 64u;
+        bad_bounds.payload_len = 128u; // exceeds 64-byte payload region
+        gpumesh::encode_entry_v2(bad_bounds, raw_ent);
+        raw.assign(gpumesh::kWireV2HeaderSize + hdr.body_len, 0u);
+        std::copy(raw_hdr.begin(), raw_hdr.end(), raw.begin());
+        std::copy(raw_ent.begin(), raw_ent.end(), raw.begin() + gpumesh::kWireV2HeaderSize);
+        CHECK(!gpumesh::decode_frame_v2(raw.data(), raw.size(), out, err));
+        CHECK(err == gpumesh::ValidationErrorV2::PAYLOAD_OUT_OF_BOUNDS);
+    }
 }
 
 void test_detect_gpms_version() {

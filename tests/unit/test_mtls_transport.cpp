@@ -164,14 +164,16 @@ CertBundle create_leaf_cert(const std::filesystem::path& dir,
                             const std::string& cn,
                             const std::string& spiffe_id,
                             long serial,
-                            const CertBundle& ca) {
+                            const CertBundle& ca,
+                            long not_before_offset = -60,
+                            long not_after_offset = 86400) {
     CertBundle out;
     out.key = generate_ec_key();
     out.cert.reset(X509_new());
     X509_set_version(out.cert.get(), 2);
     ASN1_INTEGER_set(X509_get_serialNumber(out.cert.get()), serial);
-    X509_gmtime_adj(X509_getm_notBefore(out.cert.get()), -60);
-    X509_gmtime_adj(X509_getm_notAfter(out.cert.get()), 86400);
+    X509_gmtime_adj(X509_getm_notBefore(out.cert.get()), not_before_offset);
+    X509_gmtime_adj(X509_getm_notAfter(out.cert.get()), not_after_offset);
     X509_set_pubkey(out.cert.get(), out.key.get());
 
     X509_NAME* subj = X509_get_subject_name(out.cert.get());
@@ -459,6 +461,32 @@ int main() {
         cli.node_key_pem_path = pki.rogue_node.key_path;
 
         test_handshake_rejection(srv, cli, "rogue CA certificate");
+    }
+
+    // g) Expired peer certificate (valid signature and SPIFFE SAN, expired validity)
+    {
+        const CertBundle expired_node = create_leaf_cert(
+            temp_dir,
+            "node_expired",
+            "node-expired",
+            "spiffe://gpumesh/nodes/node-expired",
+            0x1003,
+            pki.cluster_ca,
+            -7200,
+            -3600);
+
+        gpumesh::net::MtlsConfig srv{};
+        srv.ca_cert_pem_path = pki.cluster_ca.cert_path;
+        srv.node_cert_pem_path = pki.node_a.cert_path;
+        srv.node_key_pem_path = pki.node_a.key_path;
+        srv.expected_peer_spiffe_id = "spiffe://gpumesh/nodes/node-expired";
+
+        gpumesh::net::MtlsConfig cli{};
+        cli.ca_cert_pem_path = pki.cluster_ca.cert_path;
+        cli.node_cert_pem_path = expired_node.cert_path;
+        cli.node_key_pem_path = expired_node.key_path;
+
+        test_handshake_rejection(srv, cli, "expired peer certificate");
     }
 
     if (g_failures != 0) {

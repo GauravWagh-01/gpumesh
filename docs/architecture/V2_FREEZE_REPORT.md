@@ -1,6 +1,6 @@
 # GPUmesh v2.1 Freeze Verification & Benchmark Report
 
-**Date:** 2026-12-23  
+**Date:** 2026-12-23 (benchmark & hardening refresh 2026-12-26)  
 **Scope:** Verification of all 5 items in [ARCHITECTURE_v2.1.md §22.1](file:///D:/GPU%20Project/GPUmesh/docs/architecture/ARCHITECTURE_v2.1.md#L1053-L1060) before freezing the v2.1 architecture.
 
 ---
@@ -92,21 +92,36 @@ Inspected [pom.xml](file:///D:/GPU%20Project/GPUmesh/backend/gpumesh-server/pom.
 
 ## 4. Live Baseline Benchmarks & v2.1 Numeric Targets
 
-### 4.1 Measured Baseline (`python tests/performance/run_benchmarks.py --include-specs`)
+### 4.1 Measured Baseline (2026-12-26 refresh; `gpumesh_bench_pipeline.exe`)
 
 Executed from `D:\GPU Project\GPUmesh` (`gpumesh_bench_pipeline.exe`):
 
 | Metric | Measured Value | Unit |
 | --- | ---: | --- |
-| `TOKEN_ID` Round-Trip p50 | `42.8` | us |
-| `TOKEN_ID` Round-Trip p95 | `66.8` | us |
-| `TOKEN_ID` Round-Trip p99 | `85.5` | us |
-| `TOKEN_ID` Round-Trip Mean (500 iters) | `46.01` | us |
-| `ACTIVATION_DATA` Baseline/Naive (64 KiB, 200 frames) | `1694.31` | MB/s |
-| `ACTIVATION_DATA` Tuned / Scatter-Gather (64 KiB, 200 frames) | `1940.57` | MB/s (`1.15x`) |
+| `TOKEN_ID` Round-Trip p50 | `42.40` | us |
+| `TOKEN_ID` Round-Trip p95 | `56.12` | us |
+| `TOKEN_ID` Round-Trip p99 | `62.51` | us |
+| `TOKEN_ID` Round-Trip Mean (500 iters) | `44.36` | us |
+| `ACTIVATION_DATA` Baseline/Naive (64 KiB, 200 frames) | `1287.96` | MB/s |
+| `ACTIVATION_DATA` Tuned / Scatter-Gather (64 KiB, 200 frames) | `1864.55` | MB/s (`1.45x`) |
 | `TensorBufferPool` Hit Rate | `99.5` | % (`398` hits, `2` misses, `2` allocs, `0` evictions) |
-| Total Benchmark Elapsed | `81.51` | ms |
-| Frozen Spec Validator (`--include-specs`) | `ALL CHECKS PASSED` | 5/5 checks |
+| Total Benchmark Elapsed | `58.75` | ms |
+| Frozen Spec Validator (`python infrastructure/scripts/validate_specs.py`) | `ALL CHECKS PASSED` | 5/5 checks |
+
+### 4.1b GPMS v2 mTLS Benchmark (`gpumesh_bench_mtls.exe`, TLS 1.3 ECDSA P-256, loopback)
+
+| Metric | Measured Value | Unit |
+| --- | ---: | --- |
+| PING/PONG RTT p50 / p99 (200 iters) | `60.10` / `119.83` | us |
+| GPMS v2 `ACTIVATIONS` 4 KiB p50 / p99 | `45.90` / `90.96` | us |
+| GPMS v2 `ACTIVATIONS` 4 KiB throughput | `99.48` | MB/s |
+| GPMS v2 `ACTIVATIONS` 64 KiB p50 / p99 | `118.20` / `201.97` | us |
+| GPMS v2 `ACTIVATIONS` 64 KiB throughput | `539.27` | MB/s |
+| GPMS v2 `ACTIVATIONS` 1 MiB p50 / p99 | `1564.25` / `2068.92` | us |
+| GPMS v2 `ACTIVATIONS` 1 MiB throughput | `611.72` | MB/s |
+| Java `SchedulerOptimizationTest` micro-benchmark | `107934`–`122438` | plans/sec |
+
+Security negative tests refreshed in the same pass: `gpumesh_test_wire_v2` (truncated header/frame, bad magic/version/header_len/frame_type/entry_len/dtype/phase, entry-table bounds, payload bounds, overlapping/unaligned payloads), `gpumesh_test_mtls_transport` (expired peer certificate, revoked serial, wrong SPIFFE ID/SAN, rogue CA), and `V2NegativeHardeningTest` (enrollment token replay/expiry/rate-limit lockout and cooldown, `TokenCommitManager` stale generation/duplicate mismatch/malformed reconnect, `PipelineLifecycleManager` commandId idempotency and generation fencing).
 
 ### 4.2 v2.1 Numeric Performance Targets (§10.3 `T_step` + Baseline)
 
@@ -118,7 +133,7 @@ The targets below bound **data-plane transport & control-plane overhead** direct
 
 | Profile | TTFT Target (512-tok prompt, 2-stage) | Inter-Token Latency (ITL, decode) | Recovery Time (§15.3/§15.4) |
 | --- | --- | --- | --- |
-| **Single-Machine** (loopback / UDS, `1940.57 MB/s`, `p95_rtt = 66.8 us`) | **≤ 250 ms** (wire hop ~2.1 ms for 4 MiB) | **≤ 15 ms/tok** (wire hop + return ~0.07 ms) | **≤ 10 s** (local process restart + 512-tok replay) |
+| **Single-Machine** (loopback / UDS, `1864.55 MB/s`, `p95_rtt = 56.12 us`; mTLS 1 MiB `611.72 MB/s`) | **≤ 250 ms** (wire hop ~2.1 ms for 4 MiB, ~6.5 ms over mTLS) | **≤ 15 ms/tok** (wire hop + return ~0.07 ms) | **≤ 10 s** (local process restart + 512-tok replay) |
 | **1 Gbit/s LAN** (`p95_rtt ≤ 2 ms`, ~34 ms/hop @ 4 MiB) | **≤ 400 ms** (wire hop ~35 ms) | **≤ 25 ms/tok** (wire + return ~2.1 ms) | **≤ 15 s** (6 s `UNHEALTHY` §15.3 + rebuild + replay) |
 | **200 Mbit/s Wi-Fi** (`p95_rtt ≤ 10 ms`, ~168 ms/hop @ 4 MiB) | **≤ 800 ms** (wire hop ~173 ms) | **≤ 45 ms/tok** (wire + return ~10.3 ms) | **≤ 20 s** (6 s `UNHEALTHY` §15.3 + rebuild + replay) |
 
@@ -126,7 +141,7 @@ The targets below bound **data-plane transport & control-plane overhead** direct
 
 ## 5. Remaining External Gates Before Freeze Sign-Off
 
-1. **GPMS v2 + mTLS TLS-write benchmark (v2-M2):** Measure `SSL_write` segmented-write overhead over 1 Gbit/s LAN and 200 Mbit/s Wi-Fi (§12.3, §22.1 #4) to confirm TLS does not exceed the wire budgets above.
+1. **GPMS v2 + mTLS TLS-write benchmark (v2-M2):** Loopback mTLS baseline captured via `gpumesh_bench_mtls` (§4.1b); measure `SSL_write` segmented-write overhead over physical 1 Gbit/s LAN and 200 Mbit/s Wi-Fi (§12.3, §22.1 #4) to confirm TLS does not exceed the wire budgets above.
 2. **Windows AF_UNIX gRPC verification (§22.1 #3):** Test `grpc-netty-shaded:1.86.0` Unix domain sockets on target Windows versions.
 3. **`llama_batch_ext` output getter check (v2-M4):** Verify `llama_get_logits_ith` / `llama_get_embeddings_ith` compatibility with `llama_process` given the `TODO` at `llama.h:1122`.
 4. **End-to-end GPU `ms_per_layer_i` profiling:** Populate stage compute terms in §10.3 on target CUDA/Vulkan hardware to validate E2E TTFT and ITL against the targets in §4.2.
