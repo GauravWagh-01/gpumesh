@@ -20,6 +20,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("JsonFileSettingsStore_MissingFile_ReturnsDefaults", TestSettingsMissingFileDefaults),
     ("JsonFileSettingsStore_AtomicSave_LeavesNoTmpFiles", TestSettingsAtomicNoTmp),
     ("JsonChatHistoryStore_RoundTripSortAndDelete", TestChatHistoryStoreRoundTripSortAndDelete),
+    ("JsonChatHistoryStore_RenamePersistsAndRejectsTraversal", TestChatHistoryStoreRename),
     ("ArtifactIntegrity_FipsAbcVector_MatchesExpected", () => Task.Run(TestArtifactIntegrityFipsVector)),
     ("ArtifactIntegrity_Verify_CaseInsensitiveAndRejectsTamperAndBadHex", () => Task.Run(TestArtifactIntegrityVerifyCases)),
     ("HmacManifestVerifier_ValidTamperedAndWrongKey", () => Task.Run(TestHmacManifestVerifier)),
@@ -367,6 +368,45 @@ static async Task TestChatHistoryStoreRoundTripSortAndDelete()
             await AssertThrowsArgumentAsync(() => store.DeleteThreadAsync(badId), $"DeleteThreadAsync({badId})");
             await AssertThrowsArgumentAsync(() => store.SaveThreadAsync(newer with { ThreadId = badId }), $"SaveThreadAsync({badId})");
         }
+    }
+    finally
+    {
+        if (Directory.Exists(tempDir))
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
+}
+
+static async Task TestChatHistoryStoreRename()
+{
+    var tempDir = Path.Combine(Path.GetTempPath(), $"gpumesh-chat-rename-{Guid.NewGuid():N}");
+    try
+    {
+        var store = new JsonChatHistoryStore(tempDir);
+        var t0 = new DateTimeOffset(2026, 12, 26, 8, 0, 0, TimeSpan.Zero);
+        var thread = new ChatThreadRecord(
+            ThreadId: "thread-rename",
+            Title: "Original Title",
+            ModelId: "llama-3.2-3b",
+            CreatedAtUtc: t0,
+            UpdatedAtUtc: t0,
+            Messages: [new ChatMessageRecord("user", "hi", t0)]);
+        await store.SaveThreadAsync(thread);
+
+        var renamed = await store.RenameThreadAsync("thread-rename", "  New Title  ");
+        Assert(renamed is not null, "RenameThreadAsync returns updated thread");
+        AssertEqual("New Title", renamed!.Title, "RenameThreadAsync trims and updates title");
+        Assert(renamed.UpdatedAtUtc >= t0, "RenameThreadAsync advances UpdatedAtUtc");
+        AssertEqual("New Title", (await store.LoadThreadAsync("thread-rename"))?.Title, "Renamed title persisted");
+
+        Assert(await store.RenameThreadAsync("missing-thread", "New Title") is null, "Renaming missing thread returns null");
+
+        foreach (var badId in new[] { "../escape", "..\\escape", "sub/thread", "..", " " })
+        {
+            await AssertThrowsArgumentAsync(() => store.RenameThreadAsync(badId, "New Title"), $"RenameThreadAsync({badId})");
+        }
+        await AssertThrowsArgumentAsync(() => store.RenameThreadAsync("thread-rename", "  "), "RenameThreadAsync(blank title)");
     }
     finally
     {

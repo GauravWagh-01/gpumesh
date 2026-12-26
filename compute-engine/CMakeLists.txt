@@ -30,6 +30,7 @@ find_package(Threads REQUIRED)
 # Continuous batching scheduler (v2-M4, FIRST-owned)
 add_library(gpumesh_execution STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/src/batch_scheduler.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/core/src/paged_kv_allocator.cpp"
 )
 target_link_libraries(gpumesh_execution PUBLIC gpumesh_core)
 target_compile_features(gpumesh_execution PUBLIC cxx_std_20)
@@ -379,6 +380,13 @@ if(GPUMESH_BUILD_TESTS)
     gpumesh_apply_warnings(gpumesh_test_batch_scheduler)
     add_test(NAME gpumesh_test_batch_scheduler COMMAND gpumesh_test_batch_scheduler)
 
+    add_executable(gpumesh_test_paged_kv
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_paged_kv.cpp"
+    )
+    target_link_libraries(gpumesh_test_paged_kv PRIVATE gpumesh_execution Threads::Threads)
+    gpumesh_apply_warnings(gpumesh_test_paged_kv)
+    add_test(NAME gpumesh_test_paged_kv COMMAND gpumesh_test_paged_kv)
+
     add_executable(gpumesh_test_four_worker_sim
         "${CMAKE_CURRENT_SOURCE_DIR}/../tests/simulation/test_four_worker_sim.cpp"
     )
@@ -417,6 +425,19 @@ if(GPUMESH_BUILD_TESTS)
     )
     gpumesh_apply_warnings(gpumesh_test_continuous_batching)
     add_test(NAME gpumesh_test_continuous_batching COMMAND gpumesh_test_continuous_batching)
+
+    add_executable(gpumesh_test_batch_node_loss_soak
+        "${CMAKE_CURRENT_SOURCE_DIR}/../tests/simulation/test_batch_node_loss_soak.cpp"
+    )
+    target_link_libraries(gpumesh_test_batch_node_loss_soak
+        PRIVATE
+            gpumesh_worker_lib
+            gpumesh_mock_backend
+            gpumesh_transport
+            Threads::Threads
+    )
+    gpumesh_apply_warnings(gpumesh_test_batch_node_loss_soak)
+    add_test(NAME gpumesh_test_batch_node_loss_soak COMMAND gpumesh_test_batch_node_loss_soak)
 
     add_executable(gpumesh_test_gguf_manifest
         "${CMAKE_CURRENT_SOURCE_DIR}/../tests/unit/test_gguf_manifest.cpp"

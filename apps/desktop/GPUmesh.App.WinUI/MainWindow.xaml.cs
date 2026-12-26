@@ -493,6 +493,41 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         }
     }
 
+    private async void OnRenameConversationClicked(object sender, RoutedEventArgs e)
+    {
+        if (sender is not FrameworkElement { Tag: string threadId })
+        {
+            return;
+        }
+
+        var thread = PromptViewModel.Conversations.FirstOrDefault(t => t.ThreadId == threadId);
+        if (thread is null)
+        {
+            return;
+        }
+
+        var titleBox = new TextBox
+        {
+            Text = thread.Title,
+            PlaceholderText = "Chat title",
+            SelectionStart = thread.Title.Length
+        };
+        var dialog = new ContentDialog
+        {
+            Title = "Rename chat",
+            Content = titleBox,
+            PrimaryButtonText = "Rename",
+            CloseButtonText = "Cancel",
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = RootSplitView.XamlRoot
+        };
+        var result = await dialog.ShowAsync();
+        if (result == ContentDialogResult.Primary && !string.IsNullOrWhiteSpace(titleBox.Text))
+        {
+            await PromptViewModel.RenameConversationAsync(threadId, titleBox.Text);
+        }
+    }
+
     private void OnDeleteConversationClicked(object sender, RoutedEventArgs e)
     {
         if (sender is FrameworkElement { Tag: string threadId })

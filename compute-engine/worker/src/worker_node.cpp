@@ -687,12 +687,24 @@ std::size_t WorkerNode::batch_scheduler_inflight_batches() const noexcept {
 }
 
 void WorkerNode::scheduler_loop() {
+    const uint32_t peer_timeout_ms =
+        config_.peer_loss_timeout_ms > 0u
+            ? config_.peer_loss_timeout_ms
+            : std::max<uint32_t>(5000u, config_.socket_timeout_ms * 4u);
+    const auto steady_now_ms = []() -> int64_t {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    };
+    last_ring_activity_ms_.store(steady_now_ms(), std::memory_order_release);
+
     while (running_.load(std::memory_order_acquire)) {
         ScheduledBatch batch{};
         bool has_batch = false;
+        bool peer_stalled = false;
         {
             std::unique_lock<std::mutex> lock(batch_scheduler_mutex_);
-            scheduler_cv_.wait(lock, [this, &batch, &has_batch]() {
+            auto ready = [this, &batch, &has_batch]() {
                 if (!running_.load(std::memory_order_acquire)) {
                     return true;
                 }
@@ -701,15 +713,62 @@ void WorkerNode::scheduler_loop() {
                 }
                 has_batch = batch_scheduler_->next_batch(batch);
                 return has_batch;
-            });
+            };
+            if (!scheduler_cv_.wait_for(lock, std::chrono::milliseconds(100), ready)) {
+                if (running_.load(std::memory_order_acquire) &&
+                    config_.enable_continuous_batching &&
+                    config_.role == StageRole::FIRST &&
+                    batch_scheduler_ &&
+                    batch_scheduler_->inflight_batches() > 0u) {
+                    const int64_t last_activity =
+                        last_ring_activity_ms_.load(std::memory_order_acquire);
+                    if (steady_now_ms() - last_activity >= static_cast<int64_t>(peer_timeout_ms)) {
+                        peer_stalled = true;
+                    }
+                }
+            }
         }
 
         if (!running_.load(std::memory_order_acquire)) {
             break;
         }
+        if (peer_stalled) {
+            std::vector<uint64_t> stalled_ids;
+            {
+                std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
+                if (batch_scheduler_) {
+                    stalled_ids = batch_scheduler_->active_session_ids();
+                    for (uint64_t sid : stalled_ids) {
+                        batch_scheduler_->evict_session(sid);
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lock(next_hop_mutex_);
+                if (next_hop_mtls_socket_) {
+                    next_hop_mtls_socket_->close();
+                    next_hop_mtls_socket_.reset();
+                }
+                next_hop_mtls_ctx_.reset();
+                next_hop_link_seq_ = 1u;
+            }
+            for (uint64_t sid : stalled_ids) {
+                auto state = get_or_create_session(
+                    sid, 0u, config_.default_session_config, false);
+                if (state) {
+                    finish_session(state,
+                                   ExecutionStatus::ERROR,
+                                   "next hop unresponsive");
+                }
+            }
+            last_ring_activity_ms_.store(steady_now_ms(), std::memory_order_release);
+            scheduler_cv_.notify_all();
+            continue;
+        }
         if (!has_batch || batch.entries.empty()) {
             continue;
         }
+        last_ring_activity_ms_.store(steady_now_ms(), std::memory_order_release);
 
         BatchExecutionRequest batch_req{};
         batch_req.batch_id = batch.batch_id;
@@ -1294,6 +1353,11 @@ bool WorkerNode::dispatch_mtls_frame(const FrameHeaderV2& header,
 
         case FrameTypeV2::CREDIT: {
             if (config_.enable_continuous_batching && config_.role == StageRole::FIRST) {
+                last_ring_activity_ms_.store(
+                    std::chrono::duration_cast<std::chrono::milliseconds>(
+                        std::chrono::steady_clock::now().time_since_epoch())
+                        .count(),
+                    std::memory_order_release);
                 {
                     std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
                     if (batch_scheduler_) {
@@ -1693,6 +1757,11 @@ bool WorkerNode::handle_mtls_tokens_batch(const FrameHeaderV2& header,
     }
 
     if (config_.role == StageRole::FIRST) {
+        last_ring_activity_ms_.store(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count(),
+            std::memory_order_release);
         for (const auto& pt : parsed) {
             auto state = get_or_create_session(
                 pt.session_id, pt.sequence_id, config_.default_session_config, false);
@@ -1715,6 +1784,11 @@ bool WorkerNode::handle_mtls_tokens_batch(const FrameHeaderV2& header,
 
 bool WorkerNode::handle_mtls_decode_complete_batch(const FrameHeaderV2& header,
                                                    const std::vector<net::FrameEntryV2>& entries) {
+    last_ring_activity_ms_.store(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count(),
+        std::memory_order_release);
     if (!config_.enable_continuous_batching) {
         for (const net::FrameEntryV2& entry : entries) {
             const uint64_t session_id = decode_uuid_to_u64(entry.session_id);

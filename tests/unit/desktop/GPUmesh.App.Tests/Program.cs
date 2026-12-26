@@ -25,6 +25,7 @@ var tests = new (string Name, Func<Task> Run)[]
     ("Adr013_NoTokenizationOrChatTemplateTypesInAppOrAgent", () => Task.Run(TestAdr013NoTokenizationInAppOrAgent)),
     ("ClusterMonitorViewModel_RefreshPopulatesWorkersAndTelemetry", TestClusterMonitorRefreshAsync),
     ("ClusterMonitorViewModel_RefreshPopulatesNodesAndClusterStatus", TestClusterMonitorNodesAndStatusAsync),
+    ("ClusterMonitorViewModel_TopologyGpuCardsLinksAndDrainResume", TestClusterMonitorTopologyAndGpuAsync),
     ("ClusterMonitorViewModel_Handles404ForV2EndpointsGracefully", TestClusterMonitorHandlesNotFoundAsync),
     ("ClusterMonitorViewModel_TelemetryStreamStartsUpdatesAndStopsCleanly", TestClusterMonitorStreamAsync),
     ("SettingsViewModel_RoundTripsSettingsAndControlsLocalAgent", TestSettingsViewModelRoundTripAndAgentAsync),
@@ -394,12 +395,20 @@ static async Task TestPromptWorkspaceRefreshModelsAsync()
     AssertEqual(2, vm.AvailableModels.Count, "AvailableModels count after refresh");
     AssertEqual("llama-3.2-3b", vm.ModelId, "ModelId updated from default to first catalog model");
     AssertEqual("llama-3.2-3b", vm.SelectedModel?.ModelId, "SelectedModel matches first catalog model");
+    Assert(vm.SelectedModelDetails.Contains("llama", StringComparison.Ordinal), "SelectedModelDetails shows architecture");
+    Assert(vm.SelectedModelDetails.Contains("28 layers", StringComparison.Ordinal), "SelectedModelDetails shows layers");
+    Assert(vm.SelectedModelDetails.Contains("GB", StringComparison.Ordinal), "SelectedModelDetails shows size");
+    Assert(vm.SelectedModelDetails.Contains("distributed", StringComparison.Ordinal), "SelectedModelDetails shows runtime mode");
+    Assert(vm.SelectedModelDetails.Contains("tied embeddings: yes", StringComparison.Ordinal), "SelectedModelDetails shows tied embeddings");
 
     // Verify custom ModelId is preserved when not "default"
     vm.ModelId = "qwen2.5-7b";
     await vm.RefreshModelsCommand.ExecuteAsync();
     AssertEqual("qwen2.5-7b", vm.ModelId, "Non-default ModelId preserved after refresh");
     AssertEqual("qwen2.5-7b", vm.SelectedModel?.ModelId, "SelectedModel synced to non-default ModelId");
+    Assert(vm.SelectedModelDetails.Contains("qwen2", StringComparison.Ordinal), "SelectedModelDetails updates for qwen2");
+    Assert(vm.SelectedModelDetails.Contains("single", StringComparison.Ordinal), "SelectedModelDetails updates runtime mode");
+    Assert(vm.SelectedModelDetails.Contains("tied embeddings: no", StringComparison.Ordinal), "SelectedModelDetails updates tied embeddings");
 
     // Verify exception handling when Coordinator is offline
     var failingVm = new PromptWorkspaceViewModel(new ThrowingModelsCoordinatorClient());
@@ -459,6 +468,13 @@ static async Task TestPromptWorkspaceChatHistoryAsync()
         AssertEqual("llama-3.2-3b", reloadedVm.ModelId, "SelectConversation restores ModelId");
         AssertEqual("Hello from GPUmesh!", reloadedVm.StreamedResponse, "SelectConversation restores StreamedResponse");
         AssertEqual("Say hello", reloadedVm.SubmittedPrompt, "SelectConversation restores SubmittedPrompt");
+
+        await reloadedVm.RenameConversationAsync(savedThreadId, "Renamed Chat");
+        AssertEqual("Renamed Chat", reloadedVm.ActiveConversation?.Title, "RenameConversationAsync updates ActiveConversation title");
+        AssertEqual("Renamed Chat", reloadedVm.Conversations[0].Title, "RenameConversationAsync updates Conversations title");
+        AssertEqual("Renamed Chat", (await store.LoadThreadAsync(savedThreadId))?.Title, "RenameConversationAsync persists new title");
+        await reloadedVm.RenameConversationAsync(savedThreadId, "   ");
+        AssertEqual("Renamed Chat", reloadedVm.ActiveConversation?.Title, "Blank rename is ignored");
 
         await reloadedVm.DeleteConversationAsync(savedThreadId);
         AssertEqual(0, reloadedVm.Conversations.Count, "DeleteConversationAsync removes thread from Conversations");
@@ -618,6 +634,85 @@ static async Task TestClusterMonitorNodesAndStatusAsync()
     AssertEqual("HEALTHY", vm.ClusterStatus?.Health, "ClusterStatus Health");
     AssertEqual(2, vm.ClusterStatus?.TotalNodes, "ClusterStatus TotalNodes");
     Assert(vm.StatusText.Contains("2 node(s) (1 ready)", StringComparison.Ordinal), $"Expected v2 node counts in StatusText, got '{vm.StatusText}'");
+}
+
+static async Task TestClusterMonitorTopologyAndGpuAsync()
+{
+    var now = DateTimeOffset.UtcNow;
+    var nodes = new[]
+    {
+        new ClusterNodeDto(
+            NodeId: "node-1", Name: "alpha", NodeName: "alpha", Platform: "windows-x86_64",
+            State: NodeStateV2.Ready, TransientState: "NONE", Schedulable: true,
+            Revoked: false, CertificateRevoked: false, Quarantined: false,
+            EnrolledAtUtc: now.AddHours(-1), StateChangedAtUtc: now.AddMinutes(-30),
+            LastHeartbeatUtc: now, LastHeartbeatSeq: 10, ConsecutiveGoodHeartbeats: 10,
+            Capabilities: new NodeCapabilitiesDto("Windows 11", "x86_64", 16, 64_000_000_000, 48_000_000_000,
+                "RTX 4090", "NVIDIA", "cuda", 24_000_000_000, 20_000_000_000, 10_000_000_000, 4),
+            LatestResources: new NodeResourceSnapshotDto(20.0, 16_000_000_000, 65.0, 4_000_000_000, 60.0, 1000, 2000),
+            Workers: []),
+        new ClusterNodeDto(
+            NodeId: "node-2", Name: "beta", NodeName: "beta", Platform: "linux-x86_64",
+            State: NodeStateV2.Draining, TransientState: "NONE", Schedulable: false,
+            Revoked: false, CertificateRevoked: false, Quarantined: false,
+            EnrolledAtUtc: now.AddHours(-2), StateChangedAtUtc: now.AddMinutes(-5),
+            LastHeartbeatUtc: now, LastHeartbeatSeq: 8, ConsecutiveGoodHeartbeats: 0,
+            Capabilities: new NodeCapabilitiesDto("Linux", "x86_64", 8, 32_000_000_000, 16_000_000_000,
+                "RTX 3060", "NVIDIA", "vulkan", 12_000_000_000, 8_000_000_000, 1_000_000_000, 2),
+            LatestResources: new NodeResourceSnapshotDto(10.0, 8_000_000_000, 15.0, 2_000_000_000, 48.0, 500, 600),
+            Workers: [])
+    };
+    var topology = new ClusterTopologyDto(
+        Nodes: [new TopologyNodeDto("node-1", "alpha", "windows-x86_64", "READY", true)],
+        Workers: [new TopologyWorkerDto("w-1", "alpha", "AVAILABLE", "FIRST", "cuda",
+            24_000_000_000, 20_000_000_000, 4_000_000_000, 65.0, 20.0, 1, now)],
+        Pipelines:
+        [
+            new TopologyPipelineDto("sess-1", "DECODING", 3, "llama-3.2", 32, 8_000_000_000,
+            [
+                new TopologyStageDto(0, "w-first", "FIRST", 0, 7, 4_000_000_000, 1_000_000_000),
+                new TopologyStageDto(1, "w-last", "LAST", 8, 31, 4_000_000_000, 1_000_000_000)
+            ])
+        ],
+        ActiveSessions: [new TopologyActiveSessionDto("sess-1", "llama-3.2", "DECODING")]);
+    var links = new[]
+    {
+        new LinkProbeDto("node-1", "node-2", 1.25, 940.5, 0.1, now)
+    };
+    var metrics = new ClusterMetricsDto(now, 2, 1, 1, 1, 24_000_000_000, 4_000_000_000, 65.0, 20.0, 1000, 2000, 42.5);
+    var clusterStatus = new ClusterStatusDto("ok", "HEALTHY", "2.1.0", 2, 1,
+        new Dictionary<string, int> { ["READY"] = 1, ["DRAINING"] = 1 }, 1, 1, 0, 1, 2);
+
+    var coordinator = new FakeAppCoordinatorClient(
+        [], [], nodes: nodes, clusterStatus: clusterStatus, topology: topology, links: links, metrics: metrics);
+    await using var vm = new ClusterMonitorViewModel(coordinator);
+
+    await vm.RefreshCommand.ExecuteAsync();
+
+    AssertEqual(2, vm.GpuCards.Count, "GPU cards count");
+    AssertEqual("RTX 4090", vm.GpuCards[0].GpuName, "GPU card name");
+    AssertEqual("cuda", vm.GpuCards[0].ComputeBackend, "GPU card backend");
+    AssertEqual(65.0, vm.GpuCards[0].GpuUtilizationPct, "GPU card utilization");
+    AssertEqual(60.0, vm.GpuCards[0].GpuTemperatureC, "GPU card temperature");
+    Assert(vm.GpuCards[0].VramUsageText.Contains("GiB", StringComparison.Ordinal), $"GPU VRAM text: {vm.GpuCards[0].VramUsageText}");
+    AssertEqual("DRAINING", vm.GpuCards[1].State, "Second GPU card state");
+    AssertEqual(1, vm.Pipelines.Count, "Pipelines count");
+    Assert(vm.Pipelines[0].StageSummary.Contains("FIRST:w-first [0-7]", StringComparison.Ordinal), $"Pipeline stage summary: {vm.Pipelines[0].StageSummary}");
+    Assert(vm.Pipelines[0].StageSummary.Contains("LAST:w-last [8-31]", StringComparison.Ordinal), "Pipeline stage summary includes LAST");
+    AssertEqual(1, vm.Links.Count, "Links count");
+    AssertEqual(1.25, vm.Links[0].RttMs, "Link RTT");
+    Assert(vm.Metrics is not null, "Metrics populated");
+    AssertEqual(42.5, vm.Metrics?.TotalThroughputTokensPerSec, "Metrics throughput");
+
+    vm.SelectedGpuNode = vm.GpuCards[0];
+    Assert(vm.DrainSelectedNodeCommand.CanExecute(null), "Drain command enabled for READY node");
+    await vm.DrainSelectedNodeCommand.ExecuteAsync();
+    Assert(coordinator.DrainCalls.Contains("node-1"), $"Drain calls: {string.Join(',', coordinator.DrainCalls)}");
+
+    vm.SelectedGpuNode = vm.GpuCards[1];
+    Assert(vm.ResumeSelectedNodeCommand.CanExecute(null), "Resume command enabled for DRAINING node");
+    await vm.ResumeSelectedNodeCommand.ExecuteAsync();
+    Assert(coordinator.ResumeCalls.Contains("node-2"), $"Resume calls: {string.Join(',', coordinator.ResumeCalls)}");
 }
 
 static async Task TestClusterMonitorHandlesNotFoundAsync()
@@ -896,8 +991,15 @@ sealed class FakeAppCoordinatorClient(
     IReadOnlyList<ExecutionSummaryDto>? sessions = null,
     IReadOnlyList<ModelCatalogDto>? models = null,
     IReadOnlyList<ClusterNodeDto>? nodes = null,
-    ClusterStatusDto? clusterStatus = null) : ICoordinatorClient
+    ClusterStatusDto? clusterStatus = null,
+    ClusterTopologyDto? topology = null,
+    IReadOnlyList<LinkProbeDto>? links = null,
+    ClusterMetricsDto? metrics = null) : ICoordinatorClient
 {
+    public List<string> DrainCalls { get; } = [];
+
+    public List<string> ResumeCalls { get; } = [];
+
     public PromptSubmissionRequest? LastSubmittedRequest { get; private set; }
 
     public Task<PromptSubmissionResponse> SubmitPromptAsync(PromptSubmissionRequest request, CancellationToken ct = default)
@@ -923,6 +1025,27 @@ sealed class FakeAppCoordinatorClient(
 
     public Task<ClusterStatusDto?> GetClusterStatusAsync(CancellationToken ct = default) =>
         Task.FromResult(clusterStatus);
+
+    public Task<ClusterTopologyDto?> GetTopologyAsync(CancellationToken ct = default) =>
+        Task.FromResult(topology);
+
+    public Task<IReadOnlyList<LinkProbeDto>> GetLinksAsync(CancellationToken ct = default) =>
+        Task.FromResult(links ?? []);
+
+    public Task<ClusterMetricsDto?> GetMetricsAsync(CancellationToken ct = default) =>
+        Task.FromResult(metrics);
+
+    public Task DrainNodeAsync(string nodeId, CancellationToken ct = default)
+    {
+        DrainCalls.Add(nodeId);
+        return Task.CompletedTask;
+    }
+
+    public Task ResumeNodeAsync(string nodeId, CancellationToken ct = default)
+    {
+        ResumeCalls.Add(nodeId);
+        return Task.CompletedTask;
+    }
 
     public async IAsyncEnumerable<TokenChunkEvent> StreamTokensAsync(
         string sessionId,

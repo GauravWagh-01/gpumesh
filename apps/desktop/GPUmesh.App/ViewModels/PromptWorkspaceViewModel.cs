@@ -1,4 +1,5 @@
 using System.Collections.ObjectModel;
+using System.Globalization;
 using GPUmesh.Network.Clients;
 using GPUmesh.Network.Models;
 using GPUmesh.Runtime;
@@ -76,12 +77,25 @@ public sealed class PromptWorkspaceViewModel : ObservableObject
         get => _selectedModel;
         set
         {
-            if (SetProperty(ref _selectedModel, value) && value is not null)
+            if (SetProperty(ref _selectedModel, value))
             {
-                ModelId = value.ModelId;
+                OnPropertyChanged(nameof(SelectedModelDetails));
+                if (value is not null)
+                {
+                    ModelId = value.ModelId;
+                }
             }
         }
     }
+
+    /// <summary>
+    /// Human-readable catalog metadata for <see cref="SelectedModel"/> (architecture, layers, size, mode, tied embeddings).
+    /// </summary>
+    public string SelectedModelDetails => SelectedModel is null
+        ? "Custom model ID (not in catalog)"
+        : string.Create(
+            CultureInfo.InvariantCulture,
+            $"{SelectedModel.Architecture} · {SelectedModel.NumLayers} layers · {FormatModelSize(SelectedModel.SizeBytes)} · {SelectedModel.RuntimeMode} · tied embeddings: {(SelectedModel.TiedEmbeddings ? "yes" : "no")}");
 
     public ChatThreadRecord? ActiveConversation
     {
@@ -136,6 +150,7 @@ public sealed class PromptWorkspaceViewModel : ObservableObject
                 SubmitCommand.RaiseCanExecuteChanged();
                 var matchingModel = FindMatchingCatalogModel(value);
                 SetProperty(ref _selectedModel, matchingModel, nameof(SelectedModel));
+                OnPropertyChanged(nameof(SelectedModelDetails));
             }
         }
     }
@@ -286,6 +301,7 @@ public sealed class PromptWorkspaceViewModel : ObservableObject
                     SetProperty(ref _selectedModel, matchingModel, nameof(SelectedModel));
                 }
 
+                OnPropertyChanged(nameof(SelectedModelDetails));
                 LastError = null;
                 OnPropertyChanged(nameof(HasAvailableModels));
             });
@@ -405,6 +421,51 @@ public sealed class PromptWorkspaceViewModel : ObservableObject
             OnPropertyChanged(nameof(HasConversationContent));
             OnPropertyChanged(nameof(ShowLiveStreamingTurn));
         });
+    }
+
+    /// <summary>
+    /// Renames a saved chat thread on disk and updates its display in <see cref="Conversations"/>.
+    /// </summary>
+    public async Task RenameConversationAsync(string threadId, string newTitle)
+    {
+        if (string.IsNullOrWhiteSpace(threadId) || string.IsNullOrWhiteSpace(newTitle) || _chatHistoryStore is null)
+        {
+            return;
+        }
+
+        try
+        {
+            var updated = await _chatHistoryStore.RenameThreadAsync(threadId, newTitle.Trim()).ConfigureAwait(false);
+            if (updated is null)
+            {
+                return;
+            }
+
+            _dispatch(() =>
+            {
+                for (var i = 0; i < Conversations.Count; i++)
+                {
+                    if (string.Equals(Conversations[i].ThreadId, threadId, StringComparison.Ordinal))
+                    {
+                        Conversations[i] = updated;
+                        break;
+                    }
+                }
+
+                if (ActiveConversation is not null &&
+                    string.Equals(ActiveConversation.ThreadId, threadId, StringComparison.Ordinal))
+                {
+                    ActiveConversation = updated;
+                }
+
+                LastError = null;
+                OnPropertyChanged(nameof(HasConversations));
+            });
+        }
+        catch (Exception ex)
+        {
+            _dispatch(() => LastError = ex.Message);
+        }
     }
 
     /// <summary>
@@ -639,6 +700,14 @@ public sealed class PromptWorkspaceViewModel : ObservableObject
 
         return AvailableModels.FirstOrDefault(
             m => string.Equals(m.ModelId, modelId, StringComparison.Ordinal));
+    }
+
+    private static string FormatModelSize(long bytes)
+    {
+        const double gib = 1024.0 * 1024.0 * 1024.0;
+        return bytes >= 1024L * 1024L * 1024L
+            ? (bytes / gib).ToString("0.00", CultureInfo.InvariantCulture) + " GB"
+            : (bytes / (1024.0 * 1024.0)).ToString("0.0", CultureInfo.InvariantCulture) + " MB";
     }
 
     private static string BuildThreadTitle(string promptText)

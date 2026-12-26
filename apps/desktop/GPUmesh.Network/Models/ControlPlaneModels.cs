@@ -337,6 +337,128 @@ public sealed record ClusterStatusDto(
     int RegisteredModels);
 
 /// <summary>
+/// Node summary returned inside <c>GET /api/v1/cluster/topology</c>.
+/// </summary>
+public sealed record TopologyNodeDto(
+    string NodeId,
+    string Name,
+    string Platform,
+    string State,
+    bool Schedulable,
+    IReadOnlyList<NodeWorkerStatusDto>? Workers = null);
+
+/// <summary>
+/// Worker entry returned inside <c>GET /api/v1/cluster/topology</c>.
+/// </summary>
+public sealed record TopologyWorkerDto(
+    string WorkerId,
+    string? Hostname,
+    string State,
+    string? AssignedRole,
+    string? ComputeBackend,
+    ulong VramTotalBytes,
+    ulong VramAvailableBytes,
+    ulong VramUsedBytes,
+    double GpuUtilizationPct,
+    double CpuUtilizationPct,
+    int ActiveSessions,
+    DateTimeOffset? LastHeartbeatUtc);
+
+/// <summary>
+/// Pipeline stage role and layer range inside a live pipeline.
+/// </summary>
+public sealed record TopologyStageDto(
+    int StageId,
+    string WorkerId,
+    string Role,
+    int StartLayer,
+    int EndLayer,
+    long EstimatedVramBytes,
+    long EstimatedKvBytes);
+
+/// <summary>
+/// Live pipeline returned inside <c>GET /api/v1/cluster/topology</c>.
+/// </summary>
+public sealed record TopologyPipelineDto(
+    string SessionId,
+    string SessionState,
+    long PipelineEpoch,
+    string ModelId,
+    int TotalLayers,
+    long EstimatedTotalVramBytes,
+    IReadOnlyList<TopologyStageDto>? Stages = null)
+{
+    public string StageSummary
+    {
+        get
+        {
+            if (Stages is null || Stages.Count == 0)
+            {
+                return "No stages";
+            }
+
+            var parts = new string[Stages.Count];
+            for (var i = 0; i < Stages.Count; i++)
+            {
+                var stage = Stages[i];
+                parts[i] = $"{stage.Role}:{stage.WorkerId} [{stage.StartLayer}-{stage.EndLayer}]";
+            }
+            return string.Join(" -> ", parts);
+        }
+    }
+}
+
+/// <summary>
+/// Active session summary inside <c>GET /api/v1/cluster/topology</c>.
+/// </summary>
+public sealed record TopologyActiveSessionDto(
+    string SessionId,
+    string ModelId,
+    string SessionState);
+
+/// <summary>
+/// Response returned by <c>GET /api/v1/cluster/topology</c>.
+/// </summary>
+public sealed record ClusterTopologyDto(
+    IReadOnlyList<TopologyNodeDto> Nodes,
+    IReadOnlyList<TopologyWorkerDto> Workers,
+    IReadOnlyList<TopologyPipelineDto> Pipelines,
+    IReadOnlyList<TopologyActiveSessionDto> ActiveSessions);
+
+/// <summary>
+/// Link probe measurement returned by <c>GET /api/v1/cluster/links</c>.
+/// </summary>
+public sealed record LinkProbeDto(
+    string SourceNodeId,
+    string TargetNodeId,
+    double RttMs,
+    double BandwidthMbps,
+    double PacketLossPct,
+    DateTimeOffset MeasuredAtUtc);
+
+/// <summary>
+/// Wrapper returned by <c>GET /api/v1/cluster/links</c>.
+/// </summary>
+public sealed record LinkListResponse(IReadOnlyList<LinkProbeDto> Links);
+
+/// <summary>
+/// Cluster metrics summary returned by <c>GET /api/v1/cluster/metrics</c>.
+/// </summary>
+public sealed record ClusterMetricsDto(
+    DateTimeOffset CapturedAtUtc,
+    int TotalWorkers,
+    int AvailableWorkers,
+    int BusyWorkers,
+    int ActiveSessions,
+    long TotalVramBytes,
+    long UsedVramBytes,
+    double AverageGpuUtilizationPct,
+    double AverageCpuUtilizationPct,
+    long AggregateNetworkTxBps,
+    long AggregateNetworkRxBps,
+    double TotalThroughputTokensPerSec);
+
+/// <summary>
 /// Shared System.Text.Json serialization preset for GPUmesh control-plane REST and WebSocket contracts.
 /// </summary>
 public static class GpumeshJson

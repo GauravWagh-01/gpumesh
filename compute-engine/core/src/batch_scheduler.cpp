@@ -9,7 +9,15 @@ namespace gpumesh {
 
 BatchScheduler::BatchScheduler(BatchSchedulerConfig config)
     : config_(config),
-      pipeline_generation_atomic_(config.pipeline_generation_id) {}
+      pipeline_generation_atomic_(config.pipeline_generation_id) {
+    if (config_.kv_total_pages > 0u) {
+        PagedKvConfig kv_cfg{};
+        kv_cfg.tokens_per_page = config_.kv_tokens_per_page > 0u ? config_.kv_tokens_per_page : 1u;
+        kv_cfg.page_bytes = config_.kv_page_bytes > 0u ? config_.kv_page_bytes : 1u;
+        kv_cfg.total_pages = config_.kv_total_pages;
+        kv_allocator_ = std::make_unique<PagedKvAllocator>(kv_cfg);
+    }
+}
 
 bool BatchScheduler::submit_turn(uint64_t session_id,
                                  const std::vector<int32_t>& prompt_tokens,
@@ -46,10 +54,17 @@ bool BatchScheduler::submit_turn(uint64_t session_id,
         state.turn_cancelled = false;
         state.started = false;
         state.needs_truncate = true;
+        if (kv_allocator_ && !kv_allocator_->ensure_capacity(session_id, config.context_length)) {
+            return false;
+        }
         state.submit_seq = ++sequence_counter_;
         state.last_activity_seq = state.submit_seq;
         state.committed_tokens.clear();
         return true;
+    }
+
+    if (kv_allocator_ && !kv_allocator_->allocate_session(session_id, config.context_length)) {
+        return false;
     }
 
     SessionState state{};
@@ -332,6 +347,9 @@ void BatchScheduler::evict_session(uint64_t session_id) {
     std::lock_guard<std::mutex> lock(mutex_);
     sessions_.erase(session_id);
     preemption_counts_.erase(session_id);
+    if (kv_allocator_) {
+        (void)kv_allocator_->evict_session(session_id);
+    }
 }
 
 bool BatchScheduler::preempt_for_kv_pressure(PreemptedSessionInfo& out_preempted) {
@@ -393,6 +411,9 @@ bool BatchScheduler::preempt_for_kv_pressure(PreemptedSessionInfo& out_preempted
     out_preempted.committed_tokens = std::move(victim->committed_tokens);
 
     sessions_.erase(victim_id);
+    if (kv_allocator_) {
+        (void)kv_allocator_->evict_session(victim_id);
+    }
     return true;
 }
 
@@ -425,6 +446,16 @@ std::size_t BatchScheduler::active_session_count() const {
     return sessions_.size();
 }
 
+std::vector<uint64_t> BatchScheduler::active_session_ids() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<uint64_t> ids;
+    ids.reserve(sessions_.size());
+    for (const auto& kv : sessions_) {
+        ids.push_back(kv.first);
+    }
+    return ids;
+}
+
 bool BatchScheduler::has_pending_work() const {
     std::lock_guard<std::mutex> lock(mutex_);
     for (const auto& kv : sessions_) {
@@ -446,6 +477,25 @@ std::optional<SessionConfig> BatchScheduler::session_config(uint64_t session_id)
         return std::nullopt;
     }
     return it->second.config;
+}
+
+uint64_t BatchScheduler::kv_total_pages() const noexcept {
+    return kv_allocator_ ? kv_allocator_->total_pages() : 0u;
+}
+
+uint64_t BatchScheduler::kv_used_pages() const {
+    return kv_allocator_ ? kv_allocator_->used_pages() : 0u;
+}
+
+uint64_t BatchScheduler::kv_used_bytes() const {
+    return kv_allocator_ ? kv_allocator_->used_pages() * kv_allocator_->page_bytes() : 0u;
+}
+
+std::optional<PagedKvStats> BatchScheduler::kv_stats() const {
+    if (!kv_allocator_) {
+        return std::nullopt;
+    }
+    return kv_allocator_->stats();
 }
 
 } // namespace gpumesh

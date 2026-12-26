@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -11,6 +12,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "gpumesh/paged_kv_allocator.hpp"
 #include "gpumesh/types.hpp"
 
 namespace gpumesh {
@@ -24,6 +26,12 @@ struct BatchSchedulerConfig {
     uint32_t max_inflight_batches = 4u;
     uint32_t max_preemptions_per_session = 2u;
     uint64_t pipeline_generation_id = 1u;
+    // Optional paged KV budget (disabled when kv_total_pages == 0).
+    // Full-context pages are reserved per session on submit and reused after
+    // eviction/preemption.
+    uint32_t kv_tokens_per_page = 16u;
+    uint64_t kv_page_bytes = 1024u * 1024u;
+    uint64_t kv_total_pages = 0u;
 };
 
 struct ScheduledBatchEntry {
@@ -86,8 +94,13 @@ public:
     [[nodiscard]] uint64_t stale_generation_drops() const noexcept;
     [[nodiscard]] uint32_t inflight_batches() const noexcept;
     [[nodiscard]] std::size_t active_session_count() const;
+    [[nodiscard]] std::vector<uint64_t> active_session_ids() const;
     [[nodiscard]] bool has_pending_work() const;
     [[nodiscard]] std::optional<SessionConfig> session_config(uint64_t session_id) const;
+    [[nodiscard]] uint64_t kv_total_pages() const noexcept;
+    [[nodiscard]] uint64_t kv_used_pages() const;
+    [[nodiscard]] uint64_t kv_used_bytes() const;
+    [[nodiscard]] std::optional<PagedKvStats> kv_stats() const;
 
 private:
     struct SessionState {
@@ -115,6 +128,7 @@ private:
     };
 
     BatchSchedulerConfig config_{};
+    std::unique_ptr<PagedKvAllocator> kv_allocator_{};
     mutable std::mutex mutex_{};
     std::atomic<uint64_t> pipeline_generation_atomic_{1u};
     std::atomic<uint64_t> stale_generation_drops_atomic_{0u};

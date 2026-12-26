@@ -30,6 +30,19 @@ public interface ICoordinatorClient
     Task<ClusterStatusDto?> GetClusterStatusAsync(CancellationToken ct = default) =>
         Task.FromResult<ClusterStatusDto?>(null);
 
+    Task<ClusterTopologyDto?> GetTopologyAsync(CancellationToken ct = default) =>
+        Task.FromResult<ClusterTopologyDto?>(null);
+
+    Task<IReadOnlyList<LinkProbeDto>> GetLinksAsync(CancellationToken ct = default) =>
+        Task.FromResult<IReadOnlyList<LinkProbeDto>>([]);
+
+    Task<ClusterMetricsDto?> GetMetricsAsync(CancellationToken ct = default) =>
+        Task.FromResult<ClusterMetricsDto?>(null);
+
+    Task DrainNodeAsync(string nodeId, CancellationToken ct = default) => Task.CompletedTask;
+
+    Task ResumeNodeAsync(string nodeId, CancellationToken ct = default) => Task.CompletedTask;
+
     IAsyncEnumerable<TokenChunkEvent> StreamTokensAsync(string sessionId, CancellationToken ct = default);
 }
 
@@ -189,6 +202,69 @@ public sealed class CoordinatorClient : ICoordinatorClient
         await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
         return await JsonSerializer.DeserializeAsync<ClusterStatusDto>(stream, GpumeshJson.Options, ct)
             .ConfigureAwait(false);
+    }
+
+    public async Task<ClusterTopologyDto?> GetTopologyAsync(CancellationToken ct = default)
+    {
+        var endpoint = BuildRestUri("api/v1/cluster/topology");
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Get, endpoint);
+        ApplyBearerAuth(httpRequest);
+
+        using var response = await _httpClient.SendAsync(httpRequest, ct).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+
+        await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        return await JsonSerializer.DeserializeAsync<ClusterTopologyDto>(stream, GpumeshJson.Options, ct)
+            .ConfigureAwait(false);
+    }
+
+    public async Task<IReadOnlyList<LinkProbeDto>> GetLinksAsync(CancellationToken ct = default)
+    {
+        var endpoint = BuildRestUri("api/v1/cluster/links");
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Get, endpoint);
+        ApplyBearerAuth(httpRequest);
+
+        using var response = await _httpClient.SendAsync(httpRequest, ct).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+
+        await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        var payload = await JsonSerializer.DeserializeAsync<LinkListResponse>(stream, GpumeshJson.Options, ct)
+            .ConfigureAwait(false);
+        return payload?.Links ?? [];
+    }
+
+    public async Task<ClusterMetricsDto?> GetMetricsAsync(CancellationToken ct = default)
+    {
+        var endpoint = BuildRestUri("api/v1/cluster/metrics");
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Get, endpoint);
+        ApplyBearerAuth(httpRequest);
+
+        using var response = await _httpClient.SendAsync(httpRequest, ct).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+
+        await using var stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        return await JsonSerializer.DeserializeAsync<ClusterMetricsDto>(stream, GpumeshJson.Options, ct)
+            .ConfigureAwait(false);
+    }
+
+    public async Task DrainNodeAsync(string nodeId, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(nodeId);
+        var endpoint = BuildRestUri($"api/v1/nodes/{Uri.EscapeDataString(nodeId)}/drain");
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, endpoint);
+        ApplyBearerAuth(httpRequest);
+        using var response = await _httpClient.SendAsync(httpRequest, ct).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+    }
+
+    public async Task ResumeNodeAsync(string nodeId, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(nodeId);
+        var endpoint = BuildRestUri($"api/v1/nodes/{Uri.EscapeDataString(nodeId)}/resume");
+        using var httpRequest = new HttpRequestMessage(HttpMethod.Post, endpoint);
+        ApplyBearerAuth(httpRequest);
+        using var response = await _httpClient.SendAsync(httpRequest, ct).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
     }
 
     public async Task<ExecutionSummaryDto?> GetSessionAsync(string sessionId, CancellationToken ct = default)

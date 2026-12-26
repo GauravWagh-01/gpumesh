@@ -30,6 +30,7 @@ internal static class Program
             ("CoordinatorGetModels", TestCoordinatorGetModelsAsync),
             ("CoordinatorGetNodes", TestCoordinatorGetNodesAsync),
             ("CoordinatorGetClusterStatus", TestCoordinatorGetClusterStatusAsync),
+            ("CoordinatorGetTopologyLinksMetricsAndNodeActions", TestCoordinatorGetTopologyLinksMetricsAndNodeActionsAsync),
             ("NoTokenizationClassesInNetworkAssembly", Sync(TestNoTokenizationClassesInNetworkAssembly))
         };
 
@@ -811,6 +812,88 @@ internal static class Program
         AssertEqual(1, status.BusyWorkers, "BusyWorkers");
         AssertEqual(2, status.ActiveSessions, "ActiveSessions");
         AssertEqual(5, status.RegisteredModels, "RegisteredModels");
+    }
+
+    private static async Task TestCoordinatorGetTopologyLinksMetricsAndNodeActionsAsync()
+    {
+        const string topologyJson = """
+            {
+              "nodes": [{"nodeId":"node-win-01","name":"workstation-1","platform":"windows-x86_64","state":"READY","schedulable":true,"workers":[]}],
+              "workers": [{"workerId":"w-1","hostname":"workstation-1","state":"AVAILABLE","assignedRole":"FIRST","computeBackend":"cuda","vramTotalBytes":25769803776,"vramAvailableBytes":21474836480,"vramUsedBytes":4294967296,"gpuUtilizationPct":72.0,"cpuUtilizationPct":18.5,"activeSessions":1,"lastHeartbeatUtc":"2026-12-23T10:05:00Z"}],
+              "pipelines": [{"sessionId":"sess-1","sessionState":"DECODING","pipelineEpoch":4,"modelId":"llama-3.2","totalLayers":32,"estimatedTotalVramBytes":8589934592,"stages":[{"stageId":0,"workerId":"w-1","role":"FIRST","startLayer":0,"endLayer":15,"estimatedVramBytes":4294967296,"estimatedKvBytes":1073741824},{"stageId":1,"workerId":"w-2","role":"LAST","startLayer":16,"endLayer":31,"estimatedVramBytes":4294967296,"estimatedKvBytes":1073741824}]}],
+              "activeSessions": [{"sessionId":"sess-1","modelId":"llama-3.2","sessionState":"DECODING"}]
+            }
+            """;
+        const string linksJson = """
+            {"links":[{"sourceNodeId":"node-win-01","targetNodeId":"node-linux-02","rttMs":1.25,"bandwidthMbps":940.5,"packetLossPct":0.1,"measuredAtUtc":"2026-12-23T10:06:00Z"}]}
+            """;
+        const string metricsJson = """
+            {
+              "capturedAtUtc":"2026-12-23T10:07:00Z",
+              "totalWorkers":2,"availableWorkers":1,"busyWorkers":1,"activeSessions":2,
+              "totalVramBytes":25769803776,"usedVramBytes":4294967296,
+              "averageGpuUtilizationPct":72.0,"averageCpuUtilizationPct":18.5,
+              "aggregateNetworkTxBps":125000000,"aggregateNetworkRxBps":95000000,
+              "totalThroughputTokensPerSec":42.5
+            }
+            """;
+
+        var seen = new List<string>();
+        string? seenBearer = null;
+        var handler = new StubHttpMessageHandler(req =>
+        {
+            var path = req.RequestUri?.AbsolutePath ?? string.Empty;
+            seen.Add($"{req.Method} {path}");
+            seenBearer = req.Headers.Authorization?.Parameter;
+            var payload = path switch
+            {
+                "/api/v1/cluster/topology" => topologyJson,
+                "/api/v1/cluster/links" => linksJson,
+                "/api/v1/cluster/metrics" => metricsJson,
+                _ => "{}"
+            };
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(payload, Encoding.UTF8, "application/json")
+            });
+        });
+
+        using var http = new HttpClient(handler);
+        var client = new CoordinatorClient(http, new Uri("http://localhost:8080"), bearerToken: "topology-bearer");
+
+        var topology = await client.GetTopologyAsync().ConfigureAwait(false);
+        AssertTrue(topology is not null, "Topology must not be null");
+        AssertEqual(1, topology!.Nodes.Count, "Topology node count");
+        AssertEqual("READY", topology.Nodes[0].State, "Topology node state");
+        AssertEqual(1, topology.Workers.Count, "Topology worker count");
+        AssertEqual("FIRST", topology.Workers[0].AssignedRole, "Topology worker role");
+        AssertEqual(1, topology.Pipelines.Count, "Topology pipeline count");
+        AssertEqual(2, topology.Pipelines[0].Stages?.Count ?? 0, "Pipeline stage count");
+        AssertTrue(topology.Pipelines[0].StageSummary.Contains("FIRST:w-1 [0-15]", StringComparison.Ordinal), $"StageSummary: {topology.Pipelines[0].StageSummary}");
+        AssertTrue(topology.Pipelines[0].StageSummary.Contains("LAST:w-2 [16-31]", StringComparison.Ordinal), "StageSummary includes LAST stage");
+        AssertEqual(1, topology.ActiveSessions.Count, "Topology active session count");
+
+        var links = await client.GetLinksAsync().ConfigureAwait(false);
+        AssertEqual(1, links.Count, "Links count");
+        AssertEqual("node-win-01", links[0].SourceNodeId, "Link source");
+        AssertEqual(1.25, links[0].RttMs, "Link RTT");
+        AssertEqual(940.5, links[0].BandwidthMbps, "Link bandwidth");
+
+        var metrics = await client.GetMetricsAsync().ConfigureAwait(false);
+        AssertTrue(metrics is not null, "Metrics must not be null");
+        AssertEqual(2, metrics!.TotalWorkers, "Metrics total workers");
+        AssertEqual(2, metrics.ActiveSessions, "Metrics active sessions");
+        AssertEqual(42.5, metrics.TotalThroughputTokensPerSec, "Metrics throughput");
+
+        await client.DrainNodeAsync("node-win-01").ConfigureAwait(false);
+        await client.ResumeNodeAsync("node-linux-02").ConfigureAwait(false);
+
+        AssertTrue(seen.Contains("GET /api/v1/cluster/topology"), "Topology path requested");
+        AssertTrue(seen.Contains("GET /api/v1/cluster/links"), "Links path requested");
+        AssertTrue(seen.Contains("GET /api/v1/cluster/metrics"), "Metrics path requested");
+        AssertTrue(seen.Contains("POST /api/v1/nodes/node-win-01/drain"), "Drain path requested");
+        AssertTrue(seen.Contains("POST /api/v1/nodes/node-linux-02/resume"), "Resume path requested");
+        AssertEqual("topology-bearer", seenBearer, "Bearer token applied to topology calls");
     }
 
     private static void TestNoTokenizationClassesInNetworkAssembly()

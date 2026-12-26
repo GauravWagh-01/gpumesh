@@ -8,6 +8,7 @@
     xmlns:local="using:GPUmesh.App.WinUI"
     xmlns:models="using:GPUmesh.Network.Models"
     xmlns:runtime="using:GPUmesh.Runtime"
+    xmlns:vm="using:GPUmesh.App.ViewModels"
     Title="GPUmesh"
     mc:Ignorable="d">
 
@@ -265,7 +266,7 @@
                                 </ListView.ItemContainerStyle>
                                 <ListView.ItemTemplate>
                                     <DataTemplate x:DataType="runtime:ChatThreadRecord">
-                                        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="6" Padding="4,4">
+                                        <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="4" Padding="4,4">
                                             <StackPanel Grid.Column="0" Spacing="1" VerticalAlignment="Center">
                                                 <TextBlock Text="{x:Bind Title}"
                                                            FontSize="12"
@@ -278,6 +279,20 @@
                                                            TextTrimming="CharacterEllipsis" />
                                             </StackPanel>
                                             <Button Grid.Column="1"
+                                                    Click="OnRenameConversationClicked"
+                                                    Tag="{x:Bind ThreadId}"
+                                                    ToolTipService.ToolTip="Rename chat"
+                                                    Background="Transparent"
+                                                    BorderThickness="0"
+                                                    Padding="6,2"
+                                                    MinWidth="0"
+                                                    MinHeight="0"
+                                                    VerticalAlignment="Center">
+                                                <TextBlock Text="✎"
+                                                           FontSize="12"
+                                                           Foreground="{StaticResource TextMutedBrush}" />
+                                            </Button>
+                                            <Button Grid.Column="2"
                                                     Click="OnDeleteConversationClicked"
                                                     Tag="{x:Bind ThreadId}"
                                                     ToolTipService.ToolTip="Delete chat"
@@ -551,6 +566,12 @@
                                         </StackPanel>
                                     </Button>
                                 </Grid>
+
+                                <TextBlock Text="{x:Bind PromptViewModel.SelectedModelDetails, Mode=OneWay}"
+                                           FontSize="11"
+                                           Foreground="{StaticResource TextMutedBrush}"
+                                           TextTrimming="CharacterEllipsis"
+                                           Margin="2,0,0,0" />
 
                                 <Expander HorizontalAlignment="Stretch"
                                           HorizontalContentAlignment="Stretch"
@@ -890,6 +911,93 @@
                                             </ListView>
                                         </Grid>
                                     </ScrollViewer>
+                                </Border>
+                            </StackPanel>
+
+                            <StackPanel Spacing="8">
+                                <TextBlock Text="GPU NODES" Style="{StaticResource SectionHeaderStyle}" />
+                                <Border Style="{StaticResource CardStyle}" Padding="0">
+                                    <StackPanel Spacing="8">
+                                        <StackPanel Orientation="Horizontal" Spacing="8" Padding="14,12">
+                                            <Button Content="Drain Selected"
+                                                    Style="{StaticResource GhostButtonStyle}"
+                                                    Command="{x:Bind ClusterViewModel.DrainSelectedNodeCommand}" />
+                                            <Button Content="Resume Selected"
+                                                    Style="{StaticResource GhostButtonStyle}"
+                                                    Command="{x:Bind ClusterViewModel.ResumeSelectedNodeCommand}" />
+                                        </StackPanel>
+                                        <ListView ItemsSource="{x:Bind ClusterViewModel.GpuCards, Mode=OneWay}"
+                                                  SelectedItem="{x:Bind ClusterViewModel.SelectedGpuNode, Mode=TwoWay}"
+                                                  SelectionMode="Single"
+                                                  Background="Transparent"
+                                                  BorderThickness="0">
+                                            <ListView.ItemTemplate>
+                                                <DataTemplate x:DataType="vm:NodeGpuCard">
+                                                    <Grid Padding="14,10" ColumnDefinitions="150,*,130,120,120">
+                                                        <StackPanel Spacing="2">
+                                                            <TextBlock Text="{x:Bind Name}" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" />
+                                                            <TextBlock Text="{x:Bind State}" FontSize="11" Foreground="{StaticResource AccentBrush}" />
+                                                        </StackPanel>
+                                                        <StackPanel Grid.Column="1" Spacing="2">
+                                                            <TextBlock Text="{x:Bind GpuName}" FontSize="13" Foreground="{StaticResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                            <TextBlock Text="{x:Bind ComputeBackend}" FontSize="11" Foreground="{StaticResource TextMutedBrush}" />
+                                                        </StackPanel>
+                                                        <StackPanel Grid.Column="2" Spacing="2">
+                                                            <TextBlock Text="GPU / VRAM" FontSize="10" Foreground="{StaticResource TextMutedBrush}" />
+                                                            <TextBlock Text="{x:Bind GpuUtilizationPct}" FontSize="12" Foreground="{StaticResource TextPrimaryBrush}" />
+                                                            <TextBlock Text="{x:Bind GpuTemperatureC}" FontSize="11" Foreground="{StaticResource TextMutedBrush}" />
+                                                        </StackPanel>
+                                                        <TextBlock Grid.Column="3" VerticalAlignment="Center" Text="{x:Bind VramUsageText}" FontSize="11" Foreground="{StaticResource TextMutedBrush}" TextTrimming="CharacterEllipsis" />
+                                                        <TextBlock Grid.Column="4" VerticalAlignment="Center" Text="{x:Bind NodeId}" FontSize="11" Foreground="{StaticResource TextFaintBrush}" TextTrimming="CharacterEllipsis" />
+                                                    </Grid>
+                                                </DataTemplate>
+                                            </ListView.ItemTemplate>
+                                        </ListView>
+                                    </StackPanel>
+                                </Border>
+                            </StackPanel>
+
+                            <StackPanel Spacing="8">
+                                <TextBlock Text="LIVE TOPOLOGY" Style="{StaticResource SectionHeaderStyle}" />
+                                <Border Style="{StaticResource CardStyle}" Padding="0">
+                                    <ListView ItemsSource="{x:Bind ClusterViewModel.Pipelines, Mode=OneWay}"
+                                              SelectionMode="None"
+                                              Background="Transparent"
+                                              BorderThickness="0">
+                                        <ListView.ItemTemplate>
+                                            <DataTemplate x:DataType="models:TopologyPipelineDto">
+                                                <StackPanel Padding="14,10" Spacing="2">
+                                                    <StackPanel Orientation="Horizontal" Spacing="10">
+                                                        <TextBlock Text="{x:Bind SessionId}" FontSize="13" FontWeight="SemiBold" Foreground="{StaticResource TextPrimaryBrush}" />
+                                                        <TextBlock Text="{x:Bind ModelId}" FontSize="12" Foreground="{StaticResource TextMutedBrush}" />
+                                                        <TextBlock Text="{x:Bind SessionState}" FontSize="12" Foreground="{StaticResource AccentBrush}" />
+                                                    </StackPanel>
+                                                    <TextBlock Text="{x:Bind StageSummary}" FontSize="11" Foreground="{StaticResource TextMutedBrush}" TextWrapping="Wrap" />
+                                                </StackPanel>
+                                            </DataTemplate>
+                                        </ListView.ItemTemplate>
+                                    </ListView>
+                                </Border>
+                            </StackPanel>
+
+                            <StackPanel Spacing="8">
+                                <TextBlock Text="LINK PROBES" Style="{StaticResource SectionHeaderStyle}" />
+                                <Border Style="{StaticResource CardStyle}" Padding="0">
+                                    <ListView ItemsSource="{x:Bind ClusterViewModel.Links, Mode=OneWay}"
+                                              SelectionMode="None"
+                                              Background="Transparent"
+                                              BorderThickness="0">
+                                        <ListView.ItemTemplate>
+                                            <DataTemplate x:DataType="models:LinkProbeDto">
+                                                <Grid Padding="14,10" ColumnDefinitions="*,120,120,110">
+                                                    <TextBlock Text="{x:Bind SourceNodeId}" FontSize="12" Foreground="{StaticResource TextPrimaryBrush}" TextTrimming="CharacterEllipsis" />
+                                                    <TextBlock Grid.Column="1" Text="{x:Bind TargetNodeId}" FontSize="12" Foreground="{StaticResource TextMutedBrush}" TextTrimming="CharacterEllipsis" />
+                                                    <TextBlock Grid.Column="2" Text="{x:Bind RttMs}" FontSize="12" Foreground="{StaticResource TextPrimaryBrush}" />
+                                                    <TextBlock Grid.Column="3" Text="{x:Bind PacketLossPct}" FontSize="12" Foreground="{StaticResource TextMutedBrush}" />
+                                                </Grid>
+                                            </DataTemplate>
+                                        </ListView.ItemTemplate>
+                                    </ListView>
                                 </Border>
                             </StackPanel>
 

@@ -33,6 +33,8 @@ public interface IChatHistoryStore
 
     Task SaveThreadAsync(ChatThreadRecord thread, CancellationToken ct = default);
 
+    Task<ChatThreadRecord?> RenameThreadAsync(string threadId, string newTitle, CancellationToken ct = default);
+
     Task DeleteThreadAsync(string threadId, CancellationToken ct = default);
 }
 
@@ -143,6 +145,24 @@ public sealed class JsonChatHistoryStore : IChatHistoryStore
             TryDeleteTempFile(tempPath);
             throw;
         }
+    }
+
+    public async Task<ChatThreadRecord?> RenameThreadAsync(string threadId, string newTitle, CancellationToken ct = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(newTitle, nameof(newTitle));
+        var thread = await LoadThreadAsync(threadId, ct).ConfigureAwait(false);
+        if (thread is null)
+        {
+            return null;
+        }
+
+        var updated = thread with
+        {
+            Title = newTitle.Trim(),
+            UpdatedAtUtc = DateTimeOffset.UtcNow
+        };
+        await SaveThreadAsync(updated, ct).ConfigureAwait(false);
+        return updated;
     }
 
     public Task DeleteThreadAsync(string threadId, CancellationToken ct = default)

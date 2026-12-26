@@ -59,6 +59,9 @@ struct WorkerNodeConfig {
     ShardAssignment shard{};
     SessionConfig default_session_config{};
     uint32_t socket_timeout_ms = 5000;
+    // Continuous batching: fail in-flight sessions when the next hop stops
+    // replying for this long. 0 derives a safe value from socket_timeout_ms.
+    uint32_t peer_loss_timeout_ms = 0;
     DataPlaneSecurityMode security_mode = DataPlaneSecurityMode::LOCAL_LOOPBACK;
     MtlsDataPlaneConfig mtls{};
     bool enable_continuous_batching = false;
@@ -232,6 +235,7 @@ private:
     std::atomic<uint64_t> pipeline_generation_id_{1u};
     std::atomic<uint64_t> stale_generation_drops_{0u};
     std::atomic<uint64_t> protocol_errors_{0u};
+    std::atomic<int64_t> last_ring_activity_ms_{0};
 
     // Kept alive longer than any MtlsSocket created from them.
     mutable std::mutex mtls_ctx_mutex_{};
