@@ -84,6 +84,8 @@ $env:GPUMESH_DB_URL = "jdbc:postgresql://127.0.0.1:5432/gpumesh"
 $env:GPUMESH_DB_USER = "postgres"
 $env:GPUMESH_DB_PASSWORD = "postgres"
 mvn -B -Pspring-boot test
+# First run only: create the runtime database (the test database is created automatically):
+& "C:\Program Files\PostgreSQL\17\bin\psql.exe" -h 127.0.0.1 -U postgres -c "CREATE DATABASE gpumesh;"
 # Run the unified Coordinator runtime (HTTP 8080, mTLS gRPC 9443, enrollment gRPC 9444):
 mvn -B -Pspring-boot spring-boot:run
 ```

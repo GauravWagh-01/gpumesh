@@ -144,6 +144,7 @@ $env:GPUMESH_DB_URL = "jdbc:postgresql://127.0.0.1:5432/gpumesh"
 $env:GPUMESH_DB_USER = "postgres"
 $env:GPUMESH_DB_PASSWORD = "postgres"
 mvn -B -Pspring-boot test
+& "C:\Program Files\PostgreSQL\17\bin\psql.exe" -h 127.0.0.1 -U postgres -c "CREATE DATABASE gpumesh;"  # first run only
 mvn -B -Pspring-boot spring-boot:run
 ```
 The profile compiles `src/spring-boot/java` and `src/spring-boot-test/java`, generates gRPC stubs from `shared/protobuf/gpumesh_v2_control.proto`, runs Flyway `V1`/`V2`, and starts REST/SSE on `GPUMESH_HTTP_PORT` (default 8080), mTLS `NodeControl` gRPC on `GPUMESH_MTLS_GRPC_PORT` (default 9443), and server-auth TLS `NodeEnrollment` gRPC on `GPUMESH_ENROLLMENT_GRPC_PORT` (default 9444). The default zero-dependency build (`src/main/java`, `src/test/java`) is unchanged.
@@ -327,6 +328,9 @@ On Windows, keep the AF_UNIX socket path short (under ~100 characters). `enroll`
   $env:GPUMESH_DB_USER = "postgres"
   $env:GPUMESH_DB_PASSWORD = "postgres"
   mvn -B -Pspring-boot test
+  # First run of the runtime only: the test creates its own database, the runtime needs `gpumesh`:
+  & "C:\Program Files\PostgreSQL\17\bin\psql.exe" -h 127.0.0.1 -U postgres -c "CREATE DATABASE gpumesh;"
+  mvn -B -Pspring-boot spring-boot:run
   ```
   The test creates the `gpumesh_spring_it` database if needed, applies Flyway `V1__init_schema.sql` and `V2__v2_nodes_pipelines_sessions.sql`, and verifies mTLS gRPC enrollment/control, token-batch persistence, `Idempotency-Key` turn deduplication, and `Last-Event-ID` SSE replay across a Coordinator restart. The unified runtime is `com.gpumesh.spring.GpumeshSpringBootApplication`; JDBC repositories cover `nodes`, `node_state_transitions`, `node_certificates`, `enrollment_tokens`, `pipelines`, `pipeline_stages`, `sessions`, `session_turns`, and `session_token_batches`.
 - **Two-PC LAN Testing:** Follow `docs/security/M6_REMOTE_WORKERS.md` for default ports (`8080`, `8081`, `5000–5004`), Private-profile Windows Firewall rules, bearer tokens, manifest HMACs, and mutual P2P HMAC secrets.

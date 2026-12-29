@@ -7,6 +7,7 @@ import com.gpumesh.control.TokenCommitManager;
 import com.gpumesh.control.TokenCommitManager.PublishedTokenEvent;
 import com.gpumesh.control.TokenCommitManager.ReconnectOutcome;
 import com.gpumesh.control.TokenCommitManager.ReconnectPlan;
+import com.gpumesh.control.TokenCommitManager.SessionSnapshot;
 import com.gpumesh.model.DomainTypes.FinishReason;
 import com.gpumesh.model.ModelCatalogRegistry;
 import com.gpumesh.model.ModelCatalogRegistry.ModelCatalogEntry;
@@ -186,12 +187,22 @@ public class SessionController {
         if (existing.isPresent()) {
             return ResponseEntity.ok(turnResponse(sessionId, idempotencyKey, existing.get(), true));
         }
+        SessionSnapshot snapshot;
+        try {
+            snapshot = tokenCommitManager.snapshot(sessionId);
+        } catch (IllegalArgumentException notTracked) {
+            tokenEventService.ensureSession(sessionId);
+            snapshot = tokenCommitManager.snapshot(sessionId);
+        }
+        if (snapshot.currentTurnId() != null && !snapshot.turnFinished()) {
+            return error(409, "ACTIVE_TURN",
+                    "Session already has an active turn: " + snapshot.currentTurnId());
+        }
         String prompt = body.path("prompt").asText("");
         if (prompt.isBlank()) {
             return error(400, "INVALID_ARGUMENT", "prompt must not be blank");
         }
         String modelId = textOr(body, "modelId", SessionRepository.DEFAULT_MODEL_ID);
-        tokenEventService.ensureSession(sessionId);
         String turnId = UUID.randomUUID().toString();
         long firstTokenIndex = tokenCommitManager.startTurn(sessionId, turnId);
         int[] promptTokens = orchestrator.tokenizerService().tokenize(modelId, prompt, true);
@@ -226,14 +237,14 @@ public class SessionController {
         String effectiveLastEventId = (lastEventIdHeader == null || lastEventIdHeader.isBlank())
                 ? sessionId + ":0"
                 : lastEventIdHeader.trim();
-        ReconnectPlan plan;
         try {
-            plan = tokenCommitManager.resolveReconnect(sessionId, effectiveLastEventId);
+            // Validate the Last-Event-ID header before the response is committed.
+            tokenCommitManager.resolveReconnect(sessionId, effectiveLastEventId);
         } catch (IllegalArgumentException ex) {
             return ResponseEntity.badRequest().build();
         }
         long replayFloor = parseLastEventIndex(effectiveLastEventId);
-        StreamingResponseBody body = out -> streamEvents(out, sessionId, plan, replayFloor);
+        StreamingResponseBody body = out -> streamEvents(out, sessionId, effectiveLastEventId, replayFloor);
         return ResponseEntity.ok()
                 .contentType(MediaType.parseMediaType("text/event-stream; charset=utf-8"))
                 .header("Cache-Control", "no-cache")
@@ -243,31 +254,34 @@ public class SessionController {
     private void streamEvents(
             OutputStream out,
             String sessionId,
-            ReconnectPlan plan,
+            String lastEventId,
             long replayFloor
     ) throws IOException {
-        if (plan.outcome() == ReconnectOutcome.RESUME_GAP) {
-            Map<String, Object> reset = new LinkedHashMap<>();
-            reset.put("turnId", plan.currentTurnId() == null ? "" : plan.currentTurnId());
-            reset.put("reason", "RESUME_GAP");
-            writeSseEvent(out, "reset", null, objectMapper.writeValueAsString(reset));
-            return;
-        }
-        long lastIndex = replayFloor;
-        if (plan.turnFinished()) {
-            for (PublishedTokenEvent event : plan.replayEvents()) {
-                writeTokenEvent(out, event);
-                lastIndex = Math.max(lastIndex, event.tokenIndex());
+        // Subscribe before resolving replay so no token published during the lookup is lost.
+        try (Subscription subscription = tokenEventService.subscribe(sessionId)) {
+            ReconnectPlan plan = tokenCommitManager.resolveReconnect(sessionId, lastEventId);
+            if (plan.outcome() == ReconnectOutcome.RESUME_GAP) {
+                Map<String, Object> reset = new LinkedHashMap<>();
+                reset.put("turnId", plan.currentTurnId() == null ? "" : plan.currentTurnId());
+                reset.put("reason", "RESUME_GAP");
+                writeSseEvent(out, "reset", null, objectMapper.writeValueAsString(reset));
+                return;
             }
-            writeCompleteEvent(out, plan.currentTurnId(), plan.finishReason(), lastIndex);
-            return;
-        }
-        Subscription subscription = tokenEventService.subscribe(sessionId);
-        try {
+            long lastIndex = replayFloor;
+            if (plan.turnFinished()) {
+                for (PublishedTokenEvent event : plan.replayEvents()) {
+                    if (event.tokenIndex() > lastIndex) {
+                        writeTokenEvent(out, event);
+                        lastIndex = event.tokenIndex();
+                    }
+                }
+                writeCompleteEvent(out, plan.currentTurnId(), plan.finishReason(), lastIndex);
+                return;
+            }
             for (PublishedTokenEvent event : plan.replayEvents()) {
-                if (event.tokenIndex() > replayFloor) {
+                if (event.tokenIndex() > lastIndex) {
                     writeTokenEvent(out, event);
-                    lastIndex = Math.max(lastIndex, event.tokenIndex());
+                    lastIndex = event.tokenIndex();
                 }
             }
             long deadline = System.nanoTime() + STREAM_WAIT_NANOS;
@@ -282,15 +296,13 @@ public class SessionController {
                     return;
                 }
                 PublishedTokenEvent event = item.event();
-                if (event != null && event.tokenIndex() > replayFloor) {
+                if (event != null && event.tokenIndex() > lastIndex) {
                     writeTokenEvent(out, event);
-                    lastIndex = Math.max(lastIndex, event.tokenIndex());
+                    lastIndex = event.tokenIndex();
                 }
             }
         } catch (InterruptedException ex) {
             Thread.currentThread().interrupt();
-        } finally {
-            subscription.close();
         }
     }
 
