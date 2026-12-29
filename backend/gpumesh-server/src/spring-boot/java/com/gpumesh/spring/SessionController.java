@@ -3,6 +3,8 @@ package com.gpumesh.spring;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.gpumesh.control.JobOrchestrator;
+import com.gpumesh.control.NodeManager;
+import com.gpumesh.control.NodeManager.NodeView;
 import com.gpumesh.control.TokenCommitManager;
 import com.gpumesh.control.TokenCommitManager.PublishedTokenEvent;
 import com.gpumesh.control.TokenCommitManager.ReconnectOutcome;
@@ -29,6 +31,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -60,6 +63,7 @@ public class SessionController {
     private static final long STREAM_WAIT_NANOS = TimeUnit.SECONDS.toNanos(30);
 
     private final JobOrchestrator orchestrator;
+    private final NodeManager nodeManager;
     private final ModelCatalogRegistry modelCatalog;
     private final TokenCommitManager tokenCommitManager;
     private final KvAdmissionController kvAdmissionController;
@@ -69,6 +73,7 @@ public class SessionController {
 
     public SessionController(
             JobOrchestrator orchestrator,
+            NodeManager nodeManager,
             ModelCatalogRegistry modelCatalog,
             TokenCommitManager tokenCommitManager,
             KvAdmissionController kvAdmissionController,
@@ -77,12 +82,24 @@ public class SessionController {
             ObjectMapper objectMapper
     ) {
         this.orchestrator = orchestrator;
+        this.nodeManager = nodeManager;
         this.modelCatalog = modelCatalog;
         this.tokenCommitManager = tokenCommitManager;
         this.kvAdmissionController = kvAdmissionController;
         this.sessionRepository = sessionRepository;
         this.tokenEventService = tokenEventService;
         this.objectMapper = objectMapper;
+    }
+
+    @GetMapping
+    public Map<String, Object> listSessions() {
+        List<Map<String, Object>> sessions = new ArrayList<>();
+        for (SessionRecord record : sessionRepository.listSessions()) {
+            sessions.add(sessionMap(record));
+        }
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("sessions", sessions);
+        return out;
     }
 
     @PostMapping
@@ -105,27 +122,43 @@ public class SessionController {
                 entry.headDim(),
                 KvDtype.valueOf(entry.kvDtype()));
         long requiredBytes = shape.bytesForFullContext(entry.totalLayers(), nCtx);
+        String targetNodeId = selectTargetNode(requiredBytes);
+        NodeView targetNode = nodeManager.getNode(targetNodeId).orElse(null);
         AdmissionResult admission = kvAdmissionController.admitSession(
                 sessionId,
-                "local",
+                targetNodeId,
                 requiredBytes,
                 System.currentTimeMillis());
         if (admission.status() == AdmissionStatus.REJECTED_INSUFFICIENT_KV) {
             return error(409, "REJECTED_INSUFFICIENT_KV", "Insufficient KV cache capacity");
         }
+        try {
+            sessionRepository.createSession(sessionId, modelId, nCtx, seed);
+            tokenCommitManager.createSession(sessionId, 1L);
+            tokenEventService.registerSessionModel(sessionId, modelId);
+        } catch (RuntimeException ex) {
+            kvAdmissionController.releaseSession(sessionId);
+            throw ex;
+        }
         for (String evicted : admission.evictedSessionIds()) {
+            // §9.3 rule 1: free KV on idle eviction while keeping session usable for lazy re-prefill.
             sessionRepository.updateSessionState(evicted, "EVICTED");
         }
-        sessionRepository.createSession(sessionId, modelId, nCtx, seed);
-        tokenCommitManager.createSession(sessionId, 1L);
         long bytesPerLayer = Math.max(1L, entry.sizeBytes() / entry.totalLayers());
+        GpuBackendType backend = resolveBackend(targetNode);
+        long vramTotal = targetNode != null && targetNode.capabilities() != null
+                ? targetNode.capabilities().vramTotalBytes() : 0L;
+        long vramFree = targetNode != null && targetNode.capabilities() != null
+                ? targetNode.capabilities().vramAvailableBytes() : 0L;
         OffloadPlan placement = orchestrator.planGpuPlacement(
                 ModelArchitecture.fromString(entry.architecture()),
-                new NodeGpuCapacity("local", GpuBackendType.CPU, 0L, 0L, 10),
+                new NodeGpuCapacity(targetNodeId, backend, vramTotal, vramFree, 10),
                 entry.totalLayers(),
                 bytesPerLayer,
-                0L);
+                requiredBytes);
         Map<String, Object> placementMap = new LinkedHashMap<>();
+        placementMap.put("nodeId", targetNodeId);
+        placementMap.put("backend", backend.name());
         placementMap.put("gpuOffloadLayers", placement.gpuOffloadLayers());
         placementMap.put("cpuFallbackLayers", placement.cpuFallbackLayers());
         placementMap.put("estimatedVramUsedBytes", placement.estimatedVramUsedBytes());
@@ -135,6 +168,7 @@ public class SessionController {
         out.put("state", "CREATED");
         out.put("nCtx", nCtx);
         out.put("seed", seed);
+        out.put("kvNodeId", targetNodeId);
         out.put("kvReservedBytes", admission.reservedBytes());
         out.put("kvEvictedSessionIds", admission.evictedSessionIds());
         out.put("placement", placementMap);
@@ -147,14 +181,28 @@ public class SessionController {
         if (session.isEmpty()) {
             return error(404, "NOT_FOUND", "Unknown session: " + sessionId);
         }
-        SessionRecord record = session.get();
+        return ResponseEntity.ok(sessionMap(session.get()));
+    }
+
+    @PostMapping("/{sessionId}/cancel")
+    public ResponseEntity<Map<String, Object>> cancelSession(@PathVariable String sessionId) {
+        Optional<SessionRecord> session = sessionRepository.getSession(sessionId);
+        if (session.isEmpty()) {
+            return error(404, "NOT_FOUND", "Unknown session: " + sessionId);
+        }
+        tokenEventService.ensureSession(sessionId);
+        SessionSnapshot snapshot = tokenCommitManager.snapshot(sessionId);
+        if (snapshot.currentTurnId() != null && !snapshot.turnFinished()) {
+            tokenCommitManager.completeTurn(sessionId, FinishReason.CANCELLED);
+            sessionRepository.updateTurnFinishReason(snapshot.currentTurnId(), FinishReason.CANCELLED.name());
+            tokenEventService.notifyTurnClosed(sessionId, snapshot.currentTurnId(), FinishReason.CANCELLED);
+        }
+        kvAdmissionController.releaseSession(sessionId);
+        sessionRepository.updateSessionState(sessionId, "CANCELLED");
         Map<String, Object> out = new LinkedHashMap<>();
-        out.put("sessionId", record.sessionId());
-        out.put("state", record.state());
-        out.put("nCtx", record.nCtx());
-        out.put("seed", record.seed());
-        out.put("persistedThroughIndex", record.persistedThroughIndex());
-        return ResponseEntity.ok(out);
+        out.put("sessionId", sessionId);
+        out.put("state", "CANCELLED");
+        return ResponseEntity.accepted().body(out);
     }
 
     @DeleteMapping("/{sessionId}")
@@ -162,11 +210,21 @@ public class SessionController {
         if (sessionRepository.getSession(sessionId).isEmpty()) {
             return error(404, "NOT_FOUND", "Unknown session: " + sessionId);
         }
+        try {
+            SessionSnapshot snapshot = tokenCommitManager.snapshot(sessionId);
+            if (snapshot.currentTurnId() != null && !snapshot.turnFinished()) {
+                tokenCommitManager.completeTurn(sessionId, FinishReason.CANCELLED);
+                sessionRepository.updateTurnFinishReason(snapshot.currentTurnId(), FinishReason.CANCELLED.name());
+                tokenEventService.notifyTurnClosed(sessionId, snapshot.currentTurnId(), FinishReason.CANCELLED);
+            }
+        } catch (IllegalArgumentException ignored) {
+            // Session was not loaded in memory.
+        }
         kvAdmissionController.releaseSession(sessionId);
-        sessionRepository.updateSessionState(sessionId, "EVICTED");
+        sessionRepository.updateSessionState(sessionId, "CLOSED");
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("sessionId", sessionId);
-        out.put("state", "EVICTED");
+        out.put("state", "CLOSED");
         return ResponseEntity.ok(out);
     }
 
@@ -202,27 +260,36 @@ public class SessionController {
         if (prompt.isBlank()) {
             return error(400, "INVALID_ARGUMENT", "prompt must not be blank");
         }
-        String modelId = textOr(body, "modelId", SessionRepository.DEFAULT_MODEL_ID);
+        String modelId = session.get().modelId();
         String turnId = UUID.randomUUID().toString();
         long firstTokenIndex = tokenCommitManager.startTurn(sessionId, turnId);
-        int[] promptTokens = orchestrator.tokenizerService().tokenize(modelId, prompt, true);
-        boolean inserted = sessionRepository.insertTurn(
-                sessionId,
-                turnId,
-                idempotencyKey,
-                prompt,
-                promptTokens,
-                (int) firstTokenIndex);
+        int[] promptTokens;
+        boolean inserted;
+        try {
+            promptTokens = orchestrator.tokenizerService().tokenize(modelId, prompt, true);
+            inserted = sessionRepository.insertTurn(
+                    sessionId,
+                    turnId,
+                    idempotencyKey,
+                    prompt,
+                    promptTokens,
+                    (int) firstTokenIndex);
+        } catch (RuntimeException ex) {
+            tokenCommitManager.abortTurn(sessionId, turnId);
+            throw ex;
+        }
         if (!inserted) {
+            tokenCommitManager.abortTurn(sessionId, turnId);
             Optional<TurnRecord> raced = sessionRepository.findTurn(sessionId, idempotencyKey);
             if (raced.isPresent()) {
                 return ResponseEntity.ok(turnResponse(sessionId, idempotencyKey, raced.get(), true));
             }
             return error(409, "IDEMPOTENCY_CONFLICT", "Duplicate Idempotency-Key");
         }
-        sessionRepository.updateSessionState(sessionId, "DECODING");
+        kvAdmissionController.markActive(sessionId, System.currentTimeMillis());
+        sessionRepository.updateSessionState(sessionId, "GENERATING");
         TurnRecord turn = new TurnRecord(turnId, prompt, promptTokens, (int) firstTokenIndex, null);
-        return ResponseEntity.ok(turnResponse(sessionId, idempotencyKey, turn, false));
+        return ResponseEntity.accepted().body(turnResponse(sessionId, idempotencyKey, turn, false));
     }
 
     @GetMapping(value = "/{sessionId}/stream", produces = "text/event-stream")
@@ -382,6 +449,66 @@ public class SessionController {
         if (turn.finishReason() != null) {
             out.put("finishReason", turn.finishReason());
         }
+        return out;
+    }
+
+    private String selectTargetNode(long requiredBytes) {
+        List<NodeView> schedulable = nodeManager.listNodes().stream()
+                .filter(NodeView::isSchedulable)
+                .sorted(Comparator.comparing(NodeView::nodeId))
+                .toList();
+        String bestMeteredNode = null;
+        long bestFreeBytes = -1L;
+        for (NodeView node : schedulable) {
+            long budget = kvAdmissionController.hasNodeBudget(node.nodeId())
+                    ? kvAdmissionController.nodeBudget(node.nodeId())
+                    : deriveBudget(node);
+            if (budget <= 0L) {
+                continue;
+            }
+            if (!kvAdmissionController.hasNodeBudget(node.nodeId())) {
+                kvAdmissionController.setNodeKvBudget(node.nodeId(), budget);
+            }
+            long free = Math.max(0L, budget - kvAdmissionController.reservedBytes(node.nodeId()));
+            if (free > bestFreeBytes) {
+                bestFreeBytes = free;
+                bestMeteredNode = node.nodeId();
+            }
+        }
+        // Only fall back to "local" when no metered cluster node is registered.
+        return bestMeteredNode != null ? bestMeteredNode : "local";
+    }
+
+    private static long deriveBudget(NodeView node) {
+        if (node.capabilities() == null) {
+            return 0L;
+        }
+        if (node.capabilities().vramAvailableBytes() > 0L) {
+            return node.capabilities().vramAvailableBytes();
+        }
+        return Math.max(0L, node.capabilities().ramAvailableBytes());
+    }
+
+    private static GpuBackendType resolveBackend(NodeView node) {
+        if (node == null || node.capabilities() == null || node.capabilities().computeBackend() == null) {
+            return GpuBackendType.CPU;
+        }
+        return switch (node.capabilities().computeBackend().trim().toUpperCase(java.util.Locale.ROOT)) {
+            case "CUDA" -> GpuBackendType.CUDA;
+            case "VULKAN" -> GpuBackendType.VULKAN;
+            default -> GpuBackendType.CPU;
+        };
+    }
+
+    private static Map<String, Object> sessionMap(SessionRecord record) {
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("sessionId", record.sessionId());
+        out.put("modelId", record.modelId());
+        out.put("state", record.state());
+        out.put("nCtx", record.nCtx());
+        out.put("seed", record.seed());
+        out.put("persistedThroughIndex", record.persistedThroughIndex());
+        out.put("tokenIndexReserved", record.tokenIndexReserved());
         return out;
     }
 

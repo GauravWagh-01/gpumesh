@@ -90,6 +90,7 @@ public class CoordinatorTokenPersistence
                 sessionId,
                 events,
                 session.persistedThroughIndex(),
+                session.tokenIndexReserved(),
                 currentTurnId,
                 finishReason);
     }

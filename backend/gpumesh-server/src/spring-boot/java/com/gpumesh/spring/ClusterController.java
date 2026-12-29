@@ -39,6 +39,7 @@ public class ClusterController {
     private final NodeManager nodeManager;
     private final NodeRepository nodeRepository;
     private final NodeEnrollmentService enrollmentService;
+    private final NodeControlGrpcService nodeControlGrpcService;
     private final ModelCatalogRegistry modelCatalog;
     private final PipelineLifecycleManager pipelineLifecycleManager;
     private final PipelineRepository pipelineRepository;
@@ -49,6 +50,7 @@ public class ClusterController {
             NodeManager nodeManager,
             NodeRepository nodeRepository,
             NodeEnrollmentService enrollmentService,
+            NodeControlGrpcService nodeControlGrpcService,
             ModelCatalogRegistry modelCatalog,
             PipelineLifecycleManager pipelineLifecycleManager,
             PipelineRepository pipelineRepository,
@@ -58,6 +60,7 @@ public class ClusterController {
         this.nodeManager = nodeManager;
         this.nodeRepository = nodeRepository;
         this.enrollmentService = enrollmentService;
+        this.nodeControlGrpcService = nodeControlGrpcService;
         this.modelCatalog = modelCatalog;
         this.pipelineLifecycleManager = pipelineLifecycleManager;
         this.pipelineRepository = pipelineRepository;
@@ -88,10 +91,38 @@ public class ClusterController {
     }
 
     @PostMapping("/api/v1/nodes/{nodeId}/drain")
-    public ResponseEntity<Map<String, Object>> drainNode(@PathVariable String nodeId) {
+    public ResponseEntity<Map<String, Object>> drainNode(
+            @PathVariable String nodeId,
+            @RequestBody(required = false) JsonNode body
+    ) {
+        int deadlineSeconds = body == null ? 120 : body.path("deadlineSeconds").asInt(120);
+        boolean force = body != null && body.path("force").asBoolean(false);
         try {
-            NodeView view = nodeManager.drainNode(nodeId);
+            NodeView view = nodeManager.drainNode(nodeId, deadlineSeconds, force);
             nodeRepository.updateNodeState(nodeId, view.state().name(), "drain", Instant.now());
+            nodeControlGrpcService.sendDrain(nodeId, deadlineSeconds * 1000, force, "admin_drain");
+            return ResponseEntity.accepted().body(nodeMap(view));
+        } catch (RuntimeException ex) {
+            return error(404, "NOT_FOUND", ex.getMessage() == null ? "Unknown node" : ex.getMessage());
+        }
+    }
+
+    @PostMapping("/api/v1/nodes/{nodeId}/revoke")
+    public ResponseEntity<Map<String, Object>> revokeNode(@PathVariable String nodeId) {
+        try {
+            NodeView before = nodeManager.requireNodeView(nodeId);
+            enrollmentService.revokeNode(nodeId);
+            NodeView view = nodeManager.revokeNode(nodeId);
+            Instant now = Instant.now();
+            nodeRepository.updateNodeState(nodeId, view.state().name(), "certificate_revoked", now);
+            if (before.activeCertSerial() != null && !before.activeCertSerial().isBlank()) {
+                nodeRepository.revokeCertificate(before.activeCertSerial(), now);
+            }
+            for (String serial : enrollmentService.revokedSerials()) {
+                nodeRepository.revokeCertificate(serial, now);
+            }
+            nodeControlGrpcService.disconnectNode(nodeId);
+            nodeControlGrpcService.broadcastRevocationList(enrollmentService.revokedSerials());
             return ResponseEntity.ok(nodeMap(view));
         } catch (RuntimeException ex) {
             return error(404, "NOT_FOUND", ex.getMessage() == null ? "Unknown node" : ex.getMessage());

@@ -1,0 +1,14 @@
+# Keep the Docker build context small and free of local build outputs/secrets.
+.git
+models
+third_party
+compute-engine/build
+backend
+apps
+docs
+tests
+infrastructure
+shared/schemas
+*.zip
+review.txt
+deploy/docker/worker/.env

@@ -7,6 +7,19 @@
 
 namespace gpumesh {
 
+namespace {
+
+[[nodiscard]] bool is_zero_turn_id(const std::array<uint8_t, 16>& turn_id) noexcept {
+    for (uint8_t b : turn_id) {
+        if (b != 0u) {
+            return false;
+        }
+    }
+    return true;
+}
+
+} // namespace
+
 BatchScheduler::BatchScheduler(BatchSchedulerConfig config)
     : config_(config),
       pipeline_generation_atomic_(config.pipeline_generation_id) {
@@ -284,10 +297,16 @@ bool BatchScheduler::on_decode_token(uint64_t session_id,
                                      uint32_t next_sequence_pos,
                                      int32_t token_id,
                                      ExecutionStatus status,
-                                     uint64_t generation_id) {
+                                     uint64_t generation_id,
+                                     std::array<uint8_t, 16> turn_id) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (generation_id != config_.pipeline_generation_id) {
         stale_generation_drops_atomic_.fetch_add(1u, std::memory_order_acq_rel);
+        return false;
+    }
+
+    if (!is_zero_turn_id(turn_id) &&
+        cancelled_turns_.find(CancelledTurnKey{session_id, turn_id}) != cancelled_turns_.end()) {
         return false;
     }
 
@@ -297,7 +316,10 @@ bool BatchScheduler::on_decode_token(uint64_t session_id,
     }
 
     SessionState& s = it->second;
-    if (s.turn_cancelled) {
+    if (s.turn_cancelled || !s.awaiting_token) {
+        return false;
+    }
+    if (!is_zero_turn_id(s.turn_id) && !is_zero_turn_id(turn_id) && s.turn_id != turn_id) {
         return false;
     }
 
@@ -347,6 +369,9 @@ bool BatchScheduler::cancel_session(uint64_t session_id) {
     const auto it = sessions_.find(session_id);
     if (it == sessions_.end()) {
         return false;
+    }
+    if (!is_zero_turn_id(it->second.turn_id)) {
+        cancelled_turns_.insert(CancelledTurnKey{session_id, it->second.turn_id});
     }
     sessions_.erase(it);
     preemption_counts_.erase(session_id);
@@ -420,13 +445,21 @@ bool BatchScheduler::preempt_for_kv_pressure(PreemptedSessionInfo& out_preempted
     }
 
     const uint64_t victim_id = victim->session_id;
-    const uint32_t new_count = victim->preemption_count + 1u;
-    preemption_counts_[victim_id] = new_count;
+    const bool was_idle = victim->is_idle;
+    // §9.3 rule 1: normal LRU idle eviction does NOT count toward the
+    // emergency preemption thrash limit (rules 3-4).
+    uint32_t new_count = victim->preemption_count;
+    bool kv_exhausted = false;
+    if (!was_idle) {
+        new_count = victim->preemption_count + 1u;
+        preemption_counts_[victim_id] = new_count;
+        kv_exhausted = (new_count >= config_.max_preemptions_per_session);
+    }
 
     out_preempted.session_id = victim->session_id;
     out_preempted.session_id_str = victim->session_id_str;
     out_preempted.preemption_count = new_count;
-    out_preempted.kv_exhausted = (new_count >= config_.max_preemptions_per_session);
+    out_preempted.kv_exhausted = kv_exhausted;
     out_preempted.committed_tokens = std::move(victim->committed_tokens);
 
     sessions_.erase(victim_id);
@@ -455,6 +488,7 @@ void BatchScheduler::set_pipeline_generation(uint64_t generation_id) {
     }
     sessions_.clear();
     preemption_counts_.clear();
+    cancelled_turns_.clear();
 }
 
 uint64_t BatchScheduler::pipeline_generation_id() const noexcept {

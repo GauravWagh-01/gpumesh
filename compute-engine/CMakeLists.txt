@@ -5,6 +5,7 @@ option(GPUMESH_BUILD_TESTS "Build GPUmesh unit and simulation tests" ON)
 option(GPUMESH_ENABLE_LLAMA_CPP "Enable the live llama.cpp backend (requires a local llama.cpp clone and prebuilt libraries)" OFF)
 option(GPUMESH_ENABLE_CUDA "Enable CUDA device probing/offload support (dynamic CUDA driver probe; forwards GGML_CUDA to llama.cpp)" OFF)
 option(GPUMESH_ENABLE_VULKAN "Enable Vulkan device probing/offload support (dynamic Vulkan loader probe; forwards GGML_VULKAN to llama.cpp)" OFF)
+option(GPUMESH_ENABLE_GRPC "Enable C++ gRPC++/Protobuf control-plane client for Spring Boot NodeEnrollment/NodeControl" ON)
 set(GPUMESH_LLAMA_CPP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/llama.cpp"
     CACHE PATH "Path to a local llama.cpp clone")
 set(GPUMESH_LLAMA_CPP_BUILD_DIR "${GPUMESH_LLAMA_CPP_DIR}/build"
@@ -307,6 +308,68 @@ if(WIN32)
 endif()
 target_compile_features(gpumesh_daemon_lib PUBLIC cxx_std_20)
 gpumesh_apply_warnings(gpumesh_daemon_lib)
+
+# Optional gRPC++ / Protobuf control-plane client for unified Spring Boot coordinator (:9444 / :9443).
+set(GPUMESH_GRPC_ACTIVE OFF)
+if(GPUMESH_ENABLE_GRPC)
+    if(WIN32)
+        get_filename_component(_gpumesh_cxx_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+        get_filename_component(_ucrt_root "${_gpumesh_cxx_bin}/.." ABSOLUTE)
+        if(EXISTS "${_ucrt_root}/include/zlib.h")
+            set(ZLIB_ROOT "${_ucrt_root}")
+            set(ZLIB_INCLUDE_DIR "${_ucrt_root}/include" CACHE PATH "zlib include dir" FORCE)
+            if(EXISTS "${_ucrt_root}/lib/libz.dll.a")
+                set(ZLIB_LIBRARY "${_ucrt_root}/lib/libz.dll.a" CACHE FILEPATH "zlib library" FORCE)
+            elseif(EXISTS "${_ucrt_root}/lib/libz.a")
+                set(ZLIB_LIBRARY "${_ucrt_root}/lib/libz.a" CACHE FILEPATH "zlib library" FORCE)
+            endif()
+        endif()
+    endif()
+    find_package(ZLIB QUIET)
+    find_package(Protobuf CONFIG QUIET)
+    find_package(gRPC CONFIG QUIET)
+    if(NOT Protobuf_FOUND)
+        find_package(Protobuf QUIET)
+    endif()
+    set(_gpumesh_proto_file "${CMAKE_CURRENT_SOURCE_DIR}/../shared/protobuf/gpumesh_v2_control.proto")
+    find_program(_gpumesh_protoc NAMES protoc)
+    find_program(_gpumesh_grpc_cpp_plugin NAMES grpc_cpp_plugin)
+    if(Protobuf_FOUND AND gRPC_FOUND AND EXISTS "${_gpumesh_proto_file}" AND _gpumesh_protoc AND _gpumesh_grpc_cpp_plugin)
+        set(_gpumesh_gen_dir "${CMAKE_CURRENT_BINARY_DIR}/generated")
+        file(MAKE_DIRECTORY "${_gpumesh_gen_dir}")
+        set(_gpumesh_pb_cc "${_gpumesh_gen_dir}/gpumesh_v2_control.pb.cc")
+        set(_gpumesh_pb_h "${_gpumesh_gen_dir}/gpumesh_v2_control.pb.h")
+        set(_gpumesh_grpc_cc "${_gpumesh_gen_dir}/gpumesh_v2_control.grpc.pb.cc")
+        set(_gpumesh_grpc_h "${_gpumesh_gen_dir}/gpumesh_v2_control.grpc.pb.h")
+        add_custom_command(
+            OUTPUT "${_gpumesh_pb_cc}" "${_gpumesh_pb_h}" "${_gpumesh_grpc_cc}" "${_gpumesh_grpc_h}"
+            COMMAND "${_gpumesh_protoc}"
+                "--proto_path=${CMAKE_CURRENT_SOURCE_DIR}/../shared/protobuf"
+                "--cpp_out=${_gpumesh_gen_dir}"
+                "--grpc_out=${_gpumesh_gen_dir}"
+                "--plugin=protoc-gen-grpc=${_gpumesh_grpc_cpp_plugin}"
+                "${_gpumesh_proto_file}"
+            DEPENDS "${_gpumesh_proto_file}"
+            COMMENT "Generating C++ protobuf/gRPC stubs for gpumesh_v2_control.proto"
+            VERBATIM
+        )
+        add_library(gpumesh_control_grpc_proto STATIC
+            "${_gpumesh_pb_cc}"
+            "${_gpumesh_grpc_cc}"
+        )
+        target_include_directories(gpumesh_control_grpc_proto PUBLIC "${_gpumesh_gen_dir}")
+        target_link_libraries(gpumesh_control_grpc_proto PUBLIC gRPC::grpc++ protobuf::libprotobuf)
+        target_compile_features(gpumesh_control_grpc_proto PUBLIC cxx_std_20)
+
+        target_sources(gpumesh_daemon_lib PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/daemon/src/daemon_grpc_client.cpp")
+        target_compile_definitions(gpumesh_daemon_lib PUBLIC GPUMESH_ENABLE_GRPC=1)
+        target_link_libraries(gpumesh_daemon_lib PUBLIC gpumesh_control_grpc_proto gRPC::grpc++ protobuf::libprotobuf)
+        set(GPUMESH_GRPC_ACTIVE ON)
+        message(STATUS "GPUmesh gRPC++ control-plane client enabled (protoc=${_gpumesh_protoc})")
+    else()
+        message(STATUS "GPUmesh gRPC++ disabled (Protobuf/gRPC/plugin or proto missing)")
+    endif()
+endif()
 
 add_executable(gpumesh-worker-daemon
     "${CMAKE_CURRENT_SOURCE_DIR}/daemon/src/worker_daemon_main.cpp"

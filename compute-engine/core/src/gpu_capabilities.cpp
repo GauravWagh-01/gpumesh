@@ -106,6 +106,10 @@ using CuDeviceGetCountFn = int (*)(int*);
 using CuDeviceGetFn = int (*)(int*, int);
 using CuDeviceGetNameFn = int (*)(char*, int, int);
 using CuDeviceTotalMemFn = int (*)(uint64_t*, int);
+using CuDevicePrimaryCtxRetainFn = int (*)(void**, int);
+using CuDevicePrimaryCtxReleaseFn = int (*)(int);
+using CuCtxPushCurrentFn = int (*)(void*);
+using CuCtxPopCurrentFn = int (*)(void**);
 using CuMemGetInfoFn = int (*)(uint64_t*, uint64_t*);
 
 CudaProbe probe_cuda_runtime() {
@@ -134,6 +138,14 @@ CudaProbe probe_cuda_runtime() {
         symbol_as<CuDeviceGetNameFn>(load_dynamic_symbol(lib, "cuDeviceGetName"));
     const auto cu_device_total_mem =
         symbol_as<CuDeviceTotalMemFn>(load_dynamic_symbol(lib, "cuDeviceTotalMem_v2"));
+    const auto cu_primary_ctx_retain =
+        symbol_as<CuDevicePrimaryCtxRetainFn>(load_dynamic_symbol(lib, "cuDevicePrimaryCtxRetain"));
+    const auto cu_primary_ctx_release =
+        symbol_as<CuDevicePrimaryCtxReleaseFn>(load_dynamic_symbol(lib, "cuDevicePrimaryCtxRelease_v2"));
+    const auto cu_ctx_push_current =
+        symbol_as<CuCtxPushCurrentFn>(load_dynamic_symbol(lib, "cuCtxPushCurrent_v2"));
+    const auto cu_ctx_pop_current =
+        symbol_as<CuCtxPopCurrentFn>(load_dynamic_symbol(lib, "cuCtxPopCurrent_v2"));
     const auto cu_mem_get_info =
         symbol_as<CuMemGetInfoFn>(load_dynamic_symbol(lib, "cuMemGetInfo_v2"));
 
@@ -160,6 +172,17 @@ CudaProbe probe_cuda_runtime() {
                 }
             }
             if (cu_mem_get_info != nullptr) {
+                void* retained_ctx = nullptr;
+                bool ctx_pushed = false;
+                if (cu_primary_ctx_retain != nullptr && cu_ctx_push_current != nullptr &&
+                    cu_primary_ctx_retain(&retained_ctx, device) == 0 && retained_ctx != nullptr) {
+                    if (cu_ctx_push_current(retained_ctx) == 0) {
+                        ctx_pushed = true;
+                    } else if (cu_primary_ctx_release != nullptr) {
+                        cu_primary_ctx_release(device);
+                        retained_ctx = nullptr;
+                    }
+                }
                 uint64_t free_bytes = 0;
                 uint64_t total_bytes = 0;
                 if (cu_mem_get_info(&free_bytes, &total_bytes) == 0) {
@@ -167,6 +190,13 @@ CudaProbe probe_cuda_runtime() {
                     if (probe.vram_total == 0u) {
                         probe.vram_total = total_bytes;
                     }
+                }
+                if (ctx_pushed && cu_ctx_pop_current != nullptr) {
+                    void* popped = nullptr;
+                    cu_ctx_pop_current(&popped);
+                }
+                if (retained_ctx != nullptr && cu_primary_ctx_release != nullptr) {
+                    cu_primary_ctx_release(device);
                 }
             }
             if (probe.vram_total == 0u) {
@@ -194,8 +224,9 @@ using VkInstance = void*;
 using VkPhysicalDevice = void*;
 constexpr VkResult kVkSuccess = 0;
 constexpr uint32_t kVkDeviceLocalHeapBit = 1u << 0;
+constexpr uint32_t kVkPhysicalDeviceTypeDiscreteGpu = 2u;
 constexpr int32_t kVkStructureTypeMemoryProperties2 = 1000059001;
-constexpr int32_t kVkStructureTypeMemoryBudgetExt = 1000287003;
+constexpr int32_t kVkStructureTypeMemoryBudgetExt = 1000237000;
 
 struct VkApplicationInfo {
     int32_t s_type;
@@ -398,7 +429,7 @@ VulkanProbe probe_vulkan_runtime() {
             if (enumerate_devices(instance, &query_count, devices.data()) == kVkSuccess &&
                 query_count > 0u) {
                 VkPhysicalDevice dev = devices[0];
-                probe.device_found = true;
+                std::string chosen_name;
                 if (get_props != nullptr) {
                     struct PropertiesPrefix {
                         uint32_t api_version;
@@ -408,15 +439,29 @@ VulkanProbe probe_vulkan_runtime() {
                         uint32_t device_type;
                         char device_name[256];
                     };
-                    alignas(8) unsigned char raw_props[2048] = {};
-                    get_props(dev, raw_props);
-                    PropertiesPrefix prefix{};
-                    std::memcpy(&prefix, raw_props, sizeof(prefix));
-                    prefix.device_name[sizeof(prefix.device_name) - 1u] = '\0';
-                    if (prefix.device_name[0] != '\0') {
-                        probe.device_name = prefix.device_name;
+                    // Prefer a discrete GPU over an integrated GPU when both are present.
+                    bool found_discrete = false;
+                    for (uint32_t i = 0u; i < query_count; ++i) {
+                        alignas(8) unsigned char raw_props[2048] = {};
+                        get_props(devices[i], raw_props);
+                        PropertiesPrefix prefix{};
+                        std::memcpy(&prefix, raw_props, sizeof(prefix));
+                        prefix.device_name[sizeof(prefix.device_name) - 1u] = '\0';
+                        if (i == 0u) {
+                            dev = devices[i];
+                            chosen_name = prefix.device_name;
+                        }
+                        if (prefix.device_type == kVkPhysicalDeviceTypeDiscreteGpu) {
+                            dev = devices[i];
+                            chosen_name = prefix.device_name;
+                            found_discrete = true;
+                            break;
+                        }
                     }
+                    static_cast<void>(found_discrete);
+                    probe.device_name = chosen_name;
                 }
+                probe.device_found = true;
                 if (probe.device_name.empty()) {
                     probe.device_name = "Vulkan";
                 }

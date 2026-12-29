@@ -83,7 +83,8 @@ public:
                          uint32_t next_sequence_pos,
                          int32_t token_id,
                          ExecutionStatus status,
-                         uint64_t generation_id);
+                         uint64_t generation_id,
+                         std::array<uint8_t, 16> turn_id = {});
 
     bool on_credit(uint64_t batch_id, uint64_t generation_id);
 
@@ -139,6 +140,23 @@ private:
         std::vector<int32_t> committed_tokens{};
     };
 
+    struct CancelledTurnKey {
+        uint64_t session_id = 0;
+        std::array<uint8_t, 16> turn_id{};
+        bool operator==(const CancelledTurnKey& other) const noexcept {
+            return session_id == other.session_id && turn_id == other.turn_id;
+        }
+    };
+    struct CancelledTurnKeyHash {
+        std::size_t operator()(const CancelledTurnKey& key) const noexcept {
+            std::size_t h = std::hash<uint64_t>{}(key.session_id);
+            for (uint8_t b : key.turn_id) {
+                h ^= static_cast<std::size_t>(b) + 0x9e3779b9u + (h << 6u) + (h >> 2u);
+            }
+            return h;
+        }
+    };
+
     BatchSchedulerConfig config_{};
     std::unique_ptr<PagedKvAllocator> kv_allocator_{};
     mutable std::mutex mutex_{};
@@ -151,6 +169,9 @@ private:
     std::unordered_map<uint64_t, SessionState> sessions_{};
     std::unordered_map<uint64_t, uint32_t> preemption_counts_{};
     std::unordered_set<uint64_t> inflight_batch_ids_{};
+    // §6.3 rule 3: tombstone (session_id, turn_id) for cancelled turns so stale
+    // ring returns cannot pollute a subsequent turn on the same session_id.
+    std::unordered_set<CancelledTurnKey, CancelledTurnKeyHash> cancelled_turns_{};
 };
 
 } // namespace gpumesh

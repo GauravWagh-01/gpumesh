@@ -1130,27 +1130,6 @@ BatchExecutionResult LlamaCppBackend::run_batch(const BatchExecutionRequest& req
         if (!p.active) {
             continue;
         }
-        if (p.truncate) {
-            if (!llama_memory_seq_rm(mem, p.state->seq_id,
-                                     static_cast<llama_pos>(p.sequence_pos), -1)) {
-                out.entries[e].result = make_error_result(
-                    kErrPositionMismatch,
-                    "POSITION_MISMATCH: failed to truncate KV cache");
-                p.active = false;
-                continue;
-            }
-            p.state->next_sequence_pos = p.sequence_pos;
-            if (p.phase == BatchPhase::PREFILL) {
-                p.state->prefill_done = false;
-            }
-            if (p.sequence_pos == 0u) {
-                // New turn: counters and sampler state are per turn.
-                p.state->generated_tokens = 0u;
-                if (p.state->sampler != nullptr) {
-                    llama_sampler_reset(p.state->sampler);
-                }
-            }
-        }
         p.batch_indices.reserve(p.rows);
         bool entry_ok = true;
         for (uint32_t i = 0; i < p.rows; ++i) {
@@ -1194,6 +1173,37 @@ BatchExecutionResult LlamaCppBackend::run_batch(const BatchExecutionRequest& req
         llama_batch_ext_free(batch);
         last_error_.clear();
         return out;
+    }
+
+    // Apply KV truncations only after the entire batch built cleanly so a
+    // failed batch construction cannot partially mutate committed KV state.
+    for (size_t e = 0; e < request.entries.size(); ++e) {
+        PreparedEntry& p = prepared[e];
+        if (!p.active || !p.truncate) {
+            continue;
+        }
+        if (!llama_memory_seq_rm(mem, p.state->seq_id,
+                                 static_cast<llama_pos>(p.sequence_pos), -1)) {
+            llama_batch_ext_free(batch);
+            out.entries[e].result = make_error_result(
+                kErrPositionMismatch,
+                "POSITION_MISMATCH: failed to truncate KV cache");
+            out.status = ExecutionStatus::ERROR;
+            out.error_code = kErrPositionMismatch;
+            out.error_message = out.entries[e].result.error_message;
+            return out;
+        }
+        p.state->next_sequence_pos = p.sequence_pos;
+        if (p.phase == BatchPhase::PREFILL) {
+            p.state->prefill_done = false;
+        }
+        if (p.sequence_pos == 0u) {
+            // New turn: counters and sampler state are per turn.
+            p.state->generated_tokens = 0u;
+            if (p.state->sampler != nullptr) {
+                llama_sampler_reset(p.state->sampler);
+            }
+        }
     }
 
     const int32_t rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch);

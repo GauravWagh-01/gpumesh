@@ -149,6 +149,52 @@ class SpringBootPersistenceIntegrationTest {
             waitForNodeReady(jdbc1, node1.nodeId());
             assertEquals("READY", jdbc1.queryForObject(
                     "SELECT state FROM nodes WHERE id = ?::uuid", String.class, node1.nodeId()));
+            // §17 / §22.3 rule 12: heartbeats stay in memory; steady-state heartbeats must NOT write transitions.
+            Integer transitionsBeforeHb = jdbc1.queryForObject(
+                    "SELECT COUNT(*) FROM node_state_transitions WHERE node_id = ?::uuid",
+                    Integer.class, node1.nodeId());
+            control1.onNext(NodeMessage.newBuilder()
+                    .setNodeId(node1.nodeId())
+                    .setHeartbeat(Heartbeat.newBuilder().setSeq(2))
+                    .build());
+            control1.onNext(NodeMessage.newBuilder()
+                    .setNodeId(node1.nodeId())
+                    .setHeartbeat(Heartbeat.newBuilder().setSeq(3))
+                    .build());
+            Thread.sleep(150L);
+            assertEquals(transitionsBeforeHb, jdbc1.queryForObject(
+                    "SELECT COUNT(*) FROM node_state_transitions WHERE node_id = ?::uuid",
+                    Integer.class, node1.nodeId()), "steady-state heartbeats must not insert transition rows");
+
+            // §14.3: spoofing another node's node_id on an mTLS Control stream must be rejected.
+            java.util.concurrent.CountDownLatch spoofErrorLatch = new java.util.concurrent.CountDownLatch(1);
+            java.util.concurrent.atomic.AtomicReference<Throwable> spoofError = new java.util.concurrent.atomic.AtomicReference<>();
+            StreamObserver<NodeMessage> spoofControl = NodeControlGrpc.newStub(node1.channel())
+                    .control(new StreamObserver<>() {
+                        @Override
+                        public void onNext(CoordinatorMessage value) {
+                        }
+
+                        @Override
+                        public void onError(Throwable throwable) {
+                            spoofError.set(throwable);
+                            spoofErrorLatch.countDown();
+                        }
+
+                        @Override
+                        public void onCompleted() {
+                            spoofErrorLatch.countDown();
+                        }
+                    });
+            spoofControl.onNext(NodeMessage.newBuilder()
+                    .setNodeId(java.util.UUID.randomUUID().toString())
+                    .setHeartbeat(Heartbeat.newBuilder().setSeq(1))
+                    .build());
+            assertTrue(spoofErrorLatch.await(10, TimeUnit.SECONDS), "spoofed node_id closes stream");
+            assertNotNull(spoofError.get(), "spoofed node_id returned error");
+            assertEquals(io.grpc.Status.Code.PERMISSION_DENIED,
+                    io.grpc.Status.fromThrowable(spoofError.get()).getCode(),
+                    "spoofed node_id rejected with PERMISSION_DENIED");
 
             // Pipeline persistence via REST + PipelineLifecycleManager/PipelineRepository.
             String pipelineId = java.util.UUID.randomUUID().toString();
@@ -180,7 +226,7 @@ class SpringBootPersistenceIntegrationTest {
                     baseUrl1 + "/api/v1/sessions/" + sessionId + "/messages",
                     "turn-key-1",
                     "{\"prompt\":\"Hello\"}");
-            assertEquals(200, turnResp.statusCode(), turnResp.body());
+            assertEquals(202, turnResp.statusCode(), turnResp.body());
             JsonNode turnJson = mapper.readTree(turnResp.body());
             String turnId = turnJson.path("turnId").asText();
             assertEquals(1, turnJson.path("firstTokenIndex").asInt(), "first turn starts at token 1");
@@ -281,17 +327,17 @@ class SpringBootPersistenceIntegrationTest {
                     "SELECT COUNT(*) FROM session_turns WHERE session_id = ?::uuid",
                     Integer.class, sessionId), "turn count unchanged after restart");
 
-            // New turn continues token indices from persisted history after restart.
+            // New turn continues strictly above token_index_reserved (1024 -> 1025) after restart (§15.1).
             HttpResponse<String> turn2Resp = postJsonWithKey(http,
                     baseUrl2 + "/api/v1/sessions/" + sessionId + "/messages",
                     "turn-key-2",
                     "{\"prompt\":\"Again\"}");
-            assertEquals(200, turn2Resp.statusCode(), turn2Resp.body());
+            assertEquals(202, turn2Resp.statusCode(), turn2Resp.body());
             JsonNode turn2Json = mapper2.readTree(turn2Resp.body());
             String turnId2 = turn2Json.path("turnId").asText();
             assertNotEquals(turnId, turnId2, "new turn id");
-            assertEquals(5, turn2Json.path("firstTokenIndex").asInt(),
-                    "new turn continues at token 5 after restart");
+            assertEquals(1025, turn2Json.path("firstTokenIndex").asInt(),
+                    "new turn resumes above token_index_reserved (1024) after restart");
 
             // Re-enroll on the restarted process and push the next token over mTLS gRPC.
             GrpcServerLifecycle grpc2 = ctx2.getBean(GrpcServerLifecycle.class);
@@ -320,25 +366,39 @@ class SpringBootPersistenceIntegrationTest {
                     .setSessionId(sessionId)
                     .setTurnId(turnId2)
                     .setPipelineGenerationId(1L)
-                    .setTokenIndex(5)
+                    .setTokenIndex(1025)
                     .setTokenId(69)
                     .setFinishReason(FinishReason.FINISH_REASON_STOP_EOS)
                     .setTimestampUnixMs(System.currentTimeMillis())
                     .build());
-            TokenAck ack5 = acks2.poll(10, TimeUnit.SECONDS);
-            assertNotNull(ack5, "TokenAck for token 5 after restart");
-            assertEquals(5, ack5.getCommittedThroughIndex());
+            TokenAck ack1025 = acks2.poll(10, TimeUnit.SECONDS);
+            assertNotNull(ack1025, "TokenAck for token 1025 after restart");
+            assertEquals(1025, ack1025.getCommittedThroughIndex());
             assertEquals(2, jdbc2.queryForObject(
                     "SELECT COUNT(*) FROM session_token_batches WHERE session_id = ?::uuid",
                     Integer.class, sessionId), "second batch persisted after restart");
-            assertEquals(5, jdbc2.queryForObject(
-                    "SELECT first_token_index FROM session_token_batches WHERE session_id = ?::uuid AND first_token_index = 5",
+            assertEquals(1025, jdbc2.queryForObject(
+                    "SELECT first_token_index FROM session_token_batches WHERE session_id = ?::uuid AND first_token_index = 1025",
                     Integer.class, sessionId));
             assertEquals("EOS_TOKEN", jdbc2.queryForObject(
                     "SELECT finish_reason FROM session_turns WHERE id = ?::uuid", String.class, turnId2));
             assertEquals(2, jdbc2.queryForObject(
                     "SELECT COUNT(*) FROM session_turns WHERE session_id = ?::uuid",
                     Integer.class, sessionId));
+
+            // Revoke node2 and confirm subsequent mTLS calls are rejected with PERMISSION_DENIED.
+            HttpResponse<String> revokeResp = postJson(http,
+                    baseUrl2 + "/api/v1/nodes/" + node2.nodeId() + "/revoke", "{}");
+            assertEquals(200, revokeResp.statusCode(), revokeResp.body());
+            boolean rejectedAfterRevoke = false;
+            try {
+                NodeControlGrpc.newBlockingStub(node2.channel())
+                        .withDeadlineAfter(5, TimeUnit.SECONDS)
+                        .renewCertificate(renewReq);
+            } catch (io.grpc.StatusRuntimeException ex) {
+                rejectedAfterRevoke = ex.getStatus().getCode() == io.grpc.Status.Code.PERMISSION_DENIED;
+            }
+            assertTrue(rejectedAfterRevoke, "revoked node rejected with PERMISSION_DENIED");
 
             tokens2.onCompleted();
             node2.channel().shutdownNow();

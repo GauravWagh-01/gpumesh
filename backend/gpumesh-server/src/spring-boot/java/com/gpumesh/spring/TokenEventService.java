@@ -6,42 +6,66 @@ import com.gpumesh.control.TokenCommitManager.CommitResult;
 import com.gpumesh.control.TokenCommitManager.PublishedTokenEvent;
 import com.gpumesh.control.v2.TokenEvent;
 import com.gpumesh.model.DomainTypes.FinishReason;
+import com.gpumesh.scheduler.KvAdmissionController;
+import com.gpumesh.spring.SessionRepository.SessionRecord;
 import com.gpumesh.tokenizer.TokenizerService;
 
 import java.util.List;
 import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
+import org.springframework.beans.factory.DisposableBean;
 import org.springframework.stereotype.Service;
 
 /**
  * Ingests gRPC {@code TokenEvent} frames into {@link TokenCommitManager}, persists
- * committed token batches, and fans out published events to SSE stream subscribers.
+ * committed token batches (every 32 tokens, every 500 ms, and on turn finish per §15.1),
+ * updates KV admission state, and fans out published events to SSE stream subscribers.
  */
 @Service
-public class TokenEventService {
+public class TokenEventService implements DisposableBean {
 
     private static final int SUBSCRIBER_QUEUE_CAPACITY = 1024;
+    private static final long FLUSH_INTERVAL_MS = 500L;
 
     private final TokenCommitManager tokenCommitManager;
     private final CoordinatorTokenPersistence persistence;
     private final SessionRepository sessionRepository;
     private final TokenizerService tokenizerService;
+    private final KvAdmissionController kvAdmissionController;
     private final ConcurrentHashMap<String, CopyOnWriteArrayList<Subscription>> subscribers =
             new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, Long> dirtySinceMs = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, String> sessionModels = new ConcurrentHashMap<>();
+    private final ScheduledExecutorService flushScheduler;
 
     public TokenEventService(
             TokenCommitManager tokenCommitManager,
             CoordinatorTokenPersistence persistence,
             SessionRepository sessionRepository,
-            TokenizerService tokenizerService
+            TokenizerService tokenizerService,
+            KvAdmissionController kvAdmissionController
     ) {
         this.tokenCommitManager = tokenCommitManager;
         this.persistence = persistence;
         this.sessionRepository = sessionRepository;
         this.tokenizerService = tokenizerService;
+        this.kvAdmissionController = kvAdmissionController;
+        this.flushScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "gpumesh-token-flush");
+            t.setDaemon(true);
+            return t;
+        });
+        this.flushScheduler.scheduleAtFixedRate(
+                this::flushExpiredSessions,
+                FLUSH_INTERVAL_MS,
+                FLUSH_INTERVAL_MS,
+                TimeUnit.MILLISECONDS);
     }
 
     /** Ensures a session exists in the in-memory commit manager (restoring from DB when needed). */
@@ -58,8 +82,28 @@ public class TokenEventService {
         }
     }
 
+    /** Records the model ID associated with {@code sessionId} for detokenization. */
+    public void registerSessionModel(String sessionId, String modelId) {
+        if (sessionId != null && !sessionId.isBlank() && modelId != null && !modelId.isBlank()) {
+            sessionModels.put(sessionId, modelId);
+        }
+    }
+
+    /** Notifies SSE subscribers that a turn closed (cancelled, evicted, or deleted). */
+    public void notifyTurnClosed(String sessionId, String turnId, FinishReason finishReason) {
+        dirtySinceMs.remove(sessionId);
+        List<Subscription> list = subscribers.get(sessionId);
+        if (list == null || list.isEmpty()) {
+            return;
+        }
+        for (Subscription subscription : list) {
+            subscription.queue().offer(new StreamItem(null, turnId, finishReason, true));
+        }
+    }
+
     /**
-     * Commits and releases one token event, flushing the token batch when the turn finishes.
+     * Commits and releases one token event, flushing the token batch when the turn finishes
+     * (or on the 32-token / 500 ms boundary per §15.1).
      *
      * @return cumulative committed token index to acknowledge
      */
@@ -82,8 +126,12 @@ public class TokenEventService {
                 event.getTokenId(),
                 finishReason);
         if (result.action() == CommitAction.COMMITTED_ACK) {
+            String modelId = sessionModels.computeIfAbsent(sessionId, id ->
+                    sessionRepository.getSession(id)
+                            .map(SessionRecord::modelId)
+                            .orElse(SessionRepository.DEFAULT_MODEL_ID));
             String text = tokenizerService.detokenize(
-                    SessionRepository.DEFAULT_MODEL_ID,
+                    modelId,
                     new int[]{event.getTokenId()});
             PublishedTokenEvent published = tokenCommitManager.releaseToken(
                     sessionId,
@@ -91,9 +139,19 @@ public class TokenEventService {
                     text);
             boolean finished = finishReason != FinishReason.UNSPECIFIED;
             if (finished) {
+                dirtySinceMs.remove(sessionId);
                 tokenCommitManager.completeTurn(sessionId, finishReason);
                 sessionRepository.updateTurnFinishReason(turnId, finishReason.name());
+                if (finishReason == FinishReason.CANCELLED || finishReason == FinishReason.ERROR) {
+                    kvAdmissionController.releaseSession(sessionId);
+                    sessionRepository.updateSessionState(sessionId, "FAILED");
+                } else {
+                    kvAdmissionController.markIdle(sessionId, System.currentTimeMillis());
+                    sessionRepository.updateSessionState(sessionId, "ACTIVE");
+                }
                 tokenCommitManager.flushSession(sessionId);
+            } else {
+                dirtySinceMs.putIfAbsent(sessionId, System.currentTimeMillis());
             }
             publish(sessionId, published, turnId, finishReason, finished);
         }
@@ -113,6 +171,24 @@ public class TokenEventService {
         holder[0] = subscription;
         subscribers.computeIfAbsent(sessionId, key -> new CopyOnWriteArrayList<>()).add(subscription);
         return subscription;
+    }
+
+    private void flushExpiredSessions() {
+        long now = System.currentTimeMillis();
+        for (var entry : dirtySinceMs.entrySet()) {
+            if (now - entry.getValue() < FLUSH_INTERVAL_MS) {
+                continue;
+            }
+            String sessionId = entry.getKey();
+            try {
+                tokenCommitManager.flushSession(sessionId);
+                if (tokenCommitManager.snapshot(sessionId).unpersistedCount() == 0) {
+                    dirtySinceMs.remove(sessionId, entry.getValue());
+                }
+            } catch (RuntimeException ignored) {
+                // Retry on next tick.
+            }
+        }
     }
 
     private void publish(
@@ -143,6 +219,11 @@ public class TokenEventService {
             case FINISH_REASON_ERROR -> FinishReason.ERROR;
             default -> FinishReason.UNSPECIFIED;
         };
+    }
+
+    @Override
+    public void destroy() {
+        flushScheduler.shutdownNow();
     }
 
     /** Single SSE stream item (token event or turn-complete marker). */

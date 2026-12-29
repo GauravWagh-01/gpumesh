@@ -151,7 +151,8 @@ private:
                                        uint32_t sequence_pos,
                                        int32_t token_id,
                                        ExecutionStatus status,
-                                       uint64_t pipeline_generation_id);
+                                       uint64_t pipeline_generation_id,
+                                       std::array<uint8_t, 16> turn_id = {});
 
     bool handle_activation_frame(const FrameHeader& header, const std::vector<uint8_t>& payload);
     bool handle_token_frame(const FrameHeader& header, const std::vector<uint8_t>& payload);
@@ -211,7 +212,8 @@ private:
                                 uint32_t sequence_id,
                                 uint32_t sequence_pos,
                                 uint16_t stage_id,
-                                const std::string& error_message);
+                                const std::string& error_message,
+                                std::optional<uint64_t> explicit_batch_id = std::nullopt);
     bool send_decode_complete_to_next_hop(uint64_t session_id,
                                           uint32_t sequence_id,
                                           uint32_t sequence_pos,

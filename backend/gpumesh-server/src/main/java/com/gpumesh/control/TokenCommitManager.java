@@ -143,11 +143,12 @@ public final class TokenCommitManager {
         final String sessionId;
         long pipelineGeneration;
         String currentTurnId;
-        long lastCommitted;
-        long lastReleased;
-        long persistedThroughIndex;
-        long tokenIndexReserved;
-        long retainedMinIndex = 1L;
+        private long lastCommitted;
+        private long lastReleased;
+        private long persistedThroughIndex;
+        private long persistedBatchMaxIndex;
+        private long tokenIndexReserved;
+        private long retainedMinIndex = 1L;
         long staleDropCount;
         boolean currentTurnFinished;
         FinishReason currentTurnFinishReason = FinishReason.UNSPECIFIED;
@@ -337,6 +338,7 @@ public final class TokenCommitManager {
             }
 
             state.lastReleased = tokenIndex;
+            state.persistedBatchMaxIndex = Math.max(state.persistedBatchMaxIndex, tokenIndex);
             PublishedTokenEvent event = new PublishedTokenEvent(
                     sessionId, committed.turnId(), tokenIndex, textChunk);
             state.publishedHistory.addLast(event);
@@ -416,6 +418,16 @@ public final class TokenCommitManager {
 
         SessionState state = requireSession(requestedSessionId);
         synchronized (state) {
+            if (lastSeenIndex > state.persistedBatchMaxIndex && lastSeenIndex <= state.lastReleased) {
+                // Within the crash-safety reservation gap: lost in-memory tokens.
+                return new ReconnectPlan(
+                        ReconnectOutcome.RESUME_GAP,
+                        List.of(),
+                        state.currentTurnFinished,
+                        state.currentTurnFinishReason,
+                        state.currentTurnId
+                );
+            }
             if (lastSeenIndex > state.lastReleased || lastSeenIndex < state.retainedMinIndex - 1L) {
                 return new ReconnectPlan(
                         ReconnectOutcome.RESUME_GAP,
@@ -451,6 +463,7 @@ public final class TokenCommitManager {
             state.unpersistedTokens.clear();
             state.publishedHistory.clear();
             state.persistedThroughIndex = persistedReservedIndex;
+            state.persistedBatchMaxIndex = persistedReservedIndex;
             state.tokenIndexReserved = persistedReservedIndex;
             state.lastReleased = persistedReservedIndex;
             state.lastCommitted = persistedReservedIndex;
@@ -472,33 +485,80 @@ public final class TokenCommitManager {
             String currentTurnId,
             FinishReason finishReason
     ) {
+        restorePersistedHistory(
+                sessionId,
+                events,
+                persistedThroughIndex,
+                persistedThroughIndex,
+                currentTurnId,
+                finishReason);
+    }
+
+    /**
+     * Restores published token history after a Coordinator restart while honoring
+     * {@code tokenIndexReserved} (§15.1 crash safety): persisted batches remain
+     * replayable up to the last durable batch index, while new turn numbering
+     * resumes strictly above {@code max(persistedThroughIndex, tokenIndexReserved)}
+     * so no SSE event ID emitted before a crash can ever be reused.
+     */
+    public void restorePersistedHistory(
+            String sessionId,
+            List<PublishedTokenEvent> events,
+            long persistedThroughIndex,
+            long tokenIndexReserved,
+            String currentTurnId,
+            FinishReason finishReason
+    ) {
         requireNonBlank(sessionId, "sessionId");
         Objects.requireNonNull(events, "events must not be null");
         Objects.requireNonNull(finishReason, "finishReason must not be null");
         if (persistedThroughIndex < 0) {
             throw new IllegalArgumentException("persistedThroughIndex must be >= 0");
         }
+        if (tokenIndexReserved < 0) {
+            throw new IllegalArgumentException("tokenIndexReserved must be >= 0");
+        }
         SessionState state = requireSession(sessionId);
         synchronized (state) {
             state.committedTokens.clear();
             state.unpersistedTokens.clear();
             state.publishedHistory.clear();
-            long maxIndex = persistedThroughIndex;
+            long maxBatchIndex = persistedThroughIndex;
             state.retainedMinIndex = 1L;
             for (PublishedTokenEvent event : events) {
                 if (!sessionId.equals(event.sessionId())) {
                     throw new IllegalArgumentException("Persisted event session mismatch for " + sessionId);
                 }
                 state.publishedHistory.addLast(event);
-                maxIndex = Math.max(maxIndex, event.tokenIndex());
+                maxBatchIndex = Math.max(maxBatchIndex, event.tokenIndex());
             }
-            state.lastCommitted = maxIndex;
-            state.lastReleased = maxIndex;
-            state.persistedThroughIndex = maxIndex;
-            state.tokenIndexReserved = Math.max(state.tokenIndexReserved, maxIndex);
+            long resumeWatermark = Math.max(maxBatchIndex, tokenIndexReserved);
+            state.persistedBatchMaxIndex = maxBatchIndex;
+            state.lastCommitted = resumeWatermark;
+            state.lastReleased = resumeWatermark;
+            state.persistedThroughIndex = resumeWatermark;
+            state.tokenIndexReserved = Math.max(state.tokenIndexReserved, resumeWatermark);
             state.currentTurnId = currentTurnId;
             state.currentTurnFinished = finishReason != FinishReason.UNSPECIFIED;
             state.currentTurnFinishReason = finishReason;
+        }
+    }
+
+    /**
+     * Rolls back an unfinished turn started via {@link #startTurn(String, String)} when
+     * durable persistence fails or races with a duplicate {@code Idempotency-Key}.
+     */
+    public void abortTurn(String sessionId, String turnId) {
+        requireNonBlank(turnId, "turnId");
+        SessionState state = requireSession(sessionId);
+        synchronized (state) {
+            if (!turnId.equals(state.currentTurnId)) {
+                return;
+            }
+            rollbackUnreleasedLocked(state);
+            state.currentTurnId = null;
+            state.currentTurnFinished = true;
+            state.currentTurnFinishReason = FinishReason.CANCELLED;
         }
     }
 

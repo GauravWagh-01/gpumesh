@@ -12,6 +12,7 @@ import java.util.Optional;
 import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
  * JDBC repository for durable sessions, session_turns, and session_token_batches
@@ -150,7 +151,8 @@ public class SessionRepository {
                 turnId);
     }
 
-    /** Inserts a token batch idempotently by {@code (session_id, first_token_index)}. */
+    /** Inserts a token batch and advances persisted_through_index in one transaction (§15.1). */
+    @Transactional
     public void insertTokenBatch(
             String sessionId,
             String turnId,
@@ -201,8 +203,12 @@ public class SessionRepository {
     /** Lists all durable sessions for restart restoration. */
     public List<SessionRecord> listSessions() {
         return jdbc.query("""
-                SELECT id::text, state, persisted_through_index, n_ctx, seed
-                FROM sessions ORDER BY created_at, id
+                SELECT s.id::text, m.model_key, s.state, s.persisted_through_index,
+                       s.token_index_reserved, s.n_ctx, s.seed
+                FROM sessions s
+                JOIN model_versions mv ON mv.id = s.model_version_id
+                JOIN models m ON m.id = mv.model_id
+                ORDER BY s.created_at, s.id
                 """,
                 (rs, rowNum) -> mapSession(rs));
     }
@@ -210,8 +216,12 @@ public class SessionRepository {
     /** Returns one durable session record. */
     public Optional<SessionRecord> getSession(String sessionId) {
         return jdbc.query("""
-                SELECT id::text, state, persisted_through_index, n_ctx, seed
-                FROM sessions WHERE id = ?::uuid
+                SELECT s.id::text, m.model_key, s.state, s.persisted_through_index,
+                       s.token_index_reserved, s.n_ctx, s.seed
+                FROM sessions s
+                JOIN model_versions mv ON mv.id = s.model_version_id
+                JOIN models m ON m.id = mv.model_id
+                WHERE s.id = ?::uuid
                 """,
                 rs -> rs.next() ? Optional.of(mapSession(rs)) : Optional.empty(),
                 sessionId);
@@ -227,9 +237,11 @@ public class SessionRepository {
         return new SessionRecord(
                 rs.getString(1),
                 rs.getString(2),
-                rs.getLong(3),
-                rs.getInt(4),
-                rs.getLong(5));
+                rs.getString(3),
+                rs.getLong(4),
+                rs.getLong(5),
+                rs.getInt(6),
+                rs.getLong(7));
     }
 
     private static TurnRecord mapTurn(ResultSet rs) throws SQLException {
@@ -287,8 +299,10 @@ public class SessionRepository {
     /** Durable session row. */
     public record SessionRecord(
             String sessionId,
+            String modelId,
             String state,
             long persistedThroughIndex,
+            long tokenIndexReserved,
             int nCtx,
             long seed
     ) {

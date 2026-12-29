@@ -11,6 +11,9 @@
 
 #include "gpumesh/daemon_control_client.hpp"
 #include "gpumesh/daemon_enrollment.hpp"
+#ifdef GPUMESH_ENABLE_GRPC
+#include "gpumesh/daemon_grpc_client.hpp"
+#endif
 #include "gpumesh/daemon_supervisor.hpp"
 #include "gpumesh/local_ipc.hpp"
 #include "gpumesh/node_identity.hpp"
@@ -33,9 +36,10 @@ void print_usage() {
         << "  gpumesh-worker-daemon enroll [--join-file <path>] [--coordinator <host:port>]\n"
         << "                               [--token <secret>] [--ca-pin <sha256>]\n"
         << "                               [--node-name <name>] [--platform <plat>]\n"
-        << "                               [--identity-dir <dir>] [--tls]\n"
+        << "                               [--identity-dir <dir>] [--tls] [--grpc]\n"
         << "  gpumesh-worker-daemon run --socket-path <uds> --worker-exe <path>\n"
         << "                            [--identity-dir <dir>] [--coordinator-mtls <host:port>]\n"
+        << "                            [--coordinator-grpc <host:port>]\n"
         << "                            [--ca-pin <sha256>] [--node-name <name>]\n"
         << "  gpumesh-worker-daemon --generate-csr <node_name> [--spiffe <uri>]\n"
         << "  gpumesh-worker-daemon --verify-ca-pin <ca_pem_path> <sha256_hex>\n"
@@ -87,6 +91,7 @@ int handle_enroll_command(int argc, char** argv) {
     std::string platform;
     std::filesystem::path identity_dir;
     bool use_tls = false;
+    bool use_grpc = false;
 
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -96,6 +101,10 @@ int handle_enroll_command(int argc, char** argv) {
         }
         if (arg == "--tls") {
             use_tls = true;
+            continue;
+        }
+        if (arg == "--grpc") {
+            use_grpc = true;
             continue;
         }
         auto require_value = [&](const char* flag_name, std::string& dst) -> bool {
@@ -174,7 +183,18 @@ int handle_enroll_command(int argc, char** argv) {
 
     gpumesh::daemon::EnrollOutcome outcome{};
     std::string err;
-    if (!gpumesh::daemon::enroll_with_coordinator(opts, outcome, err)) {
+    bool ok = false;
+    if (use_grpc) {
+#ifdef GPUMESH_ENABLE_GRPC
+        ok = gpumesh::daemon::enroll_via_grpc(opts, outcome, err);
+#else
+        err = "this binary was built without gRPC++ support (GPUMESH_ENABLE_GRPC=OFF)";
+        ok = false;
+#endif
+    } else {
+        ok = gpumesh::daemon::enroll_with_coordinator(opts, outcome, err);
+    }
+    if (!ok) {
         std::cerr << "Error enrolling node: " << err << '\n';
         return 1;
     }
@@ -248,6 +268,7 @@ int handle_run_command(int argc, char** argv) {
     std::string worker_exe;
     std::filesystem::path identity_dir;
     std::string coordinator_mtls;
+    std::string coordinator_grpc;
     std::string ca_pin;
     std::string node_name = default_node_name();
 
@@ -275,6 +296,8 @@ int handle_run_command(int argc, char** argv) {
             identity_dir = dir_str;
         } else if (arg == "--coordinator-mtls") {
             if (!require_value("--coordinator-mtls", coordinator_mtls)) return 1;
+        } else if (arg == "--coordinator-grpc") {
+            if (!require_value("--coordinator-grpc", coordinator_grpc)) return 1;
         } else if (arg == "--ca-pin") {
             if (!require_value("--ca-pin", ca_pin)) return 1;
         } else if (arg == "--node-name") {
@@ -289,6 +312,65 @@ int handle_run_command(int argc, char** argv) {
     if (socket_path.empty() || worker_exe.empty()) {
         std::cerr << "Error: run requires --socket-path <uds> and --worker-exe <path>\n";
         return 1;
+    }
+    if (!coordinator_mtls.empty() && !coordinator_grpc.empty()) {
+        std::cerr << "Error: specify either --coordinator-mtls or --coordinator-grpc, not both\n";
+        return 1;
+    }
+
+#ifdef GPUMESH_ENABLE_GRPC
+    gpumesh::daemon::GrpcControlCallbacks grpc_cbs{};
+    grpc_cbs.on_registered = [](const std::string& nid, uint32_t hb_ms, uint32_t lease_ms) {
+        std::cout << "[daemon][grpc] Registered node=" << nid
+                  << " heartbeat_ms=" << hb_ms << " lease_ms=" << lease_ms << std::endl;
+    };
+    grpc_cbs.on_drain = [](const gpumesh::daemon::GrpcDrainCommand& cmd) {
+        std::cout << "[daemon][grpc] Drain requested cmd=" << cmd.command_id
+                  << " deadline_ms=" << cmd.deadline_ms << " force=" << cmd.force
+                  << " reason=" << cmd.reason << std::endl;
+    };
+    grpc_cbs.on_revocation_list = [](const gpumesh::daemon::GrpcRevocationCommand& cmd) {
+        std::cout << "[daemon][grpc] RevocationList count=" << cmd.revoked_serials.size() << std::endl;
+    };
+    grpc_cbs.on_stream_error = [](const std::string& stream, const std::string& err_msg) {
+        std::cerr << "[daemon][grpc] stream=" << stream << " error=" << err_msg << std::endl;
+    };
+    gpumesh::daemon::DaemonGrpcControlClient grpc_client(std::move(grpc_cbs));
+#endif
+    if (!coordinator_grpc.empty()) {
+#ifdef GPUMESH_ENABLE_GRPC
+        std::string host;
+        uint16_t port = 0u;
+        std::string err;
+        if (!parse_host_port(coordinator_grpc, host, port, err)) {
+            std::cerr << "Error: " << err << '\n';
+            return 1;
+        }
+        const std::filesystem::path id_dir =
+            identity_dir.empty() ? default_identity_dir() : identity_dir;
+        gpumesh::daemon::NodeIdentityFiles identity{};
+        if (!gpumesh::daemon::load_identity_files(id_dir, identity, err)) {
+            std::cerr << "Error loading node identity: " << err << '\n';
+            return 1;
+        }
+        if (!grpc_client.connect(host, port, identity, ca_pin, err)) {
+            std::cerr << "Error connecting to coordinator gRPC mTLS: " << err << '\n';
+            return 1;
+        }
+        gpumesh::daemon::ControlRegisterMessage reg{};
+        reg.node_id = node_name;
+        reg.node_name = node_name;
+        reg.platform = default_platform_name();
+        reg.timestamp_unix_ms = unix_now_ms();
+        if (!grpc_client.send_register(reg, err)) {
+            std::cerr << "Error sending gRPC Register message: " << err << '\n';
+            grpc_client.close();
+            return 1;
+        }
+#else
+        std::cerr << "Error: this binary was built without gRPC++ support (GPUMESH_ENABLE_GRPC=OFF)\n";
+        return 1;
+#endif
     }
 
     gpumesh::daemon::DaemonControlClient control_client;
@@ -348,6 +430,22 @@ int handle_run_command(int argc, char** argv) {
             (void)control_client.send_json(
                 gpumesh::daemon::build_stage_failure_json(msg), send_err);
         }
+#ifdef GPUMESH_ENABLE_GRPC
+        if (grpc_client.is_connected()) {
+            gpumesh::daemon::ControlStageFailureMessage msg{};
+            msg.node_id = node_name;
+            msg.pipeline_id = sf.pipeline_id;
+            msg.pipeline_generation_id = sf.pipeline_generation_id;
+            msg.stage_index = sf.stage_index;
+            msg.reason = sf.reason;
+            msg.exit_code = sf.exit_code;
+            msg.detail = sf.detail;
+            msg.affected_session_ids = sf.affected_session_ids;
+            msg.timestamp_unix_ms = unix_now_ms();
+            std::string send_err;
+            (void)grpc_client.send_stage_failure(msg, send_err);
+        }
+#endif
     };
     cbs.on_token_event = [&](const gpumesh::daemon::TokenEvent& ev) {
         if (control_client.is_connected()) {
@@ -366,6 +464,23 @@ int handle_run_command(int argc, char** argv) {
             (void)control_client.send_json(
                 gpumesh::daemon::build_token_event_json(msg), send_err);
         }
+#ifdef GPUMESH_ENABLE_GRPC
+        if (grpc_client.is_connected()) {
+            gpumesh::daemon::ControlTokenEventMessage msg{};
+            msg.node_id = node_name;
+            msg.session_id = ev.session_id;
+            msg.turn_id = ev.turn_id;
+            msg.pipeline_generation_id = ev.pipeline_generation_id;
+            msg.token_index = ev.token_index;
+            msg.token_id = ev.token_id;
+            msg.finish_reason = ev.finish_reason;
+            msg.timestamp_unix_ms = ev.timestamp_unix_ms != 0u
+                ? ev.timestamp_unix_ms
+                : unix_now_ms();
+            std::string send_err;
+            (void)grpc_client.send_token_event(msg, send_err);
+        }
+#endif
     };
     cbs.on_worker_restarted = [](uint32_t attempt, uint32_t new_pid) {
         std::cout << "[daemon] Worker restarted attempt=" << attempt
@@ -381,6 +496,9 @@ int handle_run_command(int argc, char** argv) {
     if (!runtime.start(sup_cfg, err)) {
         std::cerr << "Error starting DaemonSupervisorRuntime: " << err << '\n';
         control_client.close();
+#ifdef GPUMESH_ENABLE_GRPC
+        grpc_client.close();
+#endif
         return 1;
     }
 
@@ -392,20 +510,36 @@ int handle_run_command(int argc, char** argv) {
     while (!g_stop_requested.load(std::memory_order_acquire)) {
         std::this_thread::sleep_for(std::chrono::milliseconds{100});
         const auto now = std::chrono::steady_clock::now();
-        if (control_client.is_connected() &&
-            now - last_hb >= std::chrono::seconds{1}) {
-            last_hb = now;
-            gpumesh::daemon::ControlHeartbeatMessage hb{};
-            hb.node_id = node_name;
-            hb.seq = ++hb_seq;
-            hb.pipeline_id = runtime.active_pipeline_id();
-            hb.pipeline_generation_id = runtime.active_generation();
-            hb.restart_count = runtime.crash_tracker().total_crashes();
-            hb.quarantined = runtime.is_quarantined();
-            hb.timestamp_unix_ms = unix_now_ms();
-            std::string hb_err;
-            (void)control_client.send_json(
-                gpumesh::daemon::build_heartbeat_json(hb), hb_err);
+        if (now - last_hb >= std::chrono::seconds{1}) {
+            if (control_client.is_connected()) {
+                last_hb = now;
+                gpumesh::daemon::ControlHeartbeatMessage hb{};
+                hb.node_id = node_name;
+                hb.seq = ++hb_seq;
+                hb.pipeline_id = runtime.active_pipeline_id();
+                hb.pipeline_generation_id = runtime.active_generation();
+                hb.restart_count = runtime.crash_tracker().total_crashes();
+                hb.quarantined = runtime.is_quarantined();
+                hb.timestamp_unix_ms = unix_now_ms();
+                std::string hb_err;
+                (void)control_client.send_json(
+                    gpumesh::daemon::build_heartbeat_json(hb), hb_err);
+            }
+#ifdef GPUMESH_ENABLE_GRPC
+            else if (grpc_client.is_connected()) {
+                last_hb = now;
+                gpumesh::daemon::ControlHeartbeatMessage hb{};
+                hb.node_id = node_name;
+                hb.seq = ++hb_seq;
+                hb.pipeline_id = runtime.active_pipeline_id();
+                hb.pipeline_generation_id = runtime.active_generation();
+                hb.restart_count = runtime.crash_tracker().total_crashes();
+                hb.quarantined = runtime.is_quarantined();
+                hb.timestamp_unix_ms = unix_now_ms();
+                std::string hb_err;
+                (void)grpc_client.send_heartbeat(hb, hb_err);
+            }
+#endif
         }
     }
 
@@ -420,6 +554,18 @@ int handle_run_command(int argc, char** argv) {
             gpumesh::daemon::build_leaving_json(leaving), leave_err);
         control_client.close();
     }
+#ifdef GPUMESH_ENABLE_GRPC
+    if (grpc_client.is_connected()) {
+        gpumesh::daemon::ControlLeavingMessage leaving{};
+        leaving.node_id = node_name;
+        leaving.deadline_ms = 5000u;
+        leaving.reason = "daemon_shutdown";
+        leaving.timestamp_unix_ms = unix_now_ms();
+        std::string leave_err;
+        (void)grpc_client.send_leaving(leaving, leave_err);
+        grpc_client.close();
+    }
+#endif
 
     runtime.stop(5000u);
     return 0;

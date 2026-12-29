@@ -287,18 +287,18 @@ void test_preemption_order_and_kv_exhausted() {
     CHECK(sched.on_decode_token(3u, 2u, 111, gpumesh::ExecutionStatus::OK, 1u));
     CHECK(sched.on_decode_token(4u, 2u, 222, gpumesh::ExecutionStatus::OK, 1u));
 
-    // 1st preemption: idle LRU first -> session 1.
+    // 1st preemption: idle LRU first -> session 1 (idle eviction does NOT count as emergency preemption, §9.3).
     gpumesh::PreemptedSessionInfo p1{};
     CHECK(sched.preempt_for_kv_pressure(p1));
     CHECK(p1.session_id == 1u);
-    CHECK(p1.preemption_count == 1u);
+    CHECK(p1.preemption_count == 0u);
     CHECK(!p1.kv_exhausted);
 
     // 2nd preemption: remaining idle -> session 2.
     gpumesh::PreemptedSessionInfo p2{};
     CHECK(sched.preempt_for_kv_pressure(p2));
     CHECK(p2.session_id == 2u);
-    CHECK(p2.preemption_count == 1u);
+    CHECK(p2.preemption_count == 0u);
     CHECK(!p2.kv_exhausted);
 
     // 3rd preemption: no idle sessions left -> most recently admitted generating session -> 4.
@@ -706,6 +706,41 @@ void test_turn_reset_and_stop_commit_semantics() {
     }
 }
 
+void test_cancelled_turn_tombstone_and_unsolicited_token_guard() {
+    gpumesh::BatchSchedulerConfig cfg{};
+    cfg.max_inflight_batches = 4u;
+    gpumesh::BatchScheduler sched(cfg);
+
+    std::array<uint8_t, 16> turn1{};
+    turn1[0] = 1u;
+    std::array<uint8_t, 16> turn2{};
+    turn2[0] = 2u;
+
+    const auto scfg = make_session_cfg(64u, 8u, 55u);
+    CHECK(sched.submit_turn(901u, {10, 11}, scfg, turn1));
+    gpumesh::ScheduledBatch b1{};
+    CHECK(sched.next_batch(b1));
+    CHECK(b1.entries.size() == 1u);
+    CHECK(b1.entries[0].turn_id == turn1);
+
+    // Cancel turn1 while its batch is still in flight, then immediately start turn2 on same session.
+    CHECK(sched.cancel_session(901u));
+    CHECK(sched.submit_turn(901u, {20, 21}, scfg, turn2));
+    gpumesh::ScheduledBatch b2{};
+    CHECK(sched.next_batch(b2));
+    CHECK(b2.entries.size() == 1u);
+    CHECK(b2.entries[0].turn_id == turn2);
+
+    // Stale token from cancelled turn1 must be dropped and must not disturb turn2.
+    CHECK(!sched.on_decode_token(901u, 2u, 111, gpumesh::ExecutionStatus::OK, 1u, turn1));
+
+    // Legitimate token for turn2 succeeds.
+    CHECK(sched.on_decode_token(901u, 2u, 222, gpumesh::ExecutionStatus::OK, 1u, turn2));
+
+    // Unsolicited duplicate token while not awaiting_token must be rejected.
+    CHECK(!sched.on_decode_token(901u, 3u, 333, gpumesh::ExecutionStatus::OK, 1u, turn2));
+}
+
 } // namespace
 
 int main() {
@@ -715,6 +750,7 @@ int main() {
     test_preemption_order_and_kv_exhausted();
     test_mock_backend_mixed_batch_and_parity();
     test_turn_reset_and_stop_commit_semantics();
+    test_cancelled_turn_tombstone_and_unsolicited_token_guard();
 
     if (g_failures != 0) {
         std::cerr << "FAILED: " << g_failures << " check(s) failed.\n";

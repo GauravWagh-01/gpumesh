@@ -475,8 +475,10 @@ public final class V2M3PlacementAndKvTest {
             assertEquals(201, evictResp.statusCode(), "idle-s3 admitted after evicting idle-s1");
             assertContains(evictResp.body(), "\"kvEvictedSessionIds\":[\"idle-s1\"]",
                     "POST /api/v1/sessions reports idle-s1 eviction");
-            assertEquals(404, get(client, baseUrl + "/api/v1/sessions/idle-s1", bearerToken).statusCode(),
-                    "evicted idle-s1 is removed");
+            // §9.3 rule 1: evicted idle session keeps its session record (EVICTED) so it can re-prefill lazily.
+            HttpResponse<String> evictedGet = get(client, baseUrl + "/api/v1/sessions/idle-s1", bearerToken);
+            assertEquals(200, evictedGet.statusCode(), "evicted idle-s1 stays usable for lazy re-prefill");
+            assertContains(evictedGet.body(), "\"state\":\"EVICTED\"", "evicted idle-s1 state is EVICTED");
             assertEquals(200, get(client, baseUrl + "/api/v1/sessions/idle-s2", bearerToken).statusCode(),
                     "active idle-s2 is preserved");
             assertEquals(2L * TINY_KV_BYTES, server.kvAdmissionController().reservedBytes("node-kv-cuda"),
@@ -600,6 +602,20 @@ public final class V2M3PlacementAndKvTest {
             assertContains(nullCapsResp.body(), "\"kvReservedBytes\":0", "no KV reservation with null caps");
             assertEquals(0L, server.kvAdmissionController().reservedBytes("node-null-caps"),
                     "null-caps node has no KV reservation");
+
+            // When a metered node EXISTS and is full, unmetered nodes must NOT bypass REJECTED_INSUFFICIENT_KV.
+            nodeManager.resumeNode("node-kv-cuda");
+            server.kvAdmissionController().setNodeKvBudget("node-kv-cuda", TINY_KV_BYTES);
+            assertEquals(201, post(client, baseUrl + "/api/v1/sessions",
+                    "{\"sessionId\":\"metered-s1\",\"modelId\":\"tiny-qwen2-kv\",\"nCtx\":1024}",
+                    bearerToken).statusCode(), "metered-s1 fills metered node");
+            HttpResponse<String> blocked = post(client, baseUrl + "/api/v1/sessions",
+                    "{\"sessionId\":\"metered-s2\",\"modelId\":\"tiny-qwen2-kv\",\"nCtx\":1024}",
+                    bearerToken);
+            assertEquals(409, blocked.statusCode(),
+                    "full metered node rejects with 409 even when unmetered nodes are READY");
+            assertContains(blocked.body(), "\"error\":\"REJECTED_INSUFFICIENT_KV\"",
+                    "full metered node returns REJECTED_INSUFFICIENT_KV");
         } finally {
             server.stop();
         }

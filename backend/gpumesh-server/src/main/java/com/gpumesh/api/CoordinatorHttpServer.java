@@ -1067,12 +1067,13 @@ public final class CoordinatorHttpServer {
         List<String> candidateIds = candidates.stream().map(NodeView::nodeId).toList();
         long nowMs = now.toEpochMilli();
         NodeView unmeteredNode = null;
+        int meteredCandidates = 0;
         for (NodeView node : candidates) {
             String nodeId = node.nodeId();
             if (!kvAdmissionController.hasNodeBudget(nodeId)) {
                 long derivedBudget = deriveNodeKvBudget(node);
                 if (derivedBudget <= 0L) {
-                    // READY node with zero/unknown memory: do not block session creation on it.
+                    // READY node with zero/unknown memory: fallback only when no metered node exists.
                     if (unmeteredNode == null) {
                         unmeteredNode = node;
                     }
@@ -1080,6 +1081,7 @@ public final class CoordinatorHttpServer {
                 }
                 kvAdmissionController.setNodeKvBudget(nodeId, derivedBudget);
             }
+            meteredCandidates++;
             AdmissionResult result = kvAdmissionController.admitSession(
                     sessionId, nodeId, requiredBytes, nowMs);
             if (result.status() == AdmissionStatus.REJECTED_INSUFFICIENT_KV) {
@@ -1095,8 +1097,8 @@ public final class CoordinatorHttpServer {
                     candidateIds,
                     placement);
         }
-        if (unmeteredNode != null) {
-            // Allow the session through on the unmetered READY node without a KV reservation.
+        if (meteredCandidates == 0 && unmeteredNode != null) {
+            // Allow the session through on the unmetered READY node only when no metered node exists.
             return new KvAdmissionOutcome(
                     true, unmeteredNode.nodeId(), 0L, requiredBytes, List.of(), candidateIds, null);
         }
@@ -1159,7 +1161,9 @@ public final class CoordinatorHttpServer {
     }
 
     private void evictV2SessionForKv(String evictedId) {
-        V2SessionRecord v2 = v2Sessions.remove(evictedId);
+        // §9.3 rule 1: free the idle session's KV reservation while keeping the
+        // session record usable so its next turn can re-prefill lazily.
+        V2SessionRecord v2 = v2Sessions.get(evictedId);
         if (v2 == null) {
             return;
         }
@@ -1169,11 +1173,9 @@ public final class CoordinatorHttpServer {
             if (v2.turnLive) {
                 finishTurnLocked(v2, v2.activeTurnId, FinishReason.CANCELLED, orchSessionId, null);
             }
+            v2.kvNodeId = null;
+            v2.kvReservedBytes = 0L;
             v2.state = "EVICTED";
-            for (V2StreamSubscriber sub : v2.streamSubscribers) {
-                sub.offerClose();
-            }
-            v2.streamSubscribers.clear();
         }
         if (orchSessionId != null) {
             orchestrator.cancelSession(orchSessionId);

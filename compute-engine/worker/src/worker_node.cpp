@@ -988,7 +988,7 @@ void WorkerNode::handle_single_batch_result(const ScheduledBatch& batch,
         }
 
         notify_scheduler_decode_token(
-            se.session_id, next_pos, token_id, er.status, batch.pipeline_generation_id);
+            se.session_id, next_pos, token_id, er.status, batch.pipeline_generation_id, se.turn_id);
 
         if (is_final && state) {
             finish_session(state, er.status, "");
@@ -1056,7 +1056,7 @@ void WorkerNode::handle_first_batch_result(const ScheduledBatch& batch,
                                         : er.error_message;
             if (has_next_endpoint()) {
                 (void)send_error_to_next_hop(
-                    se.session_id, se.sequence_id, se.sequence_pos, /*stage_id=*/0u, err);
+                    se.session_id, se.sequence_id, se.sequence_pos, /*stage_id=*/0u, err, batch.batch_id);
             }
             if (state) {
                 finish_session(state, ExecutionStatus::ERROR, err);
@@ -1576,7 +1576,8 @@ bool WorkerNode::handle_mtls_activations_batch(const FrameHeaderV2& header,
                                          entry.sequence_id,
                                          entry.sequence_pos,
                                          static_cast<uint16_t>(header.stage_index + 1u),
-                                         err);
+                                         err,
+                                         header.batch_id);
             finish_session(state, ExecutionStatus::ERROR, err);
             continue;
         }
@@ -1608,6 +1609,23 @@ bool WorkerNode::handle_mtls_activations_batch(const FrameHeaderV2& header,
         if (config_.role == StageRole::LAST) {
             (void)send_v2_to_next_hop(
                 FrameTypeV2::CREDIT, {}, nullptr, 0u, header.batch_id);
+        } else if (config_.role == StageRole::MIDDLE && has_next_endpoint()) {
+            // §6.3 rule 3 / §8.3: forward all-SKIPPED batches with the original
+            // batch_id so LAST still emits CREDIT and FIRST never stalls.
+            std::vector<net::FrameEntryV2> skipped_entries;
+            skipped_entries.reserve(entries.size());
+            for (const net::FrameEntryV2& orig : entries) {
+                net::FrameEntryV2 fwd = orig;
+                fwd.entry_flags |= ENTRY_FLAG_SKIPPED;
+                fwd.payload_offset = 0u;
+                fwd.payload_len = 0u;
+                fwd.reserved = 0u;
+                skipped_entries.push_back(fwd);
+            }
+            if (!skipped_entries.empty()) {
+                (void)send_v2_to_next_hop(
+                    FrameTypeV2::ACTIVATIONS, skipped_entries, nullptr, 0u, header.batch_id);
+            }
         }
         return true;
     }
@@ -1631,7 +1649,7 @@ bool WorkerNode::handle_mtls_activations_batch(const FrameHeaderV2& header,
         for (const auto& item : parsed) {
             const net::FrameEntryV2& in_entry = entries[item.wire_idx];
             (void)send_error_to_next_hop(
-                item.session_id, in_entry.sequence_id, in_entry.sequence_pos, next_stage_id, err);
+                item.session_id, in_entry.sequence_id, in_entry.sequence_pos, next_stage_id, err, header.batch_id);
             finish_session(item.state, ExecutionStatus::ERROR, err);
         }
         if (config_.role == StageRole::LAST) {
@@ -1675,7 +1693,7 @@ bool WorkerNode::handle_mtls_activations_batch(const FrameHeaderV2& header,
                                             ? "MIDDLE batched execution produced no activation"
                                             : er.error_message;
                 (void)send_error_to_next_hop(
-                    item.session_id, in_entry.sequence_id, in_entry.sequence_pos, next_stage_id, err);
+                    item.session_id, in_entry.sequence_id, in_entry.sequence_pos, next_stage_id, err, header.batch_id);
                 finish_session(item.state, ExecutionStatus::ERROR, err);
                 continue;
             }
@@ -1743,7 +1761,7 @@ bool WorkerNode::handle_mtls_activations_batch(const FrameHeaderV2& header,
                                         ? "LAST batched execution failed"
                                         : er.error_message;
             (void)send_error_to_next_hop(
-                item.session_id, in_entry.sequence_id, next_pos, next_stage_id, err);
+                item.session_id, in_entry.sequence_id, next_pos, next_stage_id, err, header.batch_id);
             finish_session(item.state, ExecutionStatus::ERROR, err);
             continue;
         }
@@ -1758,7 +1776,7 @@ bool WorkerNode::handle_mtls_activations_batch(const FrameHeaderV2& header,
         if (!er.sampled_token_id.has_value()) {
             const std::string err = "LAST backend returned no sampled token";
             (void)send_error_to_next_hop(
-                item.session_id, in_entry.sequence_id, next_pos, next_stage_id, err);
+                item.session_id, in_entry.sequence_id, next_pos, next_stage_id, err, header.batch_id);
             finish_session(item.state, ExecutionStatus::ERROR, err);
             continue;
         }
@@ -1838,6 +1856,7 @@ bool WorkerNode::handle_mtls_tokens_batch(const FrameHeaderV2& header,
                                           const std::vector<uint8_t>& payload) {
     struct ParsedToken {
         uint64_t session_id = 0;
+        std::array<uint8_t, 16> turn_id{};
         uint32_t sequence_id = 0;
         uint32_t sequence_pos = 0;
         int32_t token_id = 0;
@@ -1857,6 +1876,7 @@ bool WorkerNode::handle_mtls_tokens_batch(const FrameHeaderV2& header,
         }
         ParsedToken pt{};
         pt.session_id = decode_uuid_to_u64(entry.session_id);
+        pt.turn_id = entry.turn_id;
         pt.sequence_id = entry.sequence_id;
         pt.sequence_pos = entry.sequence_pos;
         pt.token_id = static_cast<int32_t>(detail::read_le_u32(payload.data() + offset));
@@ -1891,7 +1911,8 @@ bool WorkerNode::handle_mtls_tokens_batch(const FrameHeaderV2& header,
                                           pt.sequence_pos,
                                           pt.token_id,
                                           ExecutionStatus::OK,
-                                          header.pipeline_generation_id);
+                                          header.pipeline_generation_id,
+                                          pt.turn_id);
         }
         scheduler_cv_.notify_all();
     }
@@ -1939,7 +1960,8 @@ bool WorkerNode::handle_mtls_decode_complete_batch(const FrameHeaderV2& header,
                                           entry.sequence_pos,
                                           /*token_id=*/0,
                                           status,
-                                          header.pipeline_generation_id);
+                                          header.pipeline_generation_id,
+                                          entry.turn_id);
         }
 
         auto state = get_or_create_session(
@@ -2015,11 +2037,12 @@ void WorkerNode::notify_scheduler_decode_token(uint64_t session_id,
                                                uint32_t sequence_pos,
                                                int32_t token_id,
                                                ExecutionStatus status,
-                                               uint64_t pipeline_generation_id) {
+                                               uint64_t pipeline_generation_id,
+                                               std::array<uint8_t, 16> turn_id) {
     std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
     if (batch_scheduler_) {
         batch_scheduler_->on_decode_token(
-            session_id, sequence_pos, token_id, status, pipeline_generation_id);
+            session_id, sequence_pos, token_id, status, pipeline_generation_id, turn_id);
     }
 }
 
@@ -2527,6 +2550,7 @@ bool WorkerNode::send_activation_to_next_hop(uint64_t session_id,
     entry.token_count = (activation.dims[1] > 0u) ? activation.dims[1] : 1u;
     entry.token_index = 0u;
     entry.phase = phase;
+    entry.entry_flags = ENTRY_FLAG_OUTPUT_REQUESTED;
     entry.payload_offset = 0u;
     entry.payload_len = static_cast<uint32_t>(activation.data.size());
 
@@ -2570,7 +2594,8 @@ bool WorkerNode::send_error_to_next_hop(uint64_t session_id,
                                         uint32_t sequence_id,
                                         uint32_t sequence_pos,
                                         uint16_t stage_id,
-                                        const std::string& error_message) {
+                                        const std::string& error_message,
+                                        std::optional<uint64_t> explicit_batch_id) {
     if (!has_next_endpoint()) {
         return false;
     }
@@ -2612,7 +2637,8 @@ bool WorkerNode::send_error_to_next_hop(uint64_t session_id,
     return send_v2_to_next_hop(FrameTypeV2::ERROR,
                                {entry},
                                payload.empty() ? nullptr : payload.data(),
-                               payload.size());
+                               payload.size(),
+                               explicit_batch_id);
 }
 
 bool WorkerNode::send_decode_complete_to_next_hop(uint64_t session_id,

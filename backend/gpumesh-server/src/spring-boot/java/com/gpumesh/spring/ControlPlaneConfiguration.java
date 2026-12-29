@@ -96,7 +96,11 @@ public class ControlPlaneConfiguration {
             ClusterCertificateAuthority ca,
             GpumeshProperties properties
     ) {
-        return new NodeEnrollmentService(ca, properties.getClusterId(), "127.0.0.1:8080");
+        String host = properties.getBindHost() == null || properties.getBindHost().isBlank()
+                ? "127.0.0.1"
+                : properties.getBindHost().trim();
+        int port = properties.getEnrollmentPort() > 0 ? properties.getEnrollmentPort() : 9444;
+        return new NodeEnrollmentService(ca, properties.getClusterId(), host + ":" + port);
     }
 
     @Bean
