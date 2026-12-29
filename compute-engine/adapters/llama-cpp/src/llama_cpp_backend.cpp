@@ -6,6 +6,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <random>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -74,7 +75,12 @@ llama_sampler* create_session_sampler(const SamplingConfig& s, const llama_vocab
             llama_sampler_chain_add(chain, llama_sampler_init_top_p(s.top_p, 1));
         }
         llama_sampler_chain_add(chain, llama_sampler_init_temp(s.temperature));
-        llama_sampler_chain_add(chain, llama_sampler_init_dist(static_cast<uint32_t>(s.seed)));
+        uint32_t effective_seed = static_cast<uint32_t>(s.seed);
+        if (s.seed == 0u) {
+            std::random_device rd;
+            effective_seed = rd();
+        }
+        llama_sampler_chain_add(chain, llama_sampler_init_dist(effective_seed));
     }
     return chain;
 }
@@ -141,20 +147,14 @@ struct LlamaCppBackend::Impl {
 
 #ifdef GPUMESH_ENABLE_LLAMA_CPP
 ExecutionResult LlamaCppBackend::Impl::sample_at_index(SessionState& state, int32_t batch_idx) {
-    llama_sampler* temp_chain = nullptr;
-    llama_sampler* chain = state.sampler;
-    if (chain == nullptr) {
-        temp_chain = create_session_sampler(state.config.sampling, vocab);
-        if (temp_chain == nullptr) {
+    if (state.sampler == nullptr) {
+        state.sampler = create_session_sampler(state.config.sampling, vocab);
+        if (state.sampler == nullptr) {
             return make_error_result(kErrSamplingFailed, "llama_sampler_chain_init failed");
         }
-        chain = temp_chain;
     }
 
-    const llama_token sampled = llama_sampler_sample(chain, state.ctx, batch_idx);
-    if (temp_chain != nullptr) {
-        llama_sampler_free(temp_chain);
-    }
+    const llama_token sampled = llama_sampler_sample(state.sampler, state.ctx, batch_idx);
     if (sampled == LLAMA_TOKEN_NULL) {
         return make_error_result(kErrSamplingFailed, "sampling returned LLAMA_TOKEN_NULL");
     }
@@ -312,6 +312,9 @@ bool LlamaCppBackend::load_model_shard(const ShardAssignment& shard) {
         (shard.end_layer >= shard.start_layer) ? (shard.end_layer - shard.start_layer + 1u) : 0u;
     mparams.n_gpu_layers = static_cast<int32_t>(effective_gpu_layers_for_shard(shard_layers));
     mparams.main_gpu = main_gpu_;
+    if (gpu_backend_ != GpuBackendType::CPU && main_gpu_ >= 0) {
+        mparams.split_mode = LLAMA_SPLIT_MODE_NONE;
+    }
     llama_model* model = llama_model_load_from_file(model_path.c_str(), mparams);
     if (model == nullptr) {
         last_error_ = "llama_model_load_from_file failed for: " + model_path;
@@ -389,7 +392,9 @@ bool LlamaCppBackend::allocate_kv_cache(const std::string& session_id,
             cparams.n_batch = max_batch_tokens_;
             cparams.n_ubatch = max_batch_tokens_;
             cparams.n_threads = threads;
-            cparams.n_threads_batch = threads;
+            cparams.n_threads_batch = std::max(threads, hw_threads);
+            cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+            cparams.no_perf = true;
             cparams.embeddings = intermediate;
 
             llama_context* ctx = llama_init_from_model(impl_->model, cparams);
@@ -449,7 +454,9 @@ bool LlamaCppBackend::allocate_kv_cache(const std::string& session_id,
     cparams.n_ubatch = std::min<uint32_t>(config.context_length, 512u);
     cparams.n_seq_max = 1;
     cparams.n_threads = threads;
-    cparams.n_threads_batch = threads;
+    cparams.n_threads_batch = std::max(threads, hw_threads);
+    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+    cparams.no_perf = true;
     cparams.embeddings = intermediate;
 
     llama_context* ctx = llama_init_from_model(impl_->model, cparams);
@@ -465,11 +472,21 @@ bool LlamaCppBackend::allocate_kv_cache(const std::string& session_id,
         llama_set_embeddings(ctx, true);
     }
 
+    llama_sampler* sampler = nullptr;
+    if (!intermediate) {
+        sampler = create_session_sampler(config.sampling, impl_->vocab);
+        if (sampler == nullptr) {
+            llama_free(ctx);
+            last_error_ = "llama_sampler_chain_init failed";
+            return false;
+        }
+    }
+
     Impl::SessionState state{};
     state.ctx = ctx;
     state.owns_ctx = true;
     state.seq_id = 0;
-    state.sampler = nullptr;
+    state.sampler = sampler;
     state.config = config;
     state.next_sequence_pos = 0u;
     state.generated_tokens = 0u;

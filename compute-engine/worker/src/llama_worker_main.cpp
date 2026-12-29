@@ -179,9 +179,12 @@ struct CliArgs {
     uint32_t context_length = 512;
     int32_t threads = 4;
     int32_t gpu_layers = 0;
+    int32_t main_gpu = -1;
+    std::string gpu_backend = "auto";
     float temperature = 0.0f;
     float top_p = 1.0f;
     int32_t top_k = 0;
+    float repeat_penalty = 1.0f;
     uint64_t seed = 0;
     std::vector<int32_t> eos_tokens{};
     std::vector<int32_t> prompt_tokens{};
@@ -257,6 +260,25 @@ bool parse_args(int argc, char** argv, CliArgs& args) {
                 std::cerr << "Invalid --gpu-layers value: " << val << '\n';
                 return false;
             }
+        } else if (flag == "--main-gpu") {
+            if (!require_value(argc, argv, i, val) || !parse_i32(val, args.main_gpu)) {
+                std::cerr << "Invalid --main-gpu value: " << val << '\n';
+                return false;
+            }
+        } else if (flag == "--gpu-backend") {
+            if (!require_value(argc, argv, i, args.gpu_backend)) return false;
+            for (char& ch : args.gpu_backend) {
+                if (ch >= 'A' && ch <= 'Z') {
+                    ch = static_cast<char>(ch - 'A' + 'a');
+                }
+            }
+            if (args.gpu_backend != "auto" &&
+                args.gpu_backend != "cpu" &&
+                args.gpu_backend != "cuda" &&
+                args.gpu_backend != "vulkan") {
+                std::cerr << "Invalid --gpu-backend value: " << args.gpu_backend << '\n';
+                return false;
+            }
         } else if (flag == "--temperature") {
             if (!require_value(argc, argv, i, val) || !parse_f32(val, args.temperature)) {
                 std::cerr << "Invalid --temperature value: " << val << '\n';
@@ -270,6 +292,11 @@ bool parse_args(int argc, char** argv, CliArgs& args) {
         } else if (flag == "--top-k") {
             if (!require_value(argc, argv, i, val) || !parse_i32(val, args.top_k)) {
                 std::cerr << "Invalid --top-k value: " << val << '\n';
+                return false;
+            }
+        } else if (flag == "--repeat-penalty") {
+            if (!require_value(argc, argv, i, val) || !parse_f32(val, args.repeat_penalty)) {
+                std::cerr << "Invalid --repeat-penalty value: " << val << '\n';
                 return false;
             }
         } else if (flag == "--seed") {
@@ -338,7 +365,70 @@ int main(int argc, char** argv) {
     backend->set_source_gguf_path(args.model_path);
     backend->set_shard_output_dir(args.shard_dir);
     backend->set_threads(args.threads);
-    backend->set_gpu_layers(args.gpu_layers);
+
+    // Pin the selected Vulkan GPU BEFORE llama_backend_init() / capability probing
+    // so multi-GPU systems (e.g. GPU0=Intel iGPU, GPU1=NVIDIA GTX 1650) expose only
+    // the chosen physical device as Vulkan0 instead of failing on main_gpu > 0.
+#ifdef GPUMESH_ENABLE_VULKAN
+    if (args.gpu_backend != "cpu" && args.gpu_backend != "cuda" && args.main_gpu >= 0) {
+        const std::string visible_idx = std::to_string(args.main_gpu);
+#ifdef _WIN32
+        _putenv_s("GGML_VK_VISIBLE_DEVICES", visible_idx.c_str());
+#else
+        setenv("GGML_VK_VISIBLE_DEVICES", visible_idx.c_str(), 1);
+#endif
+    }
+#endif
+
+    const gpumesh::GpuBackendCapabilities caps = backend->capabilities();
+    gpumesh::GpuBackendType selected_backend = gpumesh::GpuBackendType::CPU;
+    if (args.gpu_backend == "cpu") {
+        selected_backend = gpumesh::GpuBackendType::CPU;
+    } else if (args.gpu_backend == "cuda") {
+        if (caps.cuda_compiled) {
+            selected_backend = gpumesh::GpuBackendType::CUDA;
+        } else {
+            std::cerr << "WARN requested --gpu-backend cuda, but worker was built without CUDA; falling back to CPU\n";
+            selected_backend = gpumesh::GpuBackendType::CPU;
+        }
+    } else if (args.gpu_backend == "vulkan") {
+        if (caps.vulkan_compiled) {
+            selected_backend = gpumesh::GpuBackendType::VULKAN;
+        } else {
+            std::cerr << "WARN requested --gpu-backend vulkan, but worker was built without Vulkan; falling back to CPU\n";
+            selected_backend = gpumesh::GpuBackendType::CPU;
+        }
+    } else {
+        selected_backend = caps.active_backend;
+#ifdef GPUMESH_ENABLE_VULKAN
+        if (selected_backend == gpumesh::GpuBackendType::CPU && caps.vulkan_compiled) {
+            selected_backend = gpumesh::GpuBackendType::VULKAN;
+        }
+#endif
+    }
+
+    int32_t effective_main_gpu = args.main_gpu >= 0 ? args.main_gpu : 0;
+#ifdef GPUMESH_ENABLE_VULKAN
+    if (selected_backend == gpumesh::GpuBackendType::VULKAN && args.main_gpu >= 0) {
+        effective_main_gpu = 0;
+    }
+#endif
+
+    const int32_t effective_gpu_layers =
+        selected_backend == gpumesh::GpuBackendType::CPU ? 0 : args.gpu_layers;
+    backend->set_gpu_backend(selected_backend);
+    backend->set_main_gpu(effective_main_gpu);
+    backend->set_gpu_layers(effective_gpu_layers);
+
+    const char* backend_name = selected_backend == gpumesh::GpuBackendType::CUDA
+        ? "cuda"
+        : (selected_backend == gpumesh::GpuBackendType::VULKAN ? "vulkan" : "cpu");
+    std::cerr << "INFO gpu_backend=" << backend_name
+              << " main_gpu=" << effective_main_gpu
+              << " requested_main_gpu=" << args.main_gpu
+              << " gpu_layers=" << effective_gpu_layers
+              << " requested_backend=" << args.gpu_backend
+              << '\n' << std::flush;
 
     gpumesh::SessionConfig session_cfg{};
     session_cfg.context_length = args.context_length;
@@ -346,8 +436,8 @@ int main(int argc, char** argv) {
     session_cfg.sampling.temperature = args.temperature;
     session_cfg.sampling.top_p = args.top_p;
     session_cfg.sampling.top_k = args.top_k;
+    session_cfg.sampling.repeat_penalty = args.repeat_penalty;
     session_cfg.sampling.seed = args.seed;
-    session_cfg.sampling.repeat_penalty = 1.0f;
     session_cfg.stop.max_tokens = args.max_tokens;
     session_cfg.stop.eos_token_ids = args.eos_tokens;
 

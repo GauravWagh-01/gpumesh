@@ -236,6 +236,20 @@ public final class TokenizerControlPlaneTest {
             JobOrchestrator orchestrator = new JobOrchestrator(new PipelineScheduler(), new TelemetryHub(), sidecar);
             registerWorker(orchestrator, "w-live-1");
 
+            SamplingConfig jobSampling = SamplingConfig.greedyDefault();
+            StopConfig jobStop = new StopConfig(List.of(128009), 32, List.of("."));
+            int[] guidedPromptTokens = sidecar.tokenizePrompt("Llama-3.2-1B", prompt, jobSampling, jobStop);
+            assertTrue(guidedPromptTokens.length > templatePromptTokens.length,
+                    "guided prompt tokens must include Coordinator style/length system guidance");
+
+            List<com.gpumesh.model.DomainTypes.ChatMessage> multiTurn = List.of(
+                    new com.gpumesh.model.DomainTypes.ChatMessage("user", "My name is Alex."),
+                    new com.gpumesh.model.DomainTypes.ChatMessage("assistant", "Nice to meet you, Alex!"),
+                    new com.gpumesh.model.DomainTypes.ChatMessage("user", prompt));
+            int[] multiTurnTokens = sidecar.tokenizePrompt("Llama-3.2-1B", prompt, jobSampling, jobStop, multiTurn);
+            assertTrue(multiTurnTokens.length > guidedPromptTokens.length,
+                    "multi-turn prompt tokens must include prior conversation history");
+
             JobSubmissionResult sub = orchestrator.submitJob(
                     "Llama-3.2-1B",
                     prompt,
@@ -243,12 +257,12 @@ public final class TokenizerControlPlaneTest {
                     2L * GIB,
                     256L * MIB,
                     512L * MIB,
-                    SamplingConfig.greedyDefault(),
-                    new StopConfig(List.of(128009), 32, List.of(".")));
+                    jobSampling,
+                    jobStop);
 
-            assertEquals(templatePromptTokens.length,
+            assertEquals(guidedPromptTokens.length,
                     orchestrator.getPromptTokenCount(sub.sessionId()).orElseThrow(),
-                    "live promptTokenCount matches sidecar chat-template output");
+                    "live promptTokenCount matches sidecar guided chat-template output");
 
             List<TokenChunkPayload> chunks = new ArrayList<>();
             AtomicBoolean streamClosed = new AtomicBoolean(false);
@@ -273,7 +287,7 @@ public final class TokenizerControlPlaneTest {
             assertEquals(FinishReason.STOP_SEQUENCE, chunks.getLast().finishReason(), "live finishReason");
 
             ExecutionSummary summary = orchestrator.getExecutionSummary(sub.sessionId()).orElseThrow();
-            assertEquals(templatePromptTokens.length, summary.promptTokens(), "live ExecutionSummary promptTokens");
+            assertEquals(guidedPromptTokens.length, summary.promptTokens(), "live ExecutionSummary promptTokens");
             assertEquals(completionTokens.length, summary.generatedTokens(), "live ExecutionSummary generatedTokens");
             assertEquals(ExecutionStatus.COMPLETED, summary.status(), "live ExecutionSummary status");
         }

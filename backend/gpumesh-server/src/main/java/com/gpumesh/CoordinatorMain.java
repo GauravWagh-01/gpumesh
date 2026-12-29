@@ -57,9 +57,12 @@ public final class CoordinatorMain {
         int port = 8080;
         LocalWorkerPipeline.Mode mode = LocalWorkerPipeline.Mode.MOCK;
         DispatchMode dispatchMode = DispatchMode.LOCAL;
-        int workers = 4;
+        int workers = 1;
         int totalLayers = -1;
-        int threads = 4;
+        int threads = Math.max(1, Math.min(6, Runtime.getRuntime().availableProcessors()));
+        String gpuBackend = "auto";
+        int mainGpu = -1;
+        int gpuLayers = -1;
         Path modelPath = Path.of(DEFAULT_MODEL);
         Path sidecarPath = Path.of(DEFAULT_SIDECAR);
         Path mockWorkerPath = Path.of(DEFAULT_MOCK_WORKER);
@@ -159,7 +162,10 @@ public final class CoordinatorMain {
                     globalsBytes,
                     kvBytes,
                     options.threads,
-                    shardRoot);
+                    shardRoot,
+                    options.gpuBackend,
+                    options.mainGpu,
+                    options.gpuLayers);
             pipeline = new LocalWorkerPipeline(pipelineConfig, orchestrator, projectRoot);
             pipeline.registerWorkers();
             orchestrator.setDispatcher(pipeline);
@@ -303,6 +309,15 @@ public final class CoordinatorMain {
                 case "--workers" -> options.workers = parseInt(value(args, ++i, flag), flag);
                 case "--total-layers" -> options.totalLayers = parseInt(value(args, ++i, flag), flag);
                 case "--threads" -> options.threads = parseInt(value(args, ++i, flag), flag);
+                case "--gpu-backend" -> {
+                    String b = value(args, ++i, flag).toLowerCase(Locale.ROOT);
+                    if (!b.equals("auto") && !b.equals("cpu") && !b.equals("cuda") && !b.equals("vulkan")) {
+                        throw new IllegalArgumentException("Invalid --gpu-backend value: " + b);
+                    }
+                    options.gpuBackend = b;
+                }
+                case "--main-gpu" -> options.mainGpu = parseInt(value(args, ++i, flag), flag);
+                case "--gpu-layers" -> options.gpuLayers = parseInt(value(args, ++i, flag), flag);
                 case "--model" -> options.modelPath = Path.of(value(args, ++i, flag));
                 case "--sidecar" -> options.sidecarPath = Path.of(value(args, ++i, flag));
                 case "--mock-worker" -> options.mockWorkerPath = Path.of(value(args, ++i, flag));
@@ -377,9 +392,12 @@ public final class CoordinatorMain {
                 "  --port <port>            HTTP port (default 8080; 0 picks a free port)",
                 "  --mode <mock|llama>      Worker backend (default mock)",
                 "  --dispatch <local|remote> Job dispatcher mode (default local; remote requires --mtls-port)",
-                "  --workers <n>            Number of pipeline stages/workers (default 4)",
+                "  --workers <n>            Number of pipeline stages/workers (default 1; use 4 for pipeline)",
                 "  --total-layers <n>       Model layer count (default 4 mock, 16 llama)",
-                "  --threads <n>            Worker CPU threads for llama mode (default 4)",
+                "  --threads <n>            Worker CPU threads for llama mode (default auto, up to 6)",
+                "  --gpu-backend <mode>     auto|cpu|cuda|vulkan (default auto)",
+                "  --main-gpu <idx>         Primary GPU index (-1 = auto; e.g. 1 for discrete GPU)",
+                "  --gpu-layers <n>         Layers to offload (-1 = all, 0 = CPU only)",
                 "  --model <path>           GGUF model for tokenizer/llama workers",
                 "  --sidecar <path>         gpumesh_tokenizer_sidecar executable",
                 "  --mock-worker <path>     gpumesh_mock_worker executable",

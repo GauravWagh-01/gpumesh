@@ -22,6 +22,23 @@ set(GPUMESH_LLAMA_CPP_LIBRARIES
     "${GPUMESH_LLAMA_CPP_BUILD_DIR}/ggml/src/ggml-base.a"
 )
 
+foreach(_gpumesh_vk_lib
+    "${GPUMESH_LLAMA_CPP_BUILD_DIR}/ggml/src/ggml-vulkan/ggml-vulkan.a"
+    "${GPUMESH_LLAMA_CPP_BUILD_DIR}/ggml/src/ggml-vulkan/libggml-vulkan.a")
+    if(EXISTS "${_gpumesh_vk_lib}")
+        list(APPEND GPUMESH_LLAMA_CPP_LIBRARIES "${_gpumesh_vk_lib}")
+        find_library(GPUMESH_VULKAN_LIB NAMES vulkan-1 vulkan)
+        if(GPUMESH_VULKAN_LIB)
+            list(APPEND GPUMESH_LLAMA_CPP_LIBRARIES "${GPUMESH_VULKAN_LIB}")
+        endif()
+        find_library(GPUMESH_SHADERC_LIB NAMES shaderc_shared shaderc_combined)
+        if(GPUMESH_SHADERC_LIB)
+            list(APPEND GPUMESH_LLAMA_CPP_LIBRARIES "${GPUMESH_SHADERC_LIB}")
+        endif()
+        break()
+    endif()
+endforeach()
+
 foreach(_gpumesh_llama_lib IN LISTS GPUMESH_LLAMA_CPP_LIBRARIES)
     if(NOT EXISTS "${_gpumesh_llama_lib}")
         message(FATAL_ERROR

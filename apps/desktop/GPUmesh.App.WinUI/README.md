@@ -1,6 +1,6 @@
 # GPUmesh.App.WinUI
 
-Unpackaged **WinUI 3** desktop executable for GPUmesh (`v1.2-frozen`), hosting the Prompt Workspace, Cluster Monitor, and Settings & Local Worker Agent tabs.
+Unpackaged **WinUI 3** desktop executable for GPUmesh (`v2.1`), hosting the Prompt Workspace, Cluster Monitor, and Settings & Local Worker Agent tabs.
 
 - **Target framework:** `net10.0-windows10.0.19041.0` (`win-x64`, unpackaged `WindowsPackageType=None`)
 - **Packages (pinned to local offline cache):**

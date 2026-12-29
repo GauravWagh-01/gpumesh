@@ -8,6 +8,7 @@
     xmlns:local="using:GPUmesh.App.WinUI"
     xmlns:models="using:GPUmesh.Network.Models"
     xmlns:runtime="using:GPUmesh.Runtime"
+    xmlns:hardware="using:GPUmesh.Hardware"
     xmlns:vm="using:GPUmesh.App.ViewModels"
     Title="GPUmesh"
     mc:Ignorable="d">
@@ -19,11 +20,16 @@
             <SolidColorBrush x:Key="SurfaceBrush" Color="#181A1D" />
             <SolidColorBrush x:Key="ElevatedBrush" Color="#1E2024" />
             <SolidColorBrush x:Key="BorderBrush" Color="#2A2D32" />
+            <SolidColorBrush x:Key="BorderHoverBrush" Color="#3C414A" />
             <SolidColorBrush x:Key="TextPrimaryBrush" Color="#ECEDEE" />
             <SolidColorBrush x:Key="TextMutedBrush" Color="#9BA1A6" />
             <SolidColorBrush x:Key="TextFaintBrush" Color="#6B7280" />
             <SolidColorBrush x:Key="AccentBrush" Color="#10A37F" />
             <SolidColorBrush x:Key="AccentHoverBrush" Color="#14B38A" />
+            <SolidColorBrush x:Key="AccentSoftBrush" Color="#1D10A37F" />
+            <SolidColorBrush x:Key="InfoBrush" Color="#38BDF8" />
+            <SolidColorBrush x:Key="WarningBrush" Color="#F59E0B" />
+            <SolidColorBrush x:Key="ErrorBrush" Color="#EF4444" />
             <SolidColorBrush x:Key="UserBubbleBrush" Color="#1F2329" />
             <SolidColorBrush x:Key="CardBrush" Color="#181A1D" />
 
@@ -123,6 +129,46 @@
                 <Setter Property="CornerRadius" Value="10" />
                 <Setter Property="Padding" Value="14,8" />
                 <Setter Property="FontSize" Value="13" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="RootBorder"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="{TemplateBinding CornerRadius}"
+                                    Padding="{TemplateBinding Padding}">
+                                <VisualStateManager.VisualStateGroups>
+                                    <VisualStateGroup x:Name="CommonStates">
+                                        <VisualState x:Name="Normal" />
+                                        <VisualState x:Name="PointerOver">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Background" Value="#25282E" />
+                                                <Setter Target="RootBorder.BorderBrush" Value="{StaticResource BorderHoverBrush}" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Pressed">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Background" Value="#2D3139" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Disabled">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Opacity" Value="0.45" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                    </VisualStateGroup>
+                                </VisualStateManager.VisualStateGroups>
+                                <ContentPresenter x:Name="ContentPresenter"
+                                                  Content="{TemplateBinding Content}"
+                                                  ContentTemplate="{TemplateBinding ContentTemplate}"
+                                                  Foreground="{TemplateBinding Foreground}"
+                                                  HorizontalAlignment="Center"
+                                                  VerticalAlignment="Center" />
+                            </Border>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
             </Style>
 
             <Style x:Key="PrimaryButtonStyle" TargetType="Button">
@@ -133,6 +179,215 @@
                 <Setter Property="Padding" Value="16,8" />
                 <Setter Property="FontSize" Value="13" />
                 <Setter Property="FontWeight" Value="SemiBold" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="RootBorder"
+                                    Background="{TemplateBinding Background}"
+                                    CornerRadius="{TemplateBinding CornerRadius}"
+                                    Padding="{TemplateBinding Padding}">
+                                <VisualStateManager.VisualStateGroups>
+                                    <VisualStateGroup x:Name="CommonStates">
+                                        <VisualState x:Name="Normal" />
+                                        <VisualState x:Name="PointerOver">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Background" Value="{StaticResource AccentHoverBrush}" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Pressed">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Background" Value="#0E8C6D" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Disabled">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Opacity" Value="0.42" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                    </VisualStateGroup>
+                                </VisualStateManager.VisualStateGroups>
+                                <ContentPresenter x:Name="ContentPresenter"
+                                                  Content="{TemplateBinding Content}"
+                                                  ContentTemplate="{TemplateBinding ContentTemplate}"
+                                                  Foreground="{TemplateBinding Foreground}"
+                                                  HorizontalAlignment="Center"
+                                                  VerticalAlignment="Center" />
+                            </Border>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <Style x:Key="TopBarChipButtonStyle" TargetType="Button">
+                <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}" />
+                <Setter Property="Background" Value="{StaticResource ElevatedBrush}" />
+                <Setter Property="BorderBrush" Value="{StaticResource BorderBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="CornerRadius" Value="8" />
+                <Setter Property="Padding" Value="10,0" />
+                <Setter Property="Height" Value="30" />
+                <Setter Property="MinHeight" Value="30" />
+                <Setter Property="MinWidth" Value="0" />
+                <Setter Property="FontSize" Value="12" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="RootBorder"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="{TemplateBinding CornerRadius}"
+                                    Padding="{TemplateBinding Padding}">
+                                <VisualStateManager.VisualStateGroups>
+                                    <VisualStateGroup x:Name="CommonStates">
+                                        <VisualState x:Name="Normal" />
+                                        <VisualState x:Name="PointerOver">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Background" Value="#272A31" />
+                                                <Setter Target="RootBorder.BorderBrush" Value="{StaticResource AccentBrush}" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Pressed">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Background" Value="#2E323A" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Disabled">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Opacity" Value="0.45" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                    </VisualStateGroup>
+                                </VisualStateManager.VisualStateGroups>
+                                <ContentPresenter x:Name="ContentPresenter"
+                                                  Content="{TemplateBinding Content}"
+                                                  ContentTemplate="{TemplateBinding ContentTemplate}"
+                                                  Foreground="{TemplateBinding Foreground}"
+                                                  HorizontalAlignment="Center"
+                                                  VerticalAlignment="Center" />
+                            </Border>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <Style x:Key="PresetRadioButtonStyle" TargetType="RadioButton">
+                <Setter Property="Foreground" Value="{StaticResource TextMutedBrush}" />
+                <Setter Property="Background" Value="{StaticResource SurfaceBrush}" />
+                <Setter Property="BorderBrush" Value="{StaticResource BorderBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="CornerRadius" Value="8" />
+                <Setter Property="Padding" Value="10,7" />
+                <Setter Property="MinWidth" Value="0" />
+                <Setter Property="MinHeight" Value="0" />
+                <Setter Property="FontSize" Value="12" />
+                <Setter Property="FontWeight" Value="SemiBold" />
+                <Setter Property="HorizontalAlignment" Value="Stretch" />
+                <Setter Property="HorizontalContentAlignment" Value="Center" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="RadioButton">
+                            <Border x:Name="RootBorder"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="{TemplateBinding CornerRadius}"
+                                    Padding="{TemplateBinding Padding}">
+                                <VisualStateManager.VisualStateGroups>
+                                    <VisualStateGroup x:Name="CommonStates">
+                                        <VisualState x:Name="Normal" />
+                                        <VisualState x:Name="PointerOver">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.BorderBrush" Value="{StaticResource BorderHoverBrush}" />
+                                                <Setter Target="ContentPresenter.Foreground" Value="{StaticResource TextPrimaryBrush}" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Pressed">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Opacity" Value="0.88" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Disabled">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Opacity" Value="0.45" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                    </VisualStateGroup>
+                                    <VisualStateGroup x:Name="CheckStates">
+                                        <VisualState x:Name="Checked">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Background" Value="{StaticResource AccentSoftBrush}" />
+                                                <Setter Target="RootBorder.BorderBrush" Value="{StaticResource AccentBrush}" />
+                                                <Setter Target="ContentPresenter.Foreground" Value="#FFFFFF" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Unchecked" />
+                                        <VisualState x:Name="Indeterminate" />
+                                    </VisualStateGroup>
+                                </VisualStateManager.VisualStateGroups>
+                                <ContentPresenter x:Name="ContentPresenter"
+                                                  Content="{TemplateBinding Content}"
+                                                  ContentTemplate="{TemplateBinding ContentTemplate}"
+                                                  Foreground="{TemplateBinding Foreground}"
+                                                  HorizontalAlignment="Center"
+                                                  VerticalAlignment="Center" />
+                            </Border>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <Style x:Key="StarterChipButtonStyle" TargetType="Button">
+                <Setter Property="Foreground" Value="{StaticResource TextPrimaryBrush}" />
+                <Setter Property="Background" Value="{StaticResource ElevatedBrush}" />
+                <Setter Property="BorderBrush" Value="{StaticResource BorderBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="CornerRadius" Value="12" />
+                <Setter Property="Padding" Value="14,10" />
+                <Setter Property="FontSize" Value="12" />
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Button">
+                            <Border x:Name="RootBorder"
+                                    Background="{TemplateBinding Background}"
+                                    BorderBrush="{TemplateBinding BorderBrush}"
+                                    BorderThickness="{TemplateBinding BorderThickness}"
+                                    CornerRadius="{TemplateBinding CornerRadius}"
+                                    Padding="{TemplateBinding Padding}">
+                                <VisualStateManager.VisualStateGroups>
+                                    <VisualStateGroup x:Name="CommonStates">
+                                        <VisualState x:Name="Normal" />
+                                        <VisualState x:Name="PointerOver">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Background" Value="#252930" />
+                                                <Setter Target="RootBorder.BorderBrush" Value="{StaticResource AccentBrush}" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Pressed">
+                                            <VisualState.Setters>
+                                                <Setter Target="RootBorder.Background" Value="#2C313A" />
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                    </VisualStateGroup>
+                                </VisualStateManager.VisualStateGroups>
+                                <ContentPresenter x:Name="ContentPresenter"
+                                                  Content="{TemplateBinding Content}"
+                                                  ContentTemplate="{TemplateBinding ContentTemplate}"
+                                                  Foreground="{TemplateBinding Foreground}"
+                                                  HorizontalAlignment="Left"
+                                                  VerticalAlignment="Center" />
+                            </Border>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+
+            <Style x:Key="CardFlyoutPresenterStyle" TargetType="FlyoutPresenter">
+                <Setter Property="Background" Value="{StaticResource ElevatedBrush}" />
+                <Setter Property="BorderBrush" Value="{StaticResource BorderBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="CornerRadius" Value="14" />
+                <Setter Property="Padding" Value="16" />
             </Style>
 
             <Style x:Key="CardStyle" TargetType="Border">
@@ -179,9 +434,9 @@
                                            FontSize="15"
                                            FontWeight="SemiBold"
                                            Foreground="{StaticResource TextPrimaryBrush}" />
-                                <TextBlock Text="v1.2-frozen"
+                                <TextBlock Text="v2.1"
                                            FontSize="11"
-                                           Foreground="{StaticResource TextFaintBrush}" />
+                                           Foreground="{StaticResource AccentBrush}" />
                             </StackPanel>
                         </StackPanel>
 
@@ -196,6 +451,7 @@
                                          IsChecked="True"
                                          Style="{StaticResource NavItemStyle}"
                                          Tag="prompt"
+                                         ToolTipService.ToolTip="Chat with your GPU cluster models"
                                          Checked="OnNavChecked">
                                 <StackPanel Orientation="Horizontal" Spacing="10">
                                     <SymbolIcon Symbol="Message" />
@@ -206,6 +462,7 @@
                                          GroupName="Nav"
                                          Style="{StaticResource NavItemStyle}"
                                          Tag="cluster"
+                                         ToolTipService.ToolTip="Inspect active GPU nodes, VRAM, and live telemetry"
                                          Checked="OnNavChecked">
                                 <StackPanel Orientation="Horizontal" Spacing="10">
                                     <SymbolIcon Symbol="AllApps" />
@@ -216,6 +473,7 @@
                                          GroupName="Nav"
                                          Style="{StaticResource NavItemStyle}"
                                          Tag="settings"
+                                         ToolTipService.ToolTip="Configure Coordinator URL, defaults, and local worker"
                                          Checked="OnNavChecked">
                                 <StackPanel Orientation="Horizontal" Spacing="10">
                                     <SymbolIcon Symbol="Setting" />
@@ -233,6 +491,7 @@
                                     Content="+ New Chat"
                                     Click="OnNewChatClicked"
                                     Command="{x:Bind PromptViewModel.NewConversationCommand}"
+                                    ToolTipService.ToolTip="Start a fresh conversation"
                                     Padding="8,4"
                                     FontSize="11"
                                     CornerRadius="6"
@@ -341,7 +600,7 @@
 
             <!-- Content area -->
             <Grid RowDefinitions="Auto,*">
-                <Grid Grid.Row="0" Height="44" ColumnDefinitions="Auto,*">
+                <Grid Grid.Row="0" Height="44" ColumnDefinitions="Auto,*,Auto,148">
                     <Button x:Name="NavToggleButton"
                             Grid.Column="0"
                             Visibility="Collapsed"
@@ -351,13 +610,13 @@
                             Padding="10,6"
                             Margin="6,0,0,0"
                             VerticalAlignment="Center"
-                            ToolTipService.ToolTip="Toggle navigation">
+                            ToolTipService.ToolTip="Toggle navigation sidebar">
                         <SymbolIcon Symbol="GlobalNavigationButton" Foreground="{StaticResource TextPrimaryBrush}" />
                     </Button>
 
                     <Grid x:Name="TitleBarDragRegion"
                           Grid.Column="1"
-                          Padding="16,0,150,0"
+                          Padding="16,0,8,0"
                           Background="Transparent">
                         <TextBlock x:Name="PageTitleText"
                                    Text="Prompt Workspace"
@@ -367,6 +626,375 @@
                                    VerticalAlignment="Center"
                                    TextTrimming="CharacterEllipsis" />
                     </Grid>
+
+                    <!-- Top-right live status + compact Model & Sampling buttons (outside drag region) -->
+                    <StackPanel x:Name="TopRightActionStrip"
+                                Grid.Column="2"
+                                Orientation="Horizontal"
+                                Spacing="6"
+                                Margin="6,0,6,0"
+                                VerticalAlignment="Center">
+                        <Border x:Name="TopStatusPill"
+                                Background="{StaticResource ElevatedBrush}"
+                                BorderBrush="{StaticResource BorderBrush}"
+                                BorderThickness="1"
+                                CornerRadius="8"
+                                Height="30"
+                                Padding="10,0"
+                                ToolTipService.ToolTip="{x:Bind PromptViewModel.ProcessingActivityText, Mode=OneWay}">
+                            <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                <Border x:Name="TopStatusDot"
+                                        Width="8"
+                                        Height="8"
+                                        CornerRadius="4"
+                                        Background="{StaticResource AccentBrush}"
+                                        VerticalAlignment="Center" />
+                                <ProgressRing Width="12"
+                                              Height="12"
+                                              IsActive="{x:Bind PromptViewModel.IsStreaming, Mode=OneWay}"
+                                              Visibility="{x:Bind BoolToVisibility(PromptViewModel.IsStreaming), Mode=OneWay}"
+                                              Foreground="{StaticResource AccentBrush}" />
+                                <TextBlock x:Name="TopStatusText"
+                                           Text="{x:Bind PromptViewModel.StatusDisplayText, Mode=OneWay}"
+                                           FontSize="12"
+                                           Foreground="{StaticResource TextPrimaryBrush}"
+                                           VerticalAlignment="Center"
+                                           MaxWidth="190"
+                                           TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+                        </Border>
+
+                        <StackPanel x:Name="PromptTopControls"
+                                    Orientation="Horizontal"
+                                    Spacing="6"
+                                    VerticalAlignment="Center">
+                            <Button x:Name="ModelPickerButton"
+                                    Style="{StaticResource TopBarChipButtonStyle}"
+                                    ToolTipService.ToolTip="Coordinator Model — choose which AI model runs your prompts or refresh available models.">
+                                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <SymbolIcon Symbol="AllApps" Foreground="{StaticResource AccentBrush}" />
+                                    <TextBlock x:Name="ModelPickerLabelText"
+                                               Text="{x:Bind PromptViewModel.ModelButtonLabel, Mode=OneWay}"
+                                               FontWeight="SemiBold"
+                                               MaxWidth="135"
+                                               TextTrimming="CharacterEllipsis"
+                                               VerticalAlignment="Center" />
+                                    <TextBlock Text="▾"
+                                               FontSize="11"
+                                               Foreground="{StaticResource TextMutedBrush}"
+                                               VerticalAlignment="Center" />
+                                </StackPanel>
+                                <Button.Flyout>
+                                    <Flyout Placement="BottomEdgeAlignedRight"
+                                            FlyoutPresenterStyle="{StaticResource CardFlyoutPresenterStyle}">
+                                        <StackPanel Width="350" Spacing="12">
+                                            <Grid ColumnDefinitions="*,Auto">
+                                                <StackPanel Grid.Column="0" Spacing="2">
+                                                    <TextBlock Text="Coordinator Model"
+                                                               FontSize="14"
+                                                               FontWeight="SemiBold"
+                                                               Foreground="{StaticResource TextPrimaryBrush}" />
+                                                    <TextBlock Text="Pick a loaded model on your GPU cluster"
+                                                               FontSize="11"
+                                                               Foreground="{StaticResource TextMutedBrush}" />
+                                                </StackPanel>
+                                                <Button x:Name="RefreshModelsButton"
+                                                        Grid.Column="1"
+                                                        Style="{StaticResource GhostButtonStyle}"
+                                                        Padding="10,6"
+                                                        Command="{x:Bind PromptViewModel.RefreshModelsCommand}"
+                                                        ToolTipService.ToolTip="Fetch the latest registered models from Coordinator">
+                                                    <StackPanel Orientation="Horizontal" Spacing="6">
+                                                        <SymbolIcon Symbol="Refresh" />
+                                                        <TextBlock Text="Refresh" FontSize="12" />
+                                                    </StackPanel>
+                                                </Button>
+                                            </Grid>
+
+                                            <ComboBox x:Name="ModelCatalogComboBox"
+                                                      HorizontalAlignment="Stretch"
+                                                      CornerRadius="8"
+                                                      Background="{StaticResource SurfaceBrush}"
+                                                      BorderBrush="{StaticResource BorderBrush}"
+                                                      PlaceholderText="Select model from catalog"
+                                                      ToolTipService.ToolTip="Registered models available on the connected Coordinator"
+                                                      ItemsSource="{x:Bind PromptViewModel.AvailableModels, Mode=OneWay}"
+                                                      SelectedItem="{x:Bind PromptViewModel.SelectedModel, Mode=TwoWay}">
+                                                <ComboBox.ItemTemplate>
+                                                    <DataTemplate x:DataType="models:ModelCatalogDto">
+                                                        <StackPanel Orientation="Horizontal" Spacing="8">
+                                                            <TextBlock Text="{x:Bind ModelId}"
+                                                                       Foreground="{StaticResource TextPrimaryBrush}"
+                                                                       FontSize="13" />
+                                                            <TextBlock Text="{x:Bind RuntimeMode}"
+                                                                       Foreground="{StaticResource TextFaintBrush}"
+                                                                       FontSize="11"
+                                                                       VerticalAlignment="Center" />
+                                                        </StackPanel>
+                                                    </DataTemplate>
+                                                </ComboBox.ItemTemplate>
+                                            </ComboBox>
+
+                                            <Border Background="{StaticResource SurfaceBrush}"
+                                                    BorderBrush="{StaticResource BorderBrush}"
+                                                    BorderThickness="1"
+                                                    CornerRadius="8"
+                                                    Padding="10,8">
+                                                <TextBlock Text="{x:Bind PromptViewModel.SelectedModelDetails, Mode=OneWay}"
+                                                           FontSize="11"
+                                                           Foreground="{StaticResource TextMutedBrush}"
+                                                           TextWrapping="Wrap" />
+                                            </Border>
+
+                                            <TextBox x:Name="ModelIdBox"
+                                                     Header="Custom Model ID (optional)"
+                                                     PlaceholderText="default or model-id"
+                                                     CornerRadius="8"
+                                                     Background="{StaticResource SurfaceBrush}"
+                                                     ToolTipService.ToolTip="Override the selected catalog model by typing an exact model ID"
+                                                     Text="{x:Bind PromptViewModel.ModelId, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+
+                                            <Border Height="1" Background="{StaticResource BorderBrush}" Margin="0,2,0,2" />
+
+                                            <Grid ColumnDefinitions="*,Auto">
+                                                <StackPanel Grid.Column="0" Spacing="1">
+                                                    <TextBlock Text="Compute GPU"
+                                                               FontSize="13"
+                                                               FontWeight="SemiBold"
+                                                               Foreground="{StaticResource TextPrimaryBrush}" />
+                                                    <TextBlock Text="Choose which GPU runs model layers"
+                                                               FontSize="11"
+                                                               Foreground="{StaticResource TextMutedBrush}" />
+                                                </StackPanel>
+                                                <Button Grid.Column="1"
+                                                        Style="{StaticResource GhostButtonStyle}"
+                                                        Padding="8,4"
+                                                        Command="{x:Bind PromptViewModel.RefreshGpusCommand}"
+                                                        ToolTipService.ToolTip="Re-scan installed GPUs on this PC">
+                                                    <SymbolIcon Symbol="Refresh" />
+                                                </Button>
+                                            </Grid>
+
+                                            <ComboBox x:Name="GpuSelectorComboBox"
+                                                      HorizontalAlignment="Stretch"
+                                                      CornerRadius="8"
+                                                      Background="{StaticResource SurfaceBrush}"
+                                                      BorderBrush="{StaticResource BorderBrush}"
+                                                      PlaceholderText="Auto (Prefer Discrete GPU)"
+                                                      ToolTipService.ToolTip="Select integrated GPU, discrete GPU (e.g. NVIDIA GTX 1650), or CPU Only"
+                                                      ItemsSource="{x:Bind PromptViewModel.AvailableGpus, Mode=OneWay}"
+                                                      SelectedItem="{x:Bind PromptViewModel.SelectedGpu, Mode=TwoWay}">
+                                                <ComboBox.ItemTemplate>
+                                                    <DataTemplate x:DataType="hardware:GpuSelectionOption">
+                                                        <TextBlock Text="{x:Bind DisplayName}"
+                                                                   Foreground="{StaticResource TextPrimaryBrush}"
+                                                                   FontSize="12"
+                                                                   TextTrimming="CharacterEllipsis" />
+                                                    </DataTemplate>
+                                                </ComboBox.ItemTemplate>
+                                            </ComboBox>
+
+                                            <Border Background="{StaticResource SurfaceBrush}"
+                                                    BorderBrush="{StaticResource BorderBrush}"
+                                                    BorderThickness="1"
+                                                    CornerRadius="8"
+                                                    Padding="10,8">
+                                                <TextBlock Text="{x:Bind PromptViewModel.SelectedGpuDetails, Mode=OneWay}"
+                                                           FontSize="11"
+                                                           Foreground="{StaticResource TextMutedBrush}"
+                                                           TextWrapping="Wrap" />
+                                            </Border>
+                                        </StackPanel>
+                                    </Flyout>
+                                </Button.Flyout>
+                            </Button>
+
+                            <Button x:Name="SamplingButton"
+                                    Style="{StaticResource TopBarChipButtonStyle}"
+                                    ToolTipService.ToolTip="Response Style &amp; Length — switch between Precise, Balanced, or Creative replies and control reply length.">
+                                <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                                    <SymbolIcon Symbol="Setting" Foreground="{StaticResource TextMutedBrush}" />
+                                    <TextBlock x:Name="SamplingSummaryLabelText"
+                                               Text="{x:Bind PromptViewModel.SamplingSummaryText, Mode=OneWay}"
+                                               VerticalAlignment="Center" />
+                                    <TextBlock Text="▾"
+                                               FontSize="11"
+                                               Foreground="{StaticResource TextMutedBrush}"
+                                               VerticalAlignment="Center" />
+                                </StackPanel>
+                                <Button.Flyout>
+                                    <Flyout Placement="BottomEdgeAlignedRight"
+                                            FlyoutPresenterStyle="{StaticResource CardFlyoutPresenterStyle}">
+                                        <ScrollViewer MaxHeight="520" VerticalScrollBarVisibility="Auto">
+                                            <StackPanel Width="360" Spacing="14">
+                                                <StackPanel Spacing="2">
+                                                    <TextBlock Text="Response Style &amp; Length"
+                                                               FontSize="14"
+                                                               FontWeight="SemiBold"
+                                                               Foreground="{StaticResource TextPrimaryBrush}" />
+                                                    <TextBlock Text="Simple presets for everyone — expand Advanced below for exact numbers."
+                                                               FontSize="11"
+                                                               Foreground="{StaticResource TextMutedBrush}"
+                                                               TextWrapping="Wrap" />
+                                                </StackPanel>
+
+                                                <StackPanel Spacing="6">
+                                                    <TextBlock Text="HOW SHOULD IT ANSWER?"
+                                                               FontSize="11"
+                                                               FontWeight="SemiBold"
+                                                               CharacterSpacing="50"
+                                                               Foreground="{StaticResource TextMutedBrush}" />
+                                                    <Grid ColumnDefinitions="*,*,*" ColumnSpacing="6">
+                                                        <RadioButton Grid.Column="0"
+                                                                     GroupName="StylePresetGroup"
+                                                                     Content="Precise"
+                                                                     Style="{StaticResource PresetRadioButtonStyle}"
+                                                                     IsChecked="{x:Bind PromptViewModel.IsPreciseStyle, Mode=TwoWay}"
+                                                                     ToolTipService.ToolTip="Focused &amp; factual (Temp 0.15) — best for code, math, and exact facts" />
+                                                        <RadioButton Grid.Column="1"
+                                                                     GroupName="StylePresetGroup"
+                                                                     Content="Balanced"
+                                                                     Style="{StaticResource PresetRadioButtonStyle}"
+                                                                     IsChecked="{x:Bind PromptViewModel.IsBalancedStyle, Mode=TwoWay}"
+                                                                     ToolTipService.ToolTip="Natural &amp; reliable (Temp 0.70) — great for everyday tasks" />
+                                                        <RadioButton Grid.Column="2"
+                                                                     GroupName="StylePresetGroup"
+                                                                     Content="Creative"
+                                                                     Style="{StaticResource PresetRadioButtonStyle}"
+                                                                     IsChecked="{x:Bind PromptViewModel.IsCreativeStyle, Mode=TwoWay}"
+                                                                     ToolTipService.ToolTip="Imaginative &amp; expressive (Temp 1.15) — best for brainstorming" />
+                                                    </Grid>
+                                                    <TextBlock Text="{x:Bind PromptViewModel.StyleDescription, Mode=OneWay}"
+                                                               FontSize="11"
+                                                               Foreground="{StaticResource TextMutedBrush}"
+                                                               TextWrapping="Wrap" />
+                                                </StackPanel>
+
+                                                <StackPanel Spacing="6">
+                                                    <TextBlock Text="HOW LONG CAN IT REPLY?"
+                                                               FontSize="11"
+                                                               FontWeight="SemiBold"
+                                                               CharacterSpacing="50"
+                                                               Foreground="{StaticResource TextMutedBrush}" />
+                                                    <Grid ColumnDefinitions="*,*,*" ColumnSpacing="6">
+                                                        <RadioButton Grid.Column="0"
+                                                                     GroupName="LengthPresetGroup"
+                                                                     Content="Short"
+                                                                     Style="{StaticResource PresetRadioButtonStyle}"
+                                                                     IsChecked="{x:Bind PromptViewModel.IsShortLength, Mode=TwoWay}"
+                                                                     ToolTipService.ToolTip="Very concise 1–3 sentence answer (up to 64 tokens)" />
+                                                        <RadioButton Grid.Column="1"
+                                                                     GroupName="LengthPresetGroup"
+                                                                     Content="Medium"
+                                                                     Style="{StaticResource PresetRadioButtonStyle}"
+                                                                     IsChecked="{x:Bind PromptViewModel.IsMediumLength, Mode=TwoWay}"
+                                                                     ToolTipService.ToolTip="Balanced detail (~1–2 paragraphs, up to 512 tokens)" />
+                                                        <RadioButton Grid.Column="2"
+                                                                     GroupName="LengthPresetGroup"
+                                                                     Content="Long"
+                                                                     Style="{StaticResource PresetRadioButtonStyle}"
+                                                                     IsChecked="{x:Bind PromptViewModel.IsLongLength, Mode=TwoWay}"
+                                                                     ToolTipService.ToolTip="Detailed response or full code (up to 2,048 tokens)" />
+                                                    </Grid>
+                                                    <TextBlock Text="{x:Bind PromptViewModel.LengthDescription, Mode=OneWay}"
+                                                               FontSize="11"
+                                                               Foreground="{StaticResource TextMutedBrush}"
+                                                               TextWrapping="Wrap" />
+                                                </StackPanel>
+
+                                                <Expander HorizontalAlignment="Stretch"
+                                                          HorizontalContentAlignment="Stretch"
+                                                          IsExpanded="False"
+                                                          Background="{StaticResource SurfaceBrush}"
+                                                          BorderBrush="{StaticResource BorderBrush}"
+                                                          BorderThickness="1"
+                                                          CornerRadius="10"
+                                                          Padding="10,6">
+                                                    <Expander.Header>
+                                                        <TextBlock Text="Fine-tune parameters (Advanced)"
+                                                                   FontSize="12"
+                                                                   Foreground="{StaticResource TextMutedBrush}" />
+                                                    </Expander.Header>
+                                                    <Grid ColumnDefinitions="*,*" ColumnSpacing="10" RowSpacing="10" Margin="0,8,0,4">
+                                                        <Grid.RowDefinitions>
+                                                            <RowDefinition Height="Auto" />
+                                                            <RowDefinition Height="Auto" />
+                                                            <RowDefinition Height="Auto" />
+                                                        </Grid.RowDefinitions>
+
+                                                        <NumberBox x:Name="MaxTokensBox"
+                                                                   Grid.Row="0"
+                                                                   Grid.Column="0"
+                                                                   Header="Max Tokens"
+                                                                   Minimum="1"
+                                                                   Maximum="32768"
+                                                                   SpinButtonPlacementMode="Compact"
+                                                                   CornerRadius="8"
+                                                                   Background="{StaticResource ElevatedBrush}"
+                                                                   ToolTipService.ToolTip="Maximum length of the generated answer in tokens."
+                                                                   Value="{x:Bind MaxTokensValue, Mode=TwoWay}" />
+
+                                                        <NumberBox x:Name="TemperatureBox"
+                                                                   Grid.Row="0"
+                                                                   Grid.Column="1"
+                                                                   Header="Creativity (Temp)"
+                                                                   Minimum="0"
+                                                                   Maximum="2"
+                                                                   SmallChange="0.1"
+                                                                   SpinButtonPlacementMode="Compact"
+                                                                   CornerRadius="8"
+                                                                   Background="{StaticResource ElevatedBrush}"
+                                                                   ToolTipService.ToolTip="Higher values make wording more varied; 0 is deterministic."
+                                                                   Value="{x:Bind TemperatureValue, Mode=TwoWay}" />
+
+                                                        <NumberBox x:Name="TopPBox"
+                                                                   Grid.Row="1"
+                                                                   Grid.Column="0"
+                                                                   Header="Word Pool (Top P)"
+                                                                   Minimum="0.01"
+                                                                   Maximum="1"
+                                                                   SmallChange="0.05"
+                                                                   SpinButtonPlacementMode="Compact"
+                                                                   CornerRadius="8"
+                                                                   Background="{StaticResource ElevatedBrush}"
+                                                                   ToolTipService.ToolTip="Limits choices to the most probable words totaling P (0.01 to 1.0)."
+                                                                   Value="{x:Bind TopPValue, Mode=TwoWay}" />
+
+                                                        <NumberBox x:Name="TopKBox"
+                                                                   Grid.Row="1"
+                                                                   Grid.Column="1"
+                                                                   Header="Candidates (Top K)"
+                                                                   Minimum="0"
+                                                                   Maximum="1000"
+                                                                   SpinButtonPlacementMode="Compact"
+                                                                   CornerRadius="8"
+                                                                   Background="{StaticResource ElevatedBrush}"
+                                                                   ToolTipService.ToolTip="Maximum number of top candidate words considered at each step."
+                                                                   Value="{x:Bind TopKValue, Mode=TwoWay}" />
+
+                                                        <TextBox x:Name="StopSeqBox"
+                                                                 Grid.Row="2"
+                                                                 Grid.Column="0"
+                                                                 Grid.ColumnSpan="2"
+                                                                 Header="Stop Sequences (one per line)"
+                                                                 AcceptsReturn="True"
+                                                                 TextWrapping="Wrap"
+                                                                 MinHeight="50"
+                                                                 CornerRadius="8"
+                                                                 Background="{StaticResource ElevatedBrush}"
+                                                                 ToolTipService.ToolTip="Stops generating immediately if the model outputs any of these phrases."
+                                                                 Text="{x:Bind PromptViewModel.StopSequencesText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
+                                                    </Grid>
+                                                </Expander>
+                                            </StackPanel>
+                                        </ScrollViewer>
+                                    </Flyout>
+                                </Button.Flyout>
+                            </Button>
+                        </StackPanel>
+                    </StackPanel>
+
+                    <Border Grid.Column="3" Background="Transparent" IsHitTestVisible="False" />
                 </Grid>
 
                 <Grid Grid.Row="1">
@@ -381,22 +1009,57 @@
                             <StackPanel Spacing="18" HorizontalAlignment="Stretch" Padding="0,0,16,12">
                                 <StackPanel x:Name="EmptyState"
                                             Visibility="{x:Bind InverseBoolToVisibility(PromptViewModel.HasConversationContent), Mode=OneWay}"
-                                            Spacing="8"
+                                            Spacing="14"
                                             HorizontalAlignment="Center"
-                                            Margin="0,84,0,0">
-                                    <TextBlock Text="What should GPUmesh run?"
-                                               FontSize="26"
-                                               FontWeight="SemiBold"
-                                               Foreground="{StaticResource TextPrimaryBrush}"
-                                               HorizontalAlignment="Center"
-                                               TextAlignment="Center"
-                                               TextWrapping="Wrap" />
-                                    <TextBlock Text="Send a raw prompt. The Coordinator owns tokenization and detokenization."
-                                               FontSize="13"
-                                               Foreground="{StaticResource TextMutedBrush}"
-                                               HorizontalAlignment="Center"
-                                               TextAlignment="Center"
-                                               TextWrapping="Wrap" />
+                                            Margin="0,76,0,0">
+                                    <StackPanel Spacing="6">
+                                        <TextBlock Text="What should GPUmesh run?"
+                                                   FontSize="26"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="{StaticResource TextPrimaryBrush}"
+                                                   HorizontalAlignment="Center"
+                                                   TextAlignment="Center"
+                                                   TextWrapping="Wrap" />
+                                        <TextBlock Text="Send any raw prompt — the Coordinator tokenizes it and streams answers live across your GPUs."
+                                                   FontSize="13"
+                                                   Foreground="{StaticResource TextMutedBrush}"
+                                                   HorizontalAlignment="Center"
+                                                   TextAlignment="Center"
+                                                   TextWrapping="Wrap" />
+                                    </StackPanel>
+
+                                    <StackPanel Orientation="Horizontal"
+                                                Spacing="8"
+                                                HorizontalAlignment="Center"
+                                                Margin="0,6,0,0">
+                                        <Button Style="{StaticResource StarterChipButtonStyle}"
+                                                Click="OnStarterChipClicked"
+                                                Tag="Explain how distributed GPU pipeline parallelism speeds up inference."
+                                                ToolTipService.ToolTip="Insert this sample prompt into the chatbox">
+                                            <StackPanel Spacing="2">
+                                                <TextBlock Text="Pipeline parallelism" FontWeight="SemiBold" FontSize="12" />
+                                                <TextBlock Text="How layers split across GPUs" FontSize="11" Foreground="{StaticResource TextMutedBrush}" />
+                                            </StackPanel>
+                                        </Button>
+                                        <Button Style="{StaticResource StarterChipButtonStyle}"
+                                                Click="OnStarterChipClicked"
+                                                Tag="Write a clean Python function to benchmark token throughput and print a summary."
+                                                ToolTipService.ToolTip="Insert this sample prompt into the chatbox">
+                                            <StackPanel Spacing="2">
+                                                <TextBlock Text="Python benchmark" FontWeight="SemiBold" FontSize="12" />
+                                                <TextBlock Text="Measure token throughput" FontSize="11" Foreground="{StaticResource TextMutedBrush}" />
+                                            </StackPanel>
+                                        </Button>
+                                        <Button Style="{StaticResource StarterChipButtonStyle}"
+                                                Click="OnStarterChipClicked"
+                                                Tag="Give me 3 concise tips for getting faster responses on a multi-GPU cluster."
+                                                ToolTipService.ToolTip="Insert this sample prompt into the chatbox">
+                                            <StackPanel Spacing="2">
+                                                <TextBlock Text="Speed tips" FontWeight="SemiBold" FontSize="12" />
+                                                <TextBlock Text="Optimize cluster latency" FontSize="11" Foreground="{StaticResource TextMutedBrush}" />
+                                            </StackPanel>
+                                        </Button>
+                                    </StackPanel>
                                 </StackPanel>
 
                                 <ItemsControl ItemsSource="{x:Bind PromptViewModel.ActiveMessages, Mode=OneWay}">
@@ -505,11 +1168,22 @@
                                                    FontWeight="SemiBold"
                                                    Foreground="{StaticResource TextPrimaryBrush}"
                                                    VerticalAlignment="Center" />
-                                        <TextBlock Text="{x:Bind PromptViewModel.ModelId, Mode=OneWay}"
+                                        <TextBlock Text="{x:Bind PromptViewModel.ModelButtonLabel, Mode=OneWay}"
                                                    FontSize="12"
                                                    Foreground="{StaticResource TextMutedBrush}"
                                                    VerticalAlignment="Center"
                                                    TextTrimming="CharacterEllipsis" />
+                                        <ProgressRing Width="13"
+                                                      Height="13"
+                                                      IsActive="{x:Bind PromptViewModel.IsStreaming, Mode=OneWay}"
+                                                      Visibility="{x:Bind BoolToVisibility(PromptViewModel.IsStreaming), Mode=OneWay}"
+                                                      Foreground="{StaticResource AccentBrush}"
+                                                      VerticalAlignment="Center" />
+                                        <TextBlock Text="{x:Bind PromptViewModel.LiveMetricsText, Mode=OneWay}"
+                                                   Visibility="{x:Bind BoolToVisibility(PromptViewModel.HasLiveMetrics), Mode=OneWay}"
+                                                   FontSize="11"
+                                                   Foreground="{StaticResource AccentBrush}"
+                                                   VerticalAlignment="Center" />
                                     </StackPanel>
 
                                     <Border Background="{StaticResource CardBrush}"
@@ -517,211 +1191,101 @@
                                             BorderThickness="1"
                                             CornerRadius="16"
                                             Padding="16,14">
-                                        <TextBlock Text="{x:Bind PromptViewModel.StreamedResponse, Mode=OneWay}"
-                                                   TextWrapping="Wrap"
-                                                   FontSize="14"
-                                                   LineHeight="22"
-                                                   Foreground="{StaticResource TextPrimaryBrush}"
-                                                   IsTextSelectionEnabled="True" />
+                                        <StackPanel Spacing="10">
+                                            <StackPanel Orientation="Horizontal"
+                                                        Spacing="10"
+                                                        Visibility="{x:Bind BoolToVisibility(PromptViewModel.IsWaitingForFirstToken), Mode=OneWay}">
+                                                <ProgressRing Width="16"
+                                                              Height="16"
+                                                              IsActive="{x:Bind PromptViewModel.IsWaitingForFirstToken, Mode=OneWay}"
+                                                              Foreground="{StaticResource AccentBrush}"
+                                                              VerticalAlignment="Center" />
+                                                <TextBlock Text="{x:Bind PromptViewModel.ProcessingActivityText, Mode=OneWay}"
+                                                           FontSize="13"
+                                                           Foreground="{StaticResource TextMutedBrush}"
+                                                           TextWrapping="Wrap"
+                                                           VerticalAlignment="Center" />
+                                            </StackPanel>
+
+                                            <TextBlock Text="{x:Bind PromptViewModel.StreamedResponse, Mode=OneWay}"
+                                                       Visibility="{x:Bind InverseBoolToVisibility(PromptViewModel.IsWaitingForFirstToken), Mode=OneWay}"
+                                                       TextWrapping="Wrap"
+                                                       FontSize="14"
+                                                       LineHeight="22"
+                                                       Foreground="{StaticResource TextPrimaryBrush}"
+                                                       IsTextSelectionEnabled="True" />
+
+                                            <TextBlock Text="{x:Bind PromptViewModel.LastError, Mode=OneWay}"
+                                                       Visibility="{x:Bind BoolToVisibility(PromptViewModel.HasError), Mode=OneWay}"
+                                                       FontSize="12"
+                                                       Foreground="{StaticResource ErrorBrush}"
+                                                       TextWrapping="Wrap" />
+                                        </StackPanel>
                                     </Border>
                                 </StackPanel>
                             </StackPanel>
                         </ScrollViewer>
 
                         <Border x:Name="ComposerOuterBorder" Grid.Row="1" Padding="28,0,28,20">
-                            <StackPanel Spacing="10" HorizontalAlignment="Stretch">
-                                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
-                                    <ComboBox x:Name="ModelCatalogComboBox"
-                                              Grid.Column="0"
-                                              HorizontalAlignment="Stretch"
-                                              CornerRadius="10"
-                                              Background="{StaticResource ElevatedBrush}"
-                                              BorderBrush="{StaticResource BorderBrush}"
-                                              PlaceholderText="Select Coordinator model (or use custom ID below)"
-                                              ItemsSource="{x:Bind PromptViewModel.AvailableModels, Mode=OneWay}"
-                                              SelectedItem="{x:Bind PromptViewModel.SelectedModel, Mode=TwoWay}">
-                                        <ComboBox.ItemTemplate>
-                                            <DataTemplate x:DataType="models:ModelCatalogDto">
-                                                <StackPanel Orientation="Horizontal" Spacing="8">
-                                                    <TextBlock Text="{x:Bind ModelId}"
-                                                               Foreground="{StaticResource TextPrimaryBrush}"
-                                                               FontSize="13" />
-                                                    <TextBlock Text="{x:Bind RuntimeMode}"
-                                                               Foreground="{StaticResource TextFaintBrush}"
-                                                               FontSize="11"
-                                                               VerticalAlignment="Center" />
-                                                </StackPanel>
-                                            </DataTemplate>
-                                        </ComboBox.ItemTemplate>
-                                    </ComboBox>
+                            <Border x:Name="ComposerCardBorder"
+                                    Background="{StaticResource ElevatedBrush}"
+                                    BorderBrush="{StaticResource BorderBrush}"
+                                    BorderThickness="1.5"
+                                    CornerRadius="16"
+                                    Padding="14,12,12,10"
+                                    PointerEntered="OnComposerPointerEntered"
+                                    PointerExited="OnComposerPointerExited">
+                                <Grid RowDefinitions="Auto,Auto" RowSpacing="8">
+                                    <TextBox x:Name="PromptInputBox"
+                                             PlaceholderText="Ask GPUmesh anything…  (Enter to send, Shift+Enter for new line)"
+                                             AcceptsReturn="True"
+                                             TextWrapping="Wrap"
+                                             MinHeight="50"
+                                             MaxHeight="170"
+                                             BorderThickness="0"
+                                             Background="Transparent"
+                                             Foreground="{StaticResource TextPrimaryBrush}"
+                                             PreviewKeyDown="OnPromptInputPreviewKeyDown"
+                                             GotFocus="OnPromptInputGotFocus"
+                                             LostFocus="OnPromptInputLostFocus"
+                                             Text="{x:Bind PromptViewModel.RawPrompt, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
 
-                                    <Button x:Name="RefreshModelsButton"
-                                            Grid.Column="1"
-                                            Style="{StaticResource GhostButtonStyle}"
-                                            Command="{x:Bind PromptViewModel.RefreshModelsCommand}"
-                                            ToolTipService.ToolTip="Refresh models from Coordinator">
-                                        <StackPanel Orientation="Horizontal" Spacing="6">
-                                            <SymbolIcon Symbol="Refresh" />
-                                            <TextBlock Text="Refresh" />
-                                        </StackPanel>
-                                    </Button>
-                                </Grid>
-
-                                <TextBlock Text="{x:Bind PromptViewModel.SelectedModelDetails, Mode=OneWay}"
-                                           FontSize="11"
-                                           Foreground="{StaticResource TextMutedBrush}"
-                                           TextTrimming="CharacterEllipsis"
-                                           Margin="2,0,0,0" />
-
-                                <Expander HorizontalAlignment="Stretch"
-                                          HorizontalContentAlignment="Stretch"
-                                          Background="{StaticResource ElevatedBrush}"
-                                          BorderBrush="{StaticResource BorderBrush}"
-                                          BorderThickness="1"
-                                          CornerRadius="12"
-                                          Padding="14,8,14,8">
-                                    <Expander.Header>
-                                        <StackPanel Orientation="Horizontal" Spacing="8">
-                                            <TextBlock Text="Model &amp; sampling"
-                                                       FontSize="13"
-                                                       Foreground="{StaticResource TextMutedBrush}" />
-                                            <TextBlock Text="{x:Bind PromptViewModel.ModelId, Mode=OneWay}"
+                                    <Grid Grid.Row="1" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+                                        <Grid Grid.Column="0" ColumnDefinitions="Auto,*" ColumnSpacing="8" VerticalAlignment="Center">
+                                            <Border x:Name="FooterStatusDot"
+                                                    Width="8"
+                                                    Height="8"
+                                                    CornerRadius="4"
+                                                    Background="{StaticResource AccentBrush}"
+                                                    VerticalAlignment="Center" />
+                                            <TextBlock Grid.Column="1"
+                                                       Text="{x:Bind PromptViewModel.ProcessingActivityText, Mode=OneWay}"
                                                        FontSize="12"
-                                                       Foreground="{StaticResource AccentBrush}"
+                                                       Foreground="{StaticResource TextMutedBrush}"
+                                                       TextTrimming="CharacterEllipsis"
                                                        VerticalAlignment="Center"
-                                                       TextTrimming="CharacterEllipsis" />
-                                        </StackPanel>
-                                    </Expander.Header>
-                                    <Grid ColumnSpacing="10" RowSpacing="10" Margin="0,10,0,4">
-                                        <Grid.ColumnDefinitions>
-                                            <ColumnDefinition x:Name="SamplingCol0" Width="2*" />
-                                            <ColumnDefinition x:Name="SamplingCol1" Width="*" />
-                                            <ColumnDefinition x:Name="SamplingCol2" Width="*" />
-                                            <ColumnDefinition x:Name="SamplingCol3" Width="*" />
-                                            <ColumnDefinition x:Name="SamplingCol4" Width="*" />
-                                        </Grid.ColumnDefinitions>
-                                        <Grid.RowDefinitions>
-                                            <RowDefinition Height="Auto" />
-                                            <RowDefinition Height="Auto" />
-                                            <RowDefinition Height="Auto" />
-                                            <RowDefinition Height="Auto" />
-                                            <RowDefinition Height="Auto" />
-                                            <RowDefinition Height="Auto" />
-                                        </Grid.RowDefinitions>
-
-                                        <TextBox x:Name="ModelIdBox"
-                                                 Grid.Row="0"
-                                                 Grid.Column="0"
-                                                 Header="Model ID"
-                                                 CornerRadius="8"
-                                                 Background="{StaticResource SurfaceBrush}"
-                                                 Text="{x:Bind PromptViewModel.ModelId, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-
-                                        <NumberBox x:Name="MaxTokensBox"
-                                                   Grid.Row="0"
-                                                   Grid.Column="1"
-                                                   Header="Max Tokens"
-                                                   Minimum="1"
-                                                   Maximum="32768"
-                                                   SpinButtonPlacementMode="Compact"
-                                                   CornerRadius="8"
-                                                   Background="{StaticResource SurfaceBrush}"
-                                                   Value="{x:Bind MaxTokensValue, Mode=TwoWay}" />
-
-                                        <NumberBox x:Name="TemperatureBox"
-                                                   Grid.Row="0"
-                                                   Grid.Column="2"
-                                                   Header="Temperature"
-                                                   Minimum="0"
-                                                   Maximum="2"
-                                                   SmallChange="0.1"
-                                                   SpinButtonPlacementMode="Compact"
-                                                   CornerRadius="8"
-                                                   Background="{StaticResource SurfaceBrush}"
-                                                   Value="{x:Bind TemperatureValue, Mode=TwoWay}" />
-
-                                        <NumberBox x:Name="TopPBox"
-                                                   Grid.Row="0"
-                                                   Grid.Column="3"
-                                                   Header="Top P"
-                                                   Minimum="0.01"
-                                                   Maximum="1"
-                                                   SmallChange="0.05"
-                                                   SpinButtonPlacementMode="Compact"
-                                                   CornerRadius="8"
-                                                   Background="{StaticResource SurfaceBrush}"
-                                                   Value="{x:Bind TopPValue, Mode=TwoWay}" />
-
-                                        <NumberBox x:Name="TopKBox"
-                                                   Grid.Row="0"
-                                                   Grid.Column="4"
-                                                   Header="Top K"
-                                                   Minimum="0"
-                                                   Maximum="1000"
-                                                   SpinButtonPlacementMode="Compact"
-                                                   CornerRadius="8"
-                                                   Background="{StaticResource SurfaceBrush}"
-                                                   Value="{x:Bind TopKValue, Mode=TwoWay}" />
-
-                                        <TextBox x:Name="StopSeqBox"
-                                                 Grid.Row="1"
-                                                 Grid.Column="0"
-                                                 Grid.ColumnSpan="5"
-                                                 Header="Stop Sequences (one per line)"
-                                                 AcceptsReturn="True"
-                                                 TextWrapping="Wrap"
-                                                 MinHeight="52"
-                                                 CornerRadius="8"
-                                                 Background="{StaticResource SurfaceBrush}"
-                                                 Text="{x:Bind PromptViewModel.StopSequencesText, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-                                    </Grid>
-                                </Expander>
-
-                                <Border Background="{StaticResource ElevatedBrush}"
-                                        BorderBrush="{StaticResource BorderBrush}"
-                                        BorderThickness="1"
-                                        CornerRadius="16"
-                                        Padding="12,10,10,10">
-                                    <Grid RowDefinitions="Auto,Auto" RowSpacing="8">
-                                        <TextBox x:Name="PromptInputBox"
-                                                 PlaceholderText="Message GPUmesh…  (Enter for newline, click Send)"
-                                                 AcceptsReturn="True"
-                                                 TextWrapping="Wrap"
-                                                 MinHeight="54"
-                                                 MaxHeight="160"
-                                                 BorderThickness="0"
-                                                 Background="Transparent"
-                                                 Foreground="{StaticResource TextPrimaryBrush}"
-                                                 Text="{x:Bind PromptViewModel.RawPrompt, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
-
-                                        <Grid Grid.Row="1" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
-                                            <Grid Grid.Column="0" ColumnDefinitions="Auto,*" ColumnSpacing="8" VerticalAlignment="Center">
-                                                <Border Width="8" Height="8" CornerRadius="4" Background="{StaticResource AccentBrush}" VerticalAlignment="Center" />
-                                                <TextBlock Grid.Column="1"
-                                                           Text="{x:Bind PromptViewModel.SessionStatusText, Mode=OneWay}"
-                                                           FontSize="12"
-                                                           Foreground="{StaticResource TextMutedBrush}"
-                                                           TextTrimming="CharacterEllipsis"
-                                                           VerticalAlignment="Center" />
-                                            </Grid>
-
-                                            <Button Grid.Column="1"
-                                                    Content="Stop"
-                                                    Style="{StaticResource GhostButtonStyle}"
-                                                    Command="{x:Bind PromptViewModel.CancelCommand}" />
-
-                                            <Button Grid.Column="2"
-                                                    Style="{StaticResource PrimaryButtonStyle}"
-                                                    Command="{x:Bind PromptViewModel.SubmitCommand}">
-                                                <StackPanel Orientation="Horizontal" Spacing="6">
-                                                    <SymbolIcon Symbol="Send" Foreground="#FFFFFF" />
-                                                    <TextBlock Text="Send" Foreground="#FFFFFF" />
-                                                </StackPanel>
-                                            </Button>
+                                                       ToolTipService.ToolTip="{x:Bind PromptViewModel.StatusDisplayText, Mode=OneWay}" />
                                         </Grid>
+
+                                        <Button Grid.Column="1"
+                                                Content="Stop"
+                                                Style="{StaticResource GhostButtonStyle}"
+                                                Visibility="{x:Bind BoolToVisibility(PromptViewModel.IsStreaming), Mode=OneWay}"
+                                                Command="{x:Bind PromptViewModel.CancelCommand}"
+                                                ToolTipService.ToolTip="Stop generating now and keep partial output" />
+
+                                        <Button Grid.Column="2"
+                                                Style="{StaticResource PrimaryButtonStyle}"
+                                                Command="{x:Bind PromptViewModel.SubmitCommand}"
+                                                ToolTipService.ToolTip="Send prompt to GPUmesh Coordinator (Enter)">
+                                            <StackPanel Orientation="Horizontal" Spacing="6">
+                                                <SymbolIcon Symbol="Send" Foreground="#FFFFFF" />
+                                                <TextBlock Text="Send" Foreground="#FFFFFF" />
+                                            </StackPanel>
+                                        </Button>
                                     </Grid>
-                                </Border>
-                            </StackPanel>
+                                </Grid>
+                            </Border>
                         </Border>
                     </Grid>
 

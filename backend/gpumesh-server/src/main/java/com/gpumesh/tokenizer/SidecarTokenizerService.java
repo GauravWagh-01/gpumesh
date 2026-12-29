@@ -1,5 +1,9 @@
 package com.gpumesh.tokenizer;
 
+import com.gpumesh.model.DomainTypes.ChatMessage;
+import com.gpumesh.model.DomainTypes.SamplingConfig;
+import com.gpumesh.model.DomainTypes.StopConfig;
+
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.IOException;
@@ -111,13 +115,35 @@ public final class SidecarTokenizerService implements TokenizerService {
 
     @Override
     public int[] tokenizePrompt(String modelId, String rawPrompt) {
+        return tokenizePrompt(modelId, rawPrompt, null, null);
+    }
+
+    @Override
+    public int[] tokenizePrompt(
+            String modelId,
+            String rawPrompt,
+            SamplingConfig sampling,
+            StopConfig stop) {
+        return tokenizePrompt(modelId, rawPrompt, sampling, stop, List.of());
+    }
+
+    @Override
+    public int[] tokenizePrompt(
+            String modelId,
+            String rawPrompt,
+            SamplingConfig sampling,
+            StopConfig stop,
+            List<ChatMessage> messages) {
         Objects.requireNonNull(modelId, "modelId must not be null");
         Objects.requireNonNull(rawPrompt, "rawPrompt must not be null");
+
+        String systemGuidance = buildSystemGuidance(sampling, stop);
+        List<ChatMessage> trimmedMessages = trimConversationMessages(messages);
 
         ioLock.lock();
         try {
             ensureOpen();
-            String formatted = applyChatTemplateLocked(rawPrompt);
+            String formatted = applyChatTemplateLocked(rawPrompt, systemGuidance, trimmedMessages);
             if (formatted == null) {
                 return tokenizeLocked(rawPrompt, true, false);
             }
@@ -130,11 +156,97 @@ public final class SidecarTokenizerService implements TokenizerService {
         }
     }
 
-    /** Renders one user message with the model chat template, or null if unsupported/absent. */
-    private String applyChatTemplateLocked(String rawPrompt) throws IOException {
-        StringBuilder req = new StringBuilder(rawPrompt.length() + 48);
+    private static List<ChatMessage> trimConversationMessages(List<ChatMessage> messages) {
+        if (messages == null || messages.isEmpty()) {
+            return List.of();
+        }
+        int maxMessages = 40;
+        int maxChars = 16_000;
+        int totalChars = 0;
+        int start = messages.size();
+        for (int i = messages.size() - 1; i >= 0 && (messages.size() - i) <= maxMessages; i--) {
+            ChatMessage m = messages.get(i);
+            if (m == null || m.content() == null || m.content().isEmpty()) {
+                continue;
+            }
+            int nextChars = totalChars + m.content().length();
+            if (start < messages.size() && nextChars > maxChars) {
+                break;
+            }
+            totalChars = nextChars;
+            start = i;
+        }
+        if (start >= messages.size()) {
+            return List.of();
+        }
+        List<ChatMessage> kept = new ArrayList<>();
+        for (int i = start; i < messages.size(); i++) {
+            ChatMessage m = messages.get(i);
+            if (m != null && m.content() != null && !m.content().isEmpty()) {
+                kept.add(m);
+            }
+        }
+        return kept;
+    }
+
+    /** Builds concise Coordinator-owned style & length instructions from SamplingConfig and StopConfig. */
+    private static String buildSystemGuidance(SamplingConfig sampling, StopConfig stop) {
+        if (sampling == null && stop == null) {
+            return null;
+        }
+        StringBuilder sb = new StringBuilder();
+        if (sampling != null) {
+            if (sampling.greedy() || sampling.temperature() <= 0.35f) {
+                sb.append("Be precise and factual.");
+            } else if (sampling.temperature() >= 0.95f) {
+                sb.append("Be creative and vivid.");
+            } else {
+                sb.append("Be clear and helpful.");
+            }
+        }
+        if (stop != null) {
+            if (sb.length() > 0) {
+                sb.append(' ');
+            }
+            int maxTokens = stop.maxTokens();
+            if (maxTokens <= 96) {
+                sb.append("Reply in 1-3 short sentences.");
+            } else if (maxTokens >= 1024) {
+                sb.append("Give a detailed, structured answer.");
+            } else {
+                sb.append("Keep it concise (one paragraph).");
+            }
+        }
+        return sb.toString();
+    }
+
+    /** Renders conversation messages (and optional system guidance) with the model chat template, or null if unsupported/absent. */
+    private String applyChatTemplateLocked(
+            String rawPrompt,
+            String systemGuidance,
+            List<ChatMessage> messages) throws IOException {
+        StringBuilder req = new StringBuilder(rawPrompt.length() + 128);
         req.append("{\"op\":\"chat\",\"text\":");
         appendJsonString(req, rawPrompt);
+        if (systemGuidance != null && !systemGuidance.isBlank()) {
+            req.append(",\"system\":");
+            appendJsonString(req, systemGuidance);
+        }
+        if (messages != null && !messages.isEmpty()) {
+            req.append(",\"messages\":[");
+            for (int i = 0; i < messages.size(); i++) {
+                if (i > 0) {
+                    req.append(',');
+                }
+                ChatMessage msg = messages.get(i);
+                req.append("{\"role\":");
+                appendJsonString(req, msg.role());
+                req.append(",\"content\":");
+                appendJsonString(req, msg.content());
+                req.append('}');
+            }
+            req.append(']');
+        }
         req.append('}');
         Map<String, Object> resp = sendRequestLocked(req.toString());
         Object ok = resp.get("ok");

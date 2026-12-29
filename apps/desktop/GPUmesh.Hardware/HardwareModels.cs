@@ -20,3 +20,15 @@ public sealed record HostHardwareSnapshot(
     ulong TotalRamBytes,
     ulong AvailableRamBytes,
     IReadOnlyList<GpuDeviceInfo> Gpus);
+
+/// <summary>
+/// Selectable compute device option exposed in the Desktop GPU picker UI.
+/// </summary>
+public sealed record GpuSelectionOption(
+    string Id,
+    string DisplayName,
+    string Description,
+    string Backend,
+    int MainGpuIndex,
+    int GpuLayers,
+    bool IsDiscrete);

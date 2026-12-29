@@ -158,6 +158,20 @@ public final class DomainTypes {
         }
     }
 
+    /** Plain role/content turn passed to the Coordinator for multi-turn chat templates (ADR-013). */
+    public record ChatMessage(String role, String content) {
+        public ChatMessage {
+            if (role == null || role.isBlank()) {
+                throw new IllegalArgumentException("role must not be blank");
+            }
+            role = role.trim().toLowerCase(java.util.Locale.ROOT);
+            if (!role.equals("user") && !role.equals("assistant") && !role.equals("system")) {
+                throw new IllegalArgumentException("Invalid chat role: " + role);
+            }
+            Objects.requireNonNull(content, "content must not be null");
+        }
+    }
+
     /** Inclusive layer-range assignment [startLayer, endLayer] for a single pipeline stage. */
     public record ShardAssignment(
             int stageId,

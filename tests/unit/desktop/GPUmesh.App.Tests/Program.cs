@@ -22,6 +22,9 @@ var tests = new (string Name, Func<Task> Run)[]
     ("PromptWorkspaceViewModel_SubmittedPromptTracksSubmitAndPreservesOnCancel", TestPromptWorkspaceSubmittedPromptAsync),
     ("PromptWorkspaceViewModel_RefreshModelsPopulatesCatalogAndSelectsDefaultModel", TestPromptWorkspaceRefreshModelsAsync),
     ("PromptWorkspaceViewModel_PersistsLoadsSelectsAndDeletesChatHistory", TestPromptWorkspaceChatHistoryAsync),
+    ("PromptWorkspaceViewModel_ClearsPromptTracksActivityAndSyncsPresets", TestPromptWorkspacePromptClearActivityAndPresetsAsync),
+    ("PromptWorkspaceViewModel_SelectsGpuAndSendsPreference", TestPromptWorkspaceGpuSelectionAsync),
+    ("PromptWorkspaceViewModel_SendsFullConversationContextAcrossTurns", TestPromptWorkspaceMultiTurnContextAsync),
     ("ChatHistory_RenameNormalizesReordersAndIgnoresBlank", TestChatHistoryRenameEdgeCasesAsync),
     ("Adr013_NoTokenizationOrChatTemplateTypesInAppOrAgent", () => Task.Run(TestAdr013NoTokenizationInAppOrAgent)),
     ("ClusterMonitorViewModel_RefreshPopulatesWorkersAndTelemetry", TestClusterMonitorRefreshAsync),
@@ -417,6 +420,161 @@ static async Task TestPromptWorkspaceRefreshModelsAsync()
     await failingVm.RefreshModelsAsync();
     AssertEqual(0, failingVm.AvailableModels.Count, "AvailableModels remains empty on refresh error");
     Assert(!string.IsNullOrWhiteSpace(failingVm.LastError), "LastError captures model refresh exception");
+}
+
+static async Task TestPromptWorkspacePromptClearActivityAndPresetsAsync()
+{
+    var firstChunkSeen = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var coordinator = new BlockingAppCoordinatorClient(firstChunkSeen);
+    var vm = new PromptWorkspaceViewModel(coordinator)
+    {
+        RawPrompt = "Clear me immediately on submit",
+        ModelId = "default"
+    };
+
+    // Preset defaults
+    AssertEqual("Balanced", vm.SelectedStylePreset, "Default style preset");
+    AssertEqual("Medium", vm.SelectedLengthPreset, "Default length preset");
+    AssertEqual("Balanced · Medium", vm.SamplingSummaryText, "Default sampling summary");
+    AssertEqual("Auto model", vm.ModelButtonLabel, "Default ModelButtonLabel");
+
+    // Bidirectional style & length preset sync
+    vm.IsPreciseStyle = true;
+    AssertEqual("Precise", vm.SelectedStylePreset, "Style preset switches to Precise");
+    Assert(Math.Abs(vm.Temperature - 0.15f) < 0.01f, "Precise preset updates Temperature");
+    AssertEqual(15, vm.TopK, "Precise preset updates TopK");
+    Assert(Math.Abs(vm.RepeatPenalty - 1.05f) < 0.01f, "Precise preset updates RepeatPenalty");
+
+    vm.IsShortLength = true;
+    AssertEqual("Short", vm.SelectedLengthPreset, "Length preset switches to Short");
+    AssertEqual(64, vm.MaxTokens, "Short preset updates MaxTokens");
+    AssertEqual("Precise · Short", vm.SamplingSummaryText, "Summary reflects Precise Short presets");
+
+    vm.IsLongLength = true;
+    AssertEqual("Long", vm.SelectedLengthPreset, "Length preset switches to Long");
+    AssertEqual(2048, vm.MaxTokens, "Long preset updates MaxTokens");
+    AssertEqual("Precise · Long", vm.SamplingSummaryText, "Summary reflects updated presets");
+
+    vm.Temperature = 1.4f;
+    AssertEqual("Custom", vm.SelectedStylePreset, "Manual Temperature switches style preset to Custom");
+
+    vm.MaxTokens = 777;
+    AssertEqual("Custom", vm.SelectedLengthPreset, "Manual MaxTokens switches length preset to Custom");
+
+    // Prompt clears immediately on submit and tracks live activity
+    var runTask = vm.SubmitCommand.ExecuteAsync();
+    await firstChunkSeen.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+    AssertEqual(string.Empty, vm.RawPrompt, "RawPrompt must clear immediately on submit");
+    AssertEqual("Clear me immediately on submit", vm.SubmittedPrompt, "SubmittedPrompt keeps sent text");
+    AssertEqual(777, vm.MaxTokens, "ViewModel retains updated MaxTokens");
+    Assert(Math.Abs(vm.RepeatPenalty - 1.05f) < 0.01f, "ViewModel retains updated RepeatPenalty");
+    AssertEqual("Streaming", vm.StatusPhase, "StatusPhase updates to Streaming while tokens arrive");
+    Assert(vm.StatusDisplayText.Contains("Streaming live", StringComparison.Ordinal), "StatusDisplayText shows live progress");
+    Assert(vm.ProcessingActivityText.Contains("Streaming", StringComparison.Ordinal), "ProcessingActivityText describes active step");
+    Assert(vm.HasLiveMetrics, "HasLiveMetrics is true while streaming");
+
+    await vm.CancelCommand.ExecuteAsync();
+    await runTask.WaitAsync(TimeSpan.FromSeconds(5));
+
+    AssertEqual("Cancelled", vm.StatusPhase, "StatusPhase updates to Cancelled after stop");
+    AssertEqual("Stopped · partial kept", vm.StatusDisplayText, "StatusDisplayText shows cancelled summary");
+}
+
+static async Task TestPromptWorkspaceGpuSelectionAsync()
+{
+    var sampleVulkan = """
+        Devices:
+        ========
+        GPU0:
+            deviceType         = PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
+            deviceName         = Intel(R) UHD Graphics
+        GPU1:
+            deviceType         = PHYSICAL_DEVICE_TYPE_DISCRETE_GPU
+            deviceName         = NVIDIA GeForce GTX 1650
+        """;
+    var parsed = VulkanDeviceParser.ParseSummary(sampleVulkan);
+    AssertEqual(2, parsed.Count, "VulkanDeviceParser finds both GPUs");
+    Assert(!parsed[0].IsDiscrete, "GPU0 is integrated");
+    Assert(parsed[1].IsDiscrete, "GPU1 is discrete");
+
+    var probe = new SystemHardwareProbe(
+        gpuCsvProvider: () => "NVIDIA GeForce GTX 1650, 4096, 3900, 5, 617.14",
+        vulkanSummaryProvider: () => sampleVulkan);
+    var options = probe.DiscoverSelectableGpus();
+    Assert(options.Count == 4, "Options include Auto, GPU0, GPU1, CPU Only");
+    AssertEqual(1, options[0].MainGpuIndex, "Auto prefers discrete GPU1");
+
+    var coordinator = new FakeAppCoordinatorClient([
+        new TokenChunkEvent("sess-gpu-1", 0, "ok", IsFinal: true, FinishReason: "EOS_TOKEN")
+    ]);
+    var controller = new SessionStreamController(coordinator);
+    var vm = new PromptWorkspaceViewModel(controller, null, null, coordinator, () => options)
+    {
+        RawPrompt = "Run on GTX 1650",
+        ModelId = "llama-3.2-1b"
+    };
+
+    var gtx = options.First(o => o.Id == "gpu:1");
+    vm.SelectedGpu = gtx;
+    await vm.SubmitCommand.ExecuteAsync();
+
+    AssertEqual(1, coordinator.LastSubmittedRequest?.MainGpu, "MainGpu forwarded");
+    AssertEqual(-1, coordinator.LastSubmittedRequest?.GpuLayers, "GpuLayers forwarded");
+    AssertEqual("auto", coordinator.LastSubmittedRequest?.GpuBackend, "GpuBackend forwarded");
+
+    var cpu = options.First(o => o.Id == "cpu");
+    vm.SelectedGpu = cpu;
+    vm.RawPrompt = "Run on CPU";
+    await vm.SubmitCommand.ExecuteAsync();
+
+    AssertEqual(-1, coordinator.LastSubmittedRequest?.MainGpu, "CPU MainGpu is -1");
+    AssertEqual(0, coordinator.LastSubmittedRequest?.GpuLayers, "CPU GpuLayers is 0");
+    AssertEqual("cpu", coordinator.LastSubmittedRequest?.GpuBackend, "CPU GpuBackend is cpu");
+}
+
+static async Task TestPromptWorkspaceMultiTurnContextAsync()
+{
+    var tempDir = Path.Combine(Path.GetTempPath(), $"gpumesh-multiturn-{Guid.NewGuid():N}");
+    try
+    {
+        var store = new JsonChatHistoryStore(tempDir);
+        var coordinator = new FakeAppCoordinatorClient([
+            new TokenChunkEvent("sess-mt-1", 0, "Your name is Alex.", IsFinal: true, FinishReason: "EOS_TOKEN")
+        ]);
+        var vm = new PromptWorkspaceViewModel(coordinator, chatHistoryStore: store)
+        {
+            RawPrompt = "My name is Alex.",
+            ModelId = "llama-3.2-1b"
+        };
+
+        await vm.SubmitCommand.ExecuteAsync();
+        AssertEqual(1, coordinator.LastSubmittedRequest?.Messages?.Count, "Turn 1 has 1 message");
+        AssertEqual("user", coordinator.LastSubmittedRequest?.Messages?[0].Role, "Turn 1 role");
+        AssertEqual("My name is Alex.", coordinator.LastSubmittedRequest?.Messages?[0].Content, "Turn 1 content");
+
+        vm.RawPrompt = "What is my name?";
+        await vm.SubmitCommand.ExecuteAsync();
+        AssertEqual(3, coordinator.LastSubmittedRequest?.Messages?.Count, "Turn 2 carries prior user+assistant plus new user");
+        AssertEqual("user", coordinator.LastSubmittedRequest?.Messages?[0].Role, "Turn 2 msg 0 role");
+        AssertEqual("My name is Alex.", coordinator.LastSubmittedRequest?.Messages?[0].Content, "Turn 2 msg 0 content");
+        AssertEqual("assistant", coordinator.LastSubmittedRequest?.Messages?[1].Role, "Turn 2 msg 1 role");
+        AssertEqual("Your name is Alex.", coordinator.LastSubmittedRequest?.Messages?[1].Content, "Turn 2 msg 1 content");
+        AssertEqual("user", coordinator.LastSubmittedRequest?.Messages?[2].Role, "Turn 2 msg 2 role");
+        AssertEqual("What is my name?", coordinator.LastSubmittedRequest?.Messages?[2].Content, "Turn 2 msg 2 content");
+
+        vm.NewConversationCommand.Execute(null);
+        vm.RawPrompt = "Fresh chat.";
+        await vm.SubmitCommand.ExecuteAsync();
+        AssertEqual(1, coordinator.LastSubmittedRequest?.Messages?.Count, "New chat resets conversation context");
+    }
+    finally
+    {
+        if (Directory.Exists(tempDir))
+        {
+            Directory.Delete(tempDir, recursive: true);
+        }
+    }
 }
 
 static async Task TestPromptWorkspaceChatHistoryAsync()

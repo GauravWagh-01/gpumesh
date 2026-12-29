@@ -9,7 +9,7 @@ using Microsoft.UI.Xaml;
 namespace GPUmesh.App.WinUI;
 
 /// <summary>
-/// WinUI 3 application entry point for GPUmesh Desktop (v1.2-frozen).
+/// WinUI 3 application entry point for GPUmesh Desktop (v2.1).
 /// Wires settings persistence, Coordinator REST/WebSocket transport, local hardware probing,
 /// worker-agent supervision, and MVVM ViewModels. Strictly performs NO client-side tokenization (ADR-013).
 /// </summary>
@@ -73,7 +73,8 @@ public partial class App : Application
             streamController,
             DispatchToUi,
             chatHistoryStore,
-            coordinatorClient);
+            coordinatorClient,
+            hardwareProbe.DiscoverSelectableGpus);
         promptViewModel.ApplyDefaults(settings);
 
         _clusterViewModel = new ClusterMonitorViewModel(coordinatorClient, dispatch: DispatchToUi);

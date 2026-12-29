@@ -2,8 +2,15 @@ using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using GPUmesh.App.ViewModels;
 using GPUmesh.Runtime;
+using Microsoft.UI;
+using Microsoft.UI.Input;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Windows.System;
+using Windows.UI;
+using Windows.UI.Core;
 
 namespace GPUmesh.App.WinUI;
 
@@ -14,8 +21,22 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
 {
     private enum LayoutTier { Wide, Medium, Compact }
 
+    private static readonly SolidColorBrush AccentBorderBrush = new(Color.FromArgb(0xFF, 0x10, 0xA3, 0x7F));
+    private static readonly SolidColorBrush StreamingBorderBrush = new(Color.FromArgb(0xFF, 0x14, 0xB3, 0x8A));
+    private static readonly SolidColorBrush InfoDotBrush = new(Color.FromArgb(0xFF, 0x38, 0xBD, 0xF8));
+    private static readonly SolidColorBrush WarningDotBrush = new(Color.FromArgb(0xFF, 0xF5, 0x9E, 0x0B));
+    private static readonly SolidColorBrush ErrorDotBrush = new(Color.FromArgb(0xFF, 0xEF, 0x44, 0x44));
+    private static readonly SolidColorBrush DefaultBorderBrush = new(Color.FromArgb(0xFF, 0x2A, 0x2D, 0x32));
+    private static readonly SolidColorBrush HoverBorderBrush = new(Color.FromArgb(0xFF, 0x3C, 0x41, 0x4A));
+    private static readonly SolidColorBrush DefaultStatusBgBrush = new(Color.FromArgb(0xFF, 0x1E, 0x20, 0x24));
+    private static readonly SolidColorBrush WorkingStatusBgBrush = new(Color.FromArgb(0x28, 0x38, 0xBD, 0xF8));
+    private static readonly SolidColorBrush StreamingStatusBgBrush = new(Color.FromArgb(0x28, 0x10, 0xA3, 0x7F));
+    private static readonly SolidColorBrush ErrorStatusBgBrush = new(Color.FromArgb(0x28, 0xEF, 0x44, 0x44));
+
     private bool _isClosed;
     private LayoutTier? _currentTier;
+    private bool _isComposerFocused;
+    private bool _isComposerHovered;
 
     public MainWindow(
         PromptWorkspaceViewModel promptViewModel,
@@ -272,6 +293,14 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
             case nameof(PromptWorkspaceViewModel.TopK):
                 OnPropertyChanged(nameof(TopKValue));
                 break;
+            case nameof(PromptWorkspaceViewModel.StatusPhase):
+            case nameof(PromptWorkspaceViewModel.IsStreaming):
+            case nameof(PromptWorkspaceViewModel.HasError):
+                if (!_isClosed && DispatcherQueue is { } phaseQueue)
+                {
+                    _ = phaseQueue.TryEnqueue(UpdateDynamicStatusVisuals);
+                }
+                break;
             case nameof(PromptWorkspaceViewModel.SubmittedPrompt):
             case nameof(PromptWorkspaceViewModel.StreamedResponse):
                 if (!_isClosed && DispatcherQueue is { } dispatcherQueue)
@@ -339,23 +368,13 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
             RootSplitView.DisplayMode = SplitViewDisplayMode.Inline;
             RootSplitView.IsPaneOpen = true;
             NavToggleButton.Visibility = Visibility.Collapsed;
+            TopStatusText.Visibility = Visibility.Visible;
+            SamplingSummaryLabelText.Visibility = Visibility.Visible;
             TranscriptScrollViewer.Padding = new Thickness(28, 12, 28, 8);
             ComposerOuterBorder.Padding = new Thickness(28, 0, 28, 20);
             ClusterMonitorPanel.Padding = new Thickness(28, 16, 28, 24);
             SettingsPanel.Padding = new Thickness(28, 16, 28, 24);
-            EmptyState.Margin = new Thickness(0, 84, 0, 0);
-
-            SamplingCol0.Width = new GridLength(2, GridUnitType.Star);
-            SamplingCol1.Width = new GridLength(1, GridUnitType.Star);
-            SamplingCol2.Width = new GridLength(1, GridUnitType.Star);
-            SamplingCol3.Width = new GridLength(1, GridUnitType.Star);
-            SamplingCol4.Width = new GridLength(1, GridUnitType.Star);
-            SetGridCell(ModelIdBox, 0, 0, 1);
-            SetGridCell(MaxTokensBox, 0, 1);
-            SetGridCell(TemperatureBox, 0, 2);
-            SetGridCell(TopPBox, 0, 3);
-            SetGridCell(TopKBox, 0, 4);
-            SetGridCell(StopSeqBox, 1, 0, 5);
+            EmptyState.Margin = new Thickness(0, 76, 0, 0);
 
             SetClusterAndSettingsWideOrMedium();
             return;
@@ -370,45 +389,25 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
 
         if (nextTier == LayoutTier.Medium)
         {
+            TopStatusText.Visibility = Visibility.Visible;
+            SamplingSummaryLabelText.Visibility = Visibility.Visible;
             TranscriptScrollViewer.Padding = new Thickness(20, 12, 20, 8);
             ComposerOuterBorder.Padding = new Thickness(20, 0, 20, 16);
             ClusterMonitorPanel.Padding = new Thickness(20, 14, 20, 20);
             SettingsPanel.Padding = new Thickness(20, 14, 20, 20);
-            EmptyState.Margin = new Thickness(0, 72, 0, 0);
-
-            SamplingCol0.Width = new GridLength(1, GridUnitType.Star);
-            SamplingCol1.Width = new GridLength(1, GridUnitType.Star);
-            SamplingCol2.Width = new GridLength(0);
-            SamplingCol3.Width = new GridLength(0);
-            SamplingCol4.Width = new GridLength(0);
-            SetGridCell(ModelIdBox, 0, 0, 2);
-            SetGridCell(MaxTokensBox, 1, 0);
-            SetGridCell(TemperatureBox, 1, 1);
-            SetGridCell(TopPBox, 2, 0);
-            SetGridCell(TopKBox, 2, 1);
-            SetGridCell(StopSeqBox, 3, 0, 2);
+            EmptyState.Margin = new Thickness(0, 64, 0, 0);
 
             SetClusterAndSettingsWideOrMedium();
             return;
         }
 
+        TopStatusText.Visibility = Visibility.Collapsed;
+        SamplingSummaryLabelText.Visibility = Visibility.Collapsed;
         TranscriptScrollViewer.Padding = new Thickness(14, 10, 14, 8);
         ComposerOuterBorder.Padding = new Thickness(14, 0, 14, 14);
         ClusterMonitorPanel.Padding = new Thickness(14, 12, 14, 18);
         SettingsPanel.Padding = new Thickness(14, 12, 14, 18);
-        EmptyState.Margin = new Thickness(0, 48, 0, 0);
-
-        SamplingCol0.Width = new GridLength(1, GridUnitType.Star);
-        SamplingCol1.Width = new GridLength(0);
-        SamplingCol2.Width = new GridLength(0);
-        SamplingCol3.Width = new GridLength(0);
-        SamplingCol4.Width = new GridLength(0);
-        SetGridCell(ModelIdBox, 0, 0, 1);
-        SetGridCell(MaxTokensBox, 1, 0);
-        SetGridCell(TemperatureBox, 2, 0);
-        SetGridCell(TopPBox, 3, 0);
-        SetGridCell(TopKBox, 4, 0);
-        SetGridCell(StopSeqBox, 5, 0, 1);
+        EmptyState.Margin = new Thickness(0, 44, 0, 0);
 
         ClusterKpiCol1.Width = new GridLength(0);
         ClusterKpiCol2.Width = new GridLength(0);
@@ -551,6 +550,10 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         PromptWorkspacePanel.Visibility = tag == "prompt" ? Visibility.Visible : Visibility.Collapsed;
         ClusterMonitorPanel.Visibility = tag == "cluster" ? Visibility.Visible : Visibility.Collapsed;
         SettingsPanel.Visibility = tag == "settings" ? Visibility.Visible : Visibility.Collapsed;
+        if (PromptTopControls is not null)
+        {
+            PromptTopControls.Visibility = tag == "prompt" ? Visibility.Visible : Visibility.Collapsed;
+        }
 
         if (PageTitleText is not null)
         {
@@ -565,6 +568,115 @@ public sealed partial class MainWindow : Window, INotifyPropertyChanged
         if (RootSplitView.DisplayMode == SplitViewDisplayMode.Overlay)
         {
             RootSplitView.IsPaneOpen = false;
+        }
+    }
+
+    private void OnPromptInputPreviewKeyDown(object sender, KeyRoutedEventArgs e)
+    {
+        if (e.Key != VirtualKey.Enter)
+        {
+            return;
+        }
+
+        var shiftDown = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift)
+            .HasFlag(CoreVirtualKeyStates.Down);
+        var ctrlDown = InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Control)
+            .HasFlag(CoreVirtualKeyStates.Down);
+        if (shiftDown || ctrlDown)
+        {
+            return;
+        }
+
+        e.Handled = true;
+        if (PromptViewModel.SubmitCommand.CanExecute(null))
+        {
+            PromptViewModel.SubmitCommand.Execute(null);
+        }
+    }
+
+    private void OnStarterChipClicked(object sender, RoutedEventArgs e)
+    {
+        if (sender is FrameworkElement { Tag: string starterPrompt })
+        {
+            PromptViewModel.RawPrompt = starterPrompt;
+            PromptInputBox.Focus(FocusState.Programmatic);
+            PromptInputBox.SelectionStart = starterPrompt.Length;
+        }
+    }
+
+    private void OnPromptInputGotFocus(object sender, RoutedEventArgs e)
+    {
+        _isComposerFocused = true;
+        UpdateComposerBorderVisual();
+    }
+
+    private void OnPromptInputLostFocus(object sender, RoutedEventArgs e)
+    {
+        _isComposerFocused = false;
+        UpdateComposerBorderVisual();
+    }
+
+    private void OnComposerPointerEntered(object sender, PointerRoutedEventArgs e)
+    {
+        _isComposerHovered = true;
+        UpdateComposerBorderVisual();
+    }
+
+    private void OnComposerPointerExited(object sender, PointerRoutedEventArgs e)
+    {
+        _isComposerHovered = false;
+        UpdateComposerBorderVisual();
+    }
+
+    private void UpdateDynamicStatusVisuals()
+    {
+        if (_isClosed || TopStatusDot is null || TopStatusPill is null || FooterStatusDot is null)
+        {
+            return;
+        }
+
+        var (dotBrush, pillBorder, pillBg) = PromptViewModel.StatusPhase switch
+        {
+            "Working" => (InfoDotBrush, InfoDotBrush, WorkingStatusBgBrush),
+            "Streaming" => (StreamingBorderBrush, AccentBorderBrush, StreamingStatusBgBrush),
+            "Cancelled" => (WarningDotBrush, WarningDotBrush, DefaultStatusBgBrush),
+            "Error" => (ErrorDotBrush, ErrorDotBrush, ErrorStatusBgBrush),
+            _ => (AccentBorderBrush, DefaultBorderBrush, DefaultStatusBgBrush)
+        };
+
+        TopStatusDot.Background = dotBrush;
+        FooterStatusDot.Background = dotBrush;
+        TopStatusPill.BorderBrush = pillBorder;
+        TopStatusPill.Background = pillBg;
+        UpdateComposerBorderVisual();
+    }
+
+    private void UpdateComposerBorderVisual()
+    {
+        if (_isClosed || ComposerCardBorder is null)
+        {
+            return;
+        }
+
+        if (PromptViewModel.HasError)
+        {
+            ComposerCardBorder.BorderBrush = ErrorDotBrush;
+        }
+        else if (PromptViewModel.IsStreaming)
+        {
+            ComposerCardBorder.BorderBrush = StreamingBorderBrush;
+        }
+        else if (_isComposerFocused)
+        {
+            ComposerCardBorder.BorderBrush = AccentBorderBrush;
+        }
+        else if (_isComposerHovered)
+        {
+            ComposerCardBorder.BorderBrush = HoverBorderBrush;
+        }
+        else
+        {
+            ComposerCardBorder.BorderBrush = DefaultBorderBrush;
         }
     }
 

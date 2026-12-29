@@ -111,8 +111,17 @@ public sealed record StopConfig(
     IReadOnlyList<string>? StopSequences = null);
 
 /// <summary>
+/// Plain role/content message passed to the Coordinator for multi-turn chat context.
+/// Desktop performs NO tokenization or template formatting (ADR-013).
+/// </summary>
+public sealed record ChatMessageInput(
+    string Role,
+    string Content);
+
+/// <summary>
 /// Raw prompt submission sent by the desktop client to the Coordinator over REST.
-/// Explicitly carries RAW prompt text only — NO client-side tokenization or chat-template parsing (ADR-013).
+/// Explicitly carries RAW prompt text (and optional prior plain role/content turns) only —
+/// NO client-side tokenization or chat-template parsing (ADR-013).
 /// </summary>
 public sealed record PromptSubmissionRequest(
     string Prompt,
@@ -121,7 +130,11 @@ public sealed record PromptSubmissionRequest(
     StopConfig StopConfig,
     uint? MaxContextTokens = null,
     int Priority = 0,
-    string? ClientId = null)
+    string? ClientId = null,
+    int? MainGpu = null,
+    int? GpuLayers = null,
+    string? GpuBackend = null,
+    IReadOnlyList<ChatMessageInput>? Messages = null)
 {
     /// <summary>
     /// Validates required client-side invariants without mutating, parsing, or tokenizing the raw prompt.

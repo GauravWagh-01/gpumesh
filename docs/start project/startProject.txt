@@ -1,0 +1,42 @@
+# GPUmesh — Start Everything on This PC (Windows)
+
+step 1: Set location & MSYS2 UCRT64 PATH (for C++20, gRPC, llama.cpp runtime DLLs)
+Set-Location "D:\GPU Project\GPUmesh"
+$env:PATH = "C:\msys64\ucrt64\bin;" + $env:PATH
+
+step 2: Build llama.cpp (Vulkan) + C++20 Compute Engine + Tokenizer Sidecar
+# (Requires MSYS2 UCRT64 Vulkan packages: vulkan-headers, vulkan-loader, shaderc, spirv-tools, spirv-headers, glslang)
+cmake -S third_party\llama.cpp -B third_party\llama.cpp\build -G "MinGW Makefiles" -DGGML_VULKAN=ON -DBUILD_SHARED_LIBS=OFF -DCMAKE_PREFIX_PATH="C:/msys64/ucrt64" -DVulkan_INCLUDE_DIR="C:/msys64/ucrt64/include" -DVulkan_LIBRARY="C:/msys64/ucrt64/lib/libvulkan-1.dll.a" -DVulkan_GLSLC_EXECUTABLE="C:/msys64/ucrt64/bin/glslc.exe"
+cmake --build third_party\llama.cpp\build -j 4
+cmake -S compute-engine -B compute-engine\build -G "MinGW Makefiles" -DGPUMESH_ENABLE_LLAMA_CPP=ON -DGPUMESH_ENABLE_GRPC=ON -DGPUMESH_ENABLE_VULKAN=ON -DCMAKE_PREFIX_PATH="C:/msys64/ucrt64"
+cmake --build compute-engine\build -j 4
+cmake -S backend\gpumesh-server\native-tokenizer -B backend\gpumesh-server\native-tokenizer\build -G "MinGW Makefiles" -DCMAKE_PREFIX_PATH="C:/msys64/ucrt64"
+cmake --build backend\gpumesh-server\native-tokenizer\build -j 4
+
+step 3: Compile Java 25 Control Plane (for CoordinatorMain)
+$OUT = "backend\gpumesh-server\target\local-classes"
+New-Item -ItemType Directory -Force -Path $OUT | Out-Null
+$SRCS = Get-ChildItem "backend\gpumesh-server\src\main\java","backend\gpumesh-server\src\test\java" -Recurse -Filter *.java | ForEach-Object FullName
+& "C:\Program Files\Java\jdk-25.0.5.1\bin\javac.exe" --release 25 -Xlint:all -Werror -d $OUT $SRCS
+
+step 4: Start Coordinator (choose ONE)
+# Option A: Fast mock mode (no model load)
+& "C:\Program Files\Java\jdk-25.0.5.1\bin\java.exe" -cp $OUT com.gpumesh.CoordinatorMain --mode mock --port 8080 --mtls-port 8443
+
+# Option B: Real Llama 3.2 1B inference (fast single-worker mode)
+# Optional GPU flags: --gpu-backend <auto|cpu|cuda|vulkan> --main-gpu <idx> --gpu-layers <n>
+# (Pass --workers 4 instead of 1 for 4-stage pipeline mode)
+& "C:\Program Files\Java\jdk-25.0.5.1\bin\java.exe" -cp $OUT com.gpumesh.CoordinatorMain --mode llama --workers 1 --threads 6 --gpu-backend auto --main-gpu 1 --gpu-layers -1 --port 8080 --mtls-port 8443
+
+# Option C: Unified Spring Boot + mTLS gRPC + PostgreSQL 17 runtime (REST :8080, gRPC mTLS :9443, gRPC Enroll :9444)
+# (Requires local PostgreSQL service running with database `gpumesh`)
+mvn -B -o -f backend\gpumesh-server\pom.xml -Pspring-boot spring-boot:run
+
+step 5: (Optional) Start C++ Worker Daemon against Spring Boot gRPC (in a new terminal)
+# 1. Mint token: $t = Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8080/api/v1/nodes/enrollment-tokens"
+# 2. Enroll:     .\compute-engine\build\gpumesh-worker-daemon.exe enroll --grpc --coordinator 127.0.0.1:9444 --token $t.token --ca-pin $t.caFingerprintSha256 --identity-dir "$env:TEMP\gm_id"
+# 3. Run:        .\compute-engine\build\gpumesh-worker-daemon.exe run --socket-path "$env:TEMP\gm.sock" --worker-exe ".\compute-engine\build\gpumesh_mock_worker.exe" --identity-dir "$env:TEMP\gm_id" --coordinator-grpc 127.0.0.1:9443 --ca-pin $t.caFingerprintSha256
+
+step 6: Build & Launch WinUI 3 Desktop App (in a new terminal)
+dotnet build apps\desktop\GPUmesh.App.WinUI\GPUmesh.App.WinUI.csproj --no-restore --disable-build-servers -m:1 -p:UseSharedCompilation=false -c Release -p:Platform=x64
+.\apps\desktop\GPUmesh.App.WinUI\bin\x64\Release\net10.0-windows10.0.19041.0\win-x64\GPUmesh.App.WinUI.exe

@@ -23,6 +23,7 @@ import com.gpumesh.control.TokenCommitManager.PublishedTokenEvent;
 import com.gpumesh.control.TokenCommitManager.ReconnectOutcome;
 import com.gpumesh.control.TokenCommitManager.ReconnectPlan;
 import com.gpumesh.control.TokenCommitManager.SessionSnapshot;
+import com.gpumesh.model.DomainTypes.ChatMessage;
 import com.gpumesh.model.DomainTypes.ExecutionSummary;
 import com.gpumesh.model.DomainTypes.FinishReason;
 import com.gpumesh.model.DomainTypes.PipelineAssignment;
@@ -859,6 +860,17 @@ public final class CoordinatorHttpServer {
 
         SamplingConfig sampling = parseSamplingConfig(body);
         StopConfig stop = parseStopConfig(body);
+        String gpuBackend = optionalString(body, "gpuBackend");
+        Integer mainGpu = body.containsKey("mainGpu") && body.get("mainGpu") != null
+                ? optionalInt(body, "mainGpu", -1)
+                : null;
+        Integer gpuLayers = body.containsKey("gpuLayers") && body.get("gpuLayers") != null
+                ? optionalInt(body, "gpuLayers", -1)
+                : null;
+        JobOrchestrator.GpuSelection gpuSelection = (gpuBackend != null || mainGpu != null || gpuLayers != null)
+                ? new JobOrchestrator.GpuSelection(gpuBackend, mainGpu, gpuLayers)
+                : null;
+        List<ChatMessage> messages = parseMessages(body);
 
         int totalLayers = optionalInt(body, "totalLayers", orchestrator.defaultTotalLayers());
         long weightsBytes = optionalLong(body, "weightsBytes", orchestrator.defaultWeightsBytes());
@@ -873,7 +885,9 @@ public final class CoordinatorHttpServer {
                 globalsBytes,
                 kvBytes,
                 sampling,
-                stop);
+                stop,
+                gpuSelection,
+                messages);
 
         JsonWriter w = new JsonWriter();
         w.beginObject()
@@ -3582,6 +3596,31 @@ public final class CoordinatorHttpServer {
                 throw new IllegalArgumentException("Field '" + key + "' element out of int32 range");
             }
             out.add((int) l);
+        }
+        return out;
+    }
+
+    private static List<ChatMessage> parseMessages(Map<String, Object> root) {
+        Object value = root.get("messages");
+        if (value == null) {
+            return List.of();
+        }
+        if (!(value instanceof List<?> list)) {
+            throw new IllegalArgumentException("Field 'messages' must be an array");
+        }
+        List<ChatMessage> out = new ArrayList<>(list.size());
+        for (Object item : list) {
+            if (!(item instanceof Map<?, ?> map)) {
+                throw new IllegalArgumentException("Field 'messages' must contain objects");
+            }
+            Object roleObj = map.get("role");
+            Object contentObj = map.get("content");
+            if (!(roleObj instanceof String role) || !(contentObj instanceof String content)) {
+                throw new IllegalArgumentException("Each message must contain string 'role' and 'content'");
+            }
+            if (!role.isBlank() && !content.isEmpty()) {
+                out.add(new ChatMessage(role, content));
+            }
         }
         return out;
     }

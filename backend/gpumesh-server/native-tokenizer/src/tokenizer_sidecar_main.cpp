@@ -465,15 +465,70 @@ std::string handle_request(const llama_model* model, const llama_vocab* vocab, s
             return make_error_json("field 'text' must not contain null bytes");
         }
 
+        std::string system_prompt;
+        auto sys_it = obj.find("system");
+        if (sys_it != obj.end() && !sys_it->second.is_null()) {
+            if (!sys_it->second.is_string()) {
+                return make_error_json("field 'system' must be a string");
+            }
+            system_prompt = std::get<std::string>(sys_it->second.data);
+            if (system_prompt.find('\0') != std::string::npos) {
+                return make_error_json("field 'system' must not contain null bytes");
+            }
+        }
+
         const char* tmpl = llama_model_chat_template(model, nullptr);
         if (tmpl == nullptr) {
             return make_error_json("model does not define a chat template");
         }
 
-        llama_chat_message msg{};
-        msg.role = "user";
-        msg.content = text.c_str();
-        int32_t needed = llama_chat_apply_template(tmpl, &msg, 1, true, nullptr, 0);
+        // Own copied role/content strings so pointers remain valid for llama_chat_apply_template.
+        std::vector<std::pair<std::string, std::string>> owned_msgs;
+        auto msgs_it = obj.find("messages");
+        if (msgs_it != obj.end() && !msgs_it->second.is_null()) {
+            if (!msgs_it->second.is_array()) {
+                return make_error_json("field 'messages' must be an array");
+            }
+            const auto& arr = std::get<JsonArray>(msgs_it->second.data);
+            owned_msgs.reserve(arr.size() + 1);
+            for (const auto& elem : arr) {
+                if (!elem.is_object()) {
+                    return make_error_json("each entry in 'messages' must be an object");
+                }
+                const auto& mobj = std::get<JsonObject>(elem.data);
+                auto role_it = mobj.find("role");
+                auto content_it = mobj.find("content");
+                if (role_it == mobj.end() || !role_it->second.is_string() ||
+                    content_it == mobj.end() || !content_it->second.is_string()) {
+                    return make_error_json("each message must have string 'role' and 'content'");
+                }
+                const std::string& role = std::get<std::string>(role_it->second.data);
+                const std::string& content = std::get<std::string>(content_it->second.data);
+                if (role.find('\0') != std::string::npos || content.find('\0') != std::string::npos) {
+                    return make_error_json("message fields must not contain null bytes");
+                }
+                if (!role.empty() && !content.empty()) {
+                    owned_msgs.emplace_back(role, content);
+                }
+            }
+        }
+
+        std::vector<llama_chat_message> msgs;
+        const bool first_is_system = !owned_msgs.empty() && owned_msgs.front().first == "system";
+        msgs.reserve(owned_msgs.size() + 2);
+        if (!system_prompt.empty() && !first_is_system) {
+            msgs.push_back(llama_chat_message{"system", system_prompt.c_str()});
+        }
+        if (!owned_msgs.empty()) {
+            for (const auto& entry : owned_msgs) {
+                msgs.push_back(llama_chat_message{entry.first.c_str(), entry.second.c_str()});
+            }
+        } else {
+            msgs.push_back(llama_chat_message{"user", text.c_str()});
+        }
+
+        int32_t needed = llama_chat_apply_template(
+            tmpl, msgs.data(), msgs.size(), true, nullptr, 0);
         if (needed < 0) {
             return make_error_json("llama_chat_apply_template failed");
         }
@@ -481,13 +536,15 @@ std::string handle_request(const llama_model* model, const llama_vocab* vocab, s
             return make_text_json("");
         }
         std::string formatted(static_cast<size_t>(needed), '\0');
-        int32_t written = llama_chat_apply_template(tmpl, &msg, 1, true, formatted.data(), needed);
+        int32_t written = llama_chat_apply_template(
+            tmpl, msgs.data(), msgs.size(), true, formatted.data(), needed);
         if (written < 0) {
             return make_error_json("llama_chat_apply_template failed");
         }
         if (written > needed) {
             formatted.resize(static_cast<size_t>(written));
-            written = llama_chat_apply_template(tmpl, &msg, 1, true, formatted.data(), written);
+            written = llama_chat_apply_template(
+                tmpl, msgs.data(), msgs.size(), true, formatted.data(), written);
             if (written < 0 || written > static_cast<int32_t>(formatted.size())) {
                 return make_error_json("llama_chat_apply_template failed after buffer resize");
             }

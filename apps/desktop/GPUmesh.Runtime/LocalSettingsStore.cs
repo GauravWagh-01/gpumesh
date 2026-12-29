@@ -19,7 +19,10 @@ public sealed record DesktopSettings(
     int WorkerP2pPort = 5000,
     int WorkerMaxConcurrentSessions = 2,
     bool AutoStartWorkerAgent = false,
-    bool AutoStartTelemetry = false)
+    bool AutoStartTelemetry = false,
+    string PreferredGpuBackend = "auto",
+    int PreferredMainGpu = -1,
+    int PreferredGpuLayers = -1)
 {
     public static DesktopSettings CreateDefault(string? localCacheDirectory = null) => new(
         CoordinatorBaseUrl: "http://127.0.0.1:8080",
@@ -40,7 +43,10 @@ public sealed record DesktopSettings(
         WorkerP2pPort: 5000,
         WorkerMaxConcurrentSessions: 2,
         AutoStartWorkerAgent: false,
-        AutoStartTelemetry: false);
+        AutoStartTelemetry: false,
+        PreferredGpuBackend: "auto",
+        PreferredMainGpu: -1,
+        PreferredGpuLayers: -1);
 
     /// <summary>
     /// Fills safe defaults for omitted fields when loading older <c>settings.json</c> files.
@@ -61,7 +67,16 @@ public sealed record DesktopSettings(
             BearerToken = BearerToken ?? string.Empty,
             WorkerId = WorkerId is null ? fallback.WorkerId : WorkerId.Trim(),
             WorkerP2pPort = WorkerP2pPort is >= 1 and <= 65535 ? WorkerP2pPort : fallback.WorkerP2pPort,
-            WorkerMaxConcurrentSessions = WorkerMaxConcurrentSessions > 0 ? WorkerMaxConcurrentSessions : fallback.WorkerMaxConcurrentSessions
+            WorkerMaxConcurrentSessions = WorkerMaxConcurrentSessions > 0 ? WorkerMaxConcurrentSessions : fallback.WorkerMaxConcurrentSessions,
+            PreferredGpuBackend = string.IsNullOrWhiteSpace(PreferredGpuBackend)
+                ? "auto"
+                : PreferredGpuBackend.Trim().ToLowerInvariant() switch
+                {
+                    "auto" or "cpu" or "cuda" or "vulkan" => PreferredGpuBackend.Trim().ToLowerInvariant(),
+                    _ => "auto"
+                },
+            PreferredMainGpu = PreferredMainGpu >= -1 ? PreferredMainGpu : -1,
+            PreferredGpuLayers = PreferredGpuLayers >= -1 ? PreferredGpuLayers : -1
         };
     }
 }

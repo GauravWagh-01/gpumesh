@@ -57,8 +57,27 @@ public final class LocalWorkerPipeline implements JobDispatcher, AutoCloseable {
             long globalsBytes,
             long kvBytes,
             int threads,
-            Path shardRoot
+            Path shardRoot,
+            String gpuBackend,
+            int mainGpu,
+            int gpuLayers
     ) {
+        public Config(
+                Mode mode,
+                Path workerExecutable,
+                Path modelPath,
+                int workerCount,
+                int totalLayers,
+                long weightsBytes,
+                long globalsBytes,
+                long kvBytes,
+                int threads,
+                Path shardRoot
+        ) {
+            this(mode, workerExecutable, modelPath, workerCount, totalLayers, weightsBytes,
+                    globalsBytes, kvBytes, threads, shardRoot, "auto", -1, -1);
+        }
+
         public Config {
             Objects.requireNonNull(mode, "mode must not be null");
             Objects.requireNonNull(workerExecutable, "workerExecutable must not be null");
@@ -78,6 +97,7 @@ public final class LocalWorkerPipeline implements JobDispatcher, AutoCloseable {
                 }
                 Objects.requireNonNull(shardRoot, "shardRoot must not be null for LLAMA mode");
             }
+            gpuBackend = (gpuBackend == null || gpuBackend.isBlank()) ? "auto" : gpuBackend.trim().toLowerCase(java.util.Locale.ROOT);
         }
     }
 
@@ -279,15 +299,34 @@ public final class LocalWorkerPipeline implements JobDispatcher, AutoCloseable {
             cmd.add(shardDir.toString());
             cmd.add("--threads");
             cmd.add(Integer.toString(config.threads()));
+            JobOrchestrator.GpuSelection gpuSel = dispatch.gpuSelection();
+            String effectiveBackend = (gpuSel != null && gpuSel.backend() != null)
+                    ? gpuSel.backend()
+                    : config.gpuBackend();
+            int effectiveMainGpu = (gpuSel != null && gpuSel.mainGpu() != null)
+                    ? gpuSel.mainGpu()
+                    : config.mainGpu();
+            int effectiveGpuLayers = (gpuSel != null && gpuSel.gpuLayers() != null)
+                    ? gpuSel.gpuLayers()
+                    : config.gpuLayers();
+            cmd.add("--gpu-backend");
+            cmd.add(effectiveBackend);
+            cmd.add("--main-gpu");
+            cmd.add(Integer.toString(effectiveMainGpu));
+            cmd.add("--gpu-layers");
+            cmd.add(Integer.toString(effectiveGpuLayers));
             int contextLength = Math.max(512, promptTokens.length + dispatch.stop().maxTokens() + 16);
             cmd.add("--context-length");
             cmd.add(Integer.toString(contextLength));
+            float effectiveTemp = dispatch.sampling().greedy() ? 0.0f : dispatch.sampling().temperature();
             cmd.add("--temperature");
-            cmd.add(Float.toString(dispatch.sampling().temperature()));
+            cmd.add(Float.toString(effectiveTemp));
             cmd.add("--top-p");
             cmd.add(Float.toString(dispatch.sampling().topP()));
             cmd.add("--top-k");
             cmd.add(Integer.toString(dispatch.sampling().topK()));
+            cmd.add("--repeat-penalty");
+            cmd.add(Float.toString(dispatch.sampling().repeatPenalty()));
             cmd.add("--seed");
             cmd.add(Long.toString(dispatch.sampling().seed()));
         }

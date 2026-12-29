@@ -123,13 +123,136 @@ public sealed class SystemHardwareProbe : IHardwareProbe
     private const string NvidiaSmiArguments =
         "--query-gpu=name,memory.total,memory.free,utilization.gpu,driver_version --format=csv,noheader,nounits";
     private static readonly TimeSpan NvidiaSmiTimeout = TimeSpan.FromSeconds(3);
+    private static readonly TimeSpan VulkanInfoTimeout = TimeSpan.FromSeconds(4);
 
     private readonly Func<string?> _gpuCsvProvider;
+    private readonly Func<string?>? _vulkanSummaryProvider;
 
-    public SystemHardwareProbe(Func<string?>? gpuCsvProvider = null)
+    public SystemHardwareProbe(
+        Func<string?>? gpuCsvProvider = null,
+        Func<string?>? vulkanSummaryProvider = null)
     {
         _gpuCsvProvider = gpuCsvProvider ?? TryQueryNvidiaSmi;
+        _vulkanSummaryProvider = vulkanSummaryProvider;
     }
+
+    /// <summary>
+    /// Discovers selectable compute devices for the GPU picker (Auto, every Vulkan/NVIDIA GPU, and CPU Only).
+    /// </summary>
+    public IReadOnlyList<GpuSelectionOption> DiscoverSelectableGpus()
+    {
+        var options = new List<GpuSelectionOption>();
+        var nvidiaGpus = SafeParseNvidiaSmi();
+        var vulkanSummary = SafeQueryVulkanSummary();
+        var vulkanDevices = VulkanDeviceParser.ParseSummary(vulkanSummary);
+
+        GpuSelectionOption? bestDiscrete = null;
+
+        if (vulkanDevices.Count > 0)
+        {
+            foreach (var dev in vulkanDevices)
+            {
+                var matchedNvidia = nvidiaGpus.FirstOrDefault(g =>
+                    dev.Name.Contains(g.Name, StringComparison.OrdinalIgnoreCase) ||
+                    g.Name.Contains(dev.Name, StringComparison.OrdinalIgnoreCase));
+
+                var kindLabel = dev.IsDiscrete ? "Discrete GPU" : "Integrated GPU";
+                var vramText = matchedNvidia is not null && matchedNvidia.TotalVramBytes > 0
+                    ? $" · {FormatBytesGb(matchedNvidia.TotalVramBytes)} VRAM"
+                    : string.Empty;
+                var display = $"GPU {dev.Index}: {dev.Name} ({(dev.IsDiscrete ? "Discrete" : "Integrated")})";
+                var desc = $"{kindLabel}{vramText} · Index {dev.Index}";
+
+                var option = new GpuSelectionOption(
+                    Id: $"gpu:{dev.Index}",
+                    DisplayName: display,
+                    Description: desc,
+                    Backend: matchedNvidia is not null ? "auto" : "vulkan",
+                    MainGpuIndex: dev.Index,
+                    GpuLayers: -1,
+                    IsDiscrete: dev.IsDiscrete);
+                options.Add(option);
+
+                if (dev.IsDiscrete && bestDiscrete is null)
+                {
+                    bestDiscrete = option;
+                }
+            }
+        }
+        else if (nvidiaGpus.Count > 0)
+        {
+            for (var i = 0; i < nvidiaGpus.Count; i++)
+            {
+                var g = nvidiaGpus[i];
+                var vramText = g.TotalVramBytes > 0 ? $" · {FormatBytesGb(g.TotalVramBytes)} VRAM" : string.Empty;
+                var option = new GpuSelectionOption(
+                    Id: $"gpu:{i}",
+                    DisplayName: $"GPU {i}: {g.Name} (Discrete)",
+                    Description: $"Discrete NVIDIA GPU{vramText} · Driver {g.DriverVersion}",
+                    Backend: "auto",
+                    MainGpuIndex: i,
+                    GpuLayers: -1,
+                    IsDiscrete: true);
+                options.Add(option);
+                bestDiscrete ??= option;
+            }
+        }
+
+        var autoOption = new GpuSelectionOption(
+            Id: "auto",
+            DisplayName: bestDiscrete is not null
+                ? $"Auto ({bestDiscrete.DisplayName.Split(':')[1].Split('(')[0].Trim()})"
+                : "Auto (Prefer Discrete GPU)",
+            Description: bestDiscrete is not null
+                ? $"Automatically prefers {bestDiscrete.DisplayName} when GPU offload is enabled."
+                : "Automatically picks the best available GPU backend (falls back to CPU).",
+            Backend: "auto",
+            MainGpuIndex: bestDiscrete?.MainGpuIndex ?? -1,
+            GpuLayers: -1,
+            IsDiscrete: bestDiscrete is not null);
+
+        var cpuOption = new GpuSelectionOption(
+            Id: "cpu",
+            DisplayName: "CPU Only",
+            Description: "Runs all model layers on system CPU threads (no GPU offload).",
+            Backend: "cpu",
+            MainGpuIndex: -1,
+            GpuLayers: 0,
+            IsDiscrete: false);
+
+        var result = new List<GpuSelectionOption>(options.Count + 2) { autoOption };
+        result.AddRange(options);
+        result.Add(cpuOption);
+        return result;
+    }
+
+    private IReadOnlyList<GpuDeviceInfo> SafeParseNvidiaSmi()
+    {
+        try
+        {
+            var csv = _gpuCsvProvider();
+            return string.IsNullOrWhiteSpace(csv) ? [] : NvidiaSmiParser.ParseCsv(csv);
+        }
+        catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException or TimeoutException)
+        {
+            return [];
+        }
+    }
+
+    private string? SafeQueryVulkanSummary()
+    {
+        try
+        {
+            return (_vulkanSummaryProvider ?? TryQueryVulkanInfo)();
+        }
+        catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException or TimeoutException)
+        {
+            return null;
+        }
+    }
+
+    private static string FormatBytesGb(ulong bytes) =>
+        string.Create(CultureInfo.InvariantCulture, $"{bytes / (1024.0 * 1024.0 * 1024.0):0.0} GB");
 
     public HostHardwareSnapshot CaptureSnapshot()
     {
@@ -205,6 +328,43 @@ public sealed class SystemHardwareProbe : IHardwareProbe
         }
     }
 
+    private static string? TryQueryVulkanInfo()
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = "vulkaninfo",
+            Arguments = "--summary",
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+
+        try
+        {
+            using var process = Process.Start(startInfo);
+            if (process is null)
+            {
+                return null;
+            }
+
+            using var cts = new CancellationTokenSource(VulkanInfoTimeout);
+            var stdoutTask = process.StandardOutput.ReadToEndAsync(cts.Token);
+            if (!process.WaitForExit((int)VulkanInfoTimeout.TotalMilliseconds))
+            {
+                TryKill(process);
+                return null;
+            }
+
+            var output = stdoutTask.GetAwaiter().GetResult();
+            return string.IsNullOrWhiteSpace(output) ? null : output;
+        }
+        catch (Exception ex) when (ex is Win32Exception or IOException or InvalidOperationException or OperationCanceledException)
+        {
+            return null;
+        }
+    }
+
     private static void TryKill(Process process)
     {
         try
@@ -215,5 +375,73 @@ public sealed class SystemHardwareProbe : IHardwareProbe
         {
             // Best-effort cleanup after timeout.
         }
+    }
+}
+
+/// <summary>
+/// Pure parser for <c>vulkaninfo --summary</c> device entries.
+/// </summary>
+public static class VulkanDeviceParser
+{
+    public sealed record ParsedVulkanDevice(int Index, string Name, bool IsDiscrete);
+
+    public static IReadOnlyList<ParsedVulkanDevice> ParseSummary(string? output)
+    {
+        if (string.IsNullOrWhiteSpace(output))
+        {
+            return [];
+        }
+
+        var devices = new List<ParsedVulkanDevice>();
+        var currentIndex = -1;
+        string? currentName = null;
+        var currentDiscrete = false;
+
+        void Flush()
+        {
+            if (currentIndex >= 0 && !string.IsNullOrWhiteSpace(currentName))
+            {
+                devices.Add(new ParsedVulkanDevice(currentIndex, currentName.Trim(), currentDiscrete));
+            }
+            currentIndex = -1;
+            currentName = null;
+            currentDiscrete = false;
+        }
+
+        foreach (var rawLine in output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            var line = rawLine.Trim();
+            if (line.StartsWith("GPU", StringComparison.OrdinalIgnoreCase) && line.EndsWith(':'))
+            {
+                var numPart = line[3..^1].Trim();
+                if (int.TryParse(numPart, NumberStyles.Integer, CultureInfo.InvariantCulture, out var idx))
+                {
+                    Flush();
+                    currentIndex = idx;
+                }
+                continue;
+            }
+
+            if (currentIndex < 0)
+            {
+                continue;
+            }
+
+            if (line.StartsWith("deviceType", StringComparison.OrdinalIgnoreCase))
+            {
+                currentDiscrete = line.Contains("DISCRETE_GPU", StringComparison.OrdinalIgnoreCase);
+            }
+            else if (line.StartsWith("deviceName", StringComparison.OrdinalIgnoreCase))
+            {
+                var eq = line.IndexOf('=');
+                if (eq >= 0 && eq + 1 < line.Length)
+                {
+                    currentName = line[(eq + 1)..].Trim();
+                }
+            }
+        }
+
+        Flush();
+        return devices;
     }
 }

@@ -28,6 +28,9 @@ public sealed class SettingsViewModel : ObservableObject
     private int _workerMaxConcurrentSessions = 2;
     private bool _autoStartWorkerAgent;
     private bool _autoStartTelemetry;
+    private string _preferredGpuBackend = "auto";
+    private int _preferredMainGpu = -1;
+    private int _preferredGpuLayers = -1;
     private string _statusMessage = "Ready";
     private AgentStatus _agentStatus = AgentStatus.Stopped;
     private string _agentStatusText = "Stopped";
@@ -252,6 +255,30 @@ public sealed class SettingsViewModel : ObservableObject
         WorkerMaxConcurrentSessions = normalized.WorkerMaxConcurrentSessions;
         AutoStartWorkerAgent = normalized.AutoStartWorkerAgent;
         AutoStartTelemetry = normalized.AutoStartTelemetry;
+        _preferredGpuBackend = normalized.PreferredGpuBackend;
+        _preferredMainGpu = normalized.PreferredMainGpu;
+        _preferredGpuLayers = normalized.PreferredGpuLayers;
+        OnPropertyChanged(nameof(PreferredGpuBackend));
+        OnPropertyChanged(nameof(PreferredMainGpu));
+        OnPropertyChanged(nameof(PreferredGpuLayers));
+    }
+
+    public string PreferredGpuBackend
+    {
+        get => _preferredGpuBackend;
+        set => SetProperty(ref _preferredGpuBackend, string.IsNullOrWhiteSpace(value) ? "auto" : value.Trim().ToLowerInvariant());
+    }
+
+    public int PreferredMainGpu
+    {
+        get => _preferredMainGpu;
+        set => SetProperty(ref _preferredMainGpu, value);
+    }
+
+    public int PreferredGpuLayers
+    {
+        get => _preferredGpuLayers;
+        set => SetProperty(ref _preferredGpuLayers, value);
     }
 
     private bool CanSave() =>
@@ -308,7 +335,10 @@ public sealed class SettingsViewModel : ObservableObject
             WorkerP2pPort: WorkerP2pPort,
             WorkerMaxConcurrentSessions: WorkerMaxConcurrentSessions,
             AutoStartWorkerAgent: AutoStartWorkerAgent,
-            AutoStartTelemetry: AutoStartTelemetry).Normalize();
+            AutoStartTelemetry: AutoStartTelemetry,
+            PreferredGpuBackend: PreferredGpuBackend,
+            PreferredMainGpu: PreferredMainGpu,
+            PreferredGpuLayers: PreferredGpuLayers).Normalize();
 
         await _settingsStore.SaveAsync(settings).ConfigureAwait(false);
         _dispatch(() =>

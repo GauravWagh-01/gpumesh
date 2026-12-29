@@ -1,5 +1,6 @@
 package com.gpumesh.control;
 
+import com.gpumesh.model.DomainTypes.ChatMessage;
 import com.gpumesh.model.DomainTypes.ExecutionStatus;
 import com.gpumesh.model.DomainTypes.ExecutionSummary;
 import com.gpumesh.model.DomainTypes.FinishReason;
@@ -116,6 +117,29 @@ public final class JobOrchestrator {
         }
     }
 
+    /** Optional per-job GPU selection passed down to local/worker launchers. */
+    public record GpuSelection(
+            String backend,
+            Integer mainGpu,
+            Integer gpuLayers
+    ) {
+        public GpuSelection {
+            if (backend != null && !backend.isBlank()) {
+                String normalized = backend.trim().toLowerCase(java.util.Locale.ROOT);
+                if (!normalized.equals("auto") && !normalized.equals("cpu")
+                        && !normalized.equals("cuda") && !normalized.equals("vulkan")) {
+                    throw new IllegalArgumentException("Invalid gpuBackend: " + backend);
+                }
+                backend = normalized;
+            } else {
+                backend = null;
+            }
+            if (mainGpu != null && mainGpu < -1) {
+                throw new IllegalArgumentException("mainGpu must be >= -1");
+            }
+        }
+    }
+
     /** Prompt execution request handed to a {@link JobDispatcher} after scheduling. */
     public record JobDispatch(
             String sessionId,
@@ -125,7 +149,8 @@ public final class JobOrchestrator {
             SamplingConfig sampling,
             StopConfig stop,
             PipelineAssignment pipeline,
-            int sequencePosOffset
+            int sequencePosOffset,
+            GpuSelection gpuSelection
     ) {
         public JobDispatch(
                 String sessionId,
@@ -136,7 +161,20 @@ public final class JobOrchestrator {
                 StopConfig stop,
                 PipelineAssignment pipeline
         ) {
-            this(sessionId, jobId, modelId, promptTokens, sampling, stop, pipeline, 0);
+            this(sessionId, jobId, modelId, promptTokens, sampling, stop, pipeline, 0, null);
+        }
+
+        public JobDispatch(
+                String sessionId,
+                String jobId,
+                String modelId,
+                int[] promptTokens,
+                SamplingConfig sampling,
+                StopConfig stop,
+                PipelineAssignment pipeline,
+                int sequencePosOffset
+        ) {
+            this(sessionId, jobId, modelId, promptTokens, sampling, stop, pipeline, sequencePosOffset, null);
         }
 
         public JobDispatch {
@@ -268,6 +306,7 @@ public final class JobOrchestrator {
         final ModelRequirements requirements;
         final int maxRecoveryAttempts;
         final Instant startedAt;
+        final GpuSelection gpuSelection;
         final CopyOnWriteArrayList<TokenSubscriber> subscribers = new CopyOnWriteArrayList<>();
         final List<TokenChunkPayload> emittedChunks = new ArrayList<>();
         final List<Integer> committedTokenIds = new ArrayList<>();
@@ -294,6 +333,23 @@ public final class JobOrchestrator {
                 int maxRecoveryAttempts,
                 Instant startedAt
         ) {
+            this(sessionId, jobId, modelId, rawPrompt, sampling, stop, promptTokens,
+                    requirements, maxRecoveryAttempts, startedAt, null);
+        }
+
+        SessionRecord(
+                String sessionId,
+                String jobId,
+                String modelId,
+                String rawPrompt,
+                SamplingConfig sampling,
+                StopConfig stop,
+                int[] promptTokens,
+                ModelRequirements requirements,
+                int maxRecoveryAttempts,
+                Instant startedAt,
+                GpuSelection gpuSelection
+        ) {
             this.sessionId = sessionId;
             this.jobId = jobId;
             this.modelId = modelId;
@@ -305,6 +361,7 @@ public final class JobOrchestrator {
             this.requirements = requirements;
             this.maxRecoveryAttempts = maxRecoveryAttempts;
             this.startedAt = startedAt;
+            this.gpuSelection = gpuSelection;
         }
 
         void transitionTo(SessionState next) {
@@ -591,6 +648,37 @@ public final class JobOrchestrator {
             SamplingConfig sampling,
             StopConfig stop
     ) {
+        return submitJob(modelId, rawPrompt, totalLayers, weightsBytes, globalsBytes, kvBytes,
+                sampling, stop, null);
+    }
+
+    public JobSubmissionResult submitJob(
+            String modelId,
+            String rawPrompt,
+            int totalLayers,
+            long weightsBytes,
+            long globalsBytes,
+            long kvBytes,
+            SamplingConfig sampling,
+            StopConfig stop,
+            GpuSelection gpuSelection
+    ) {
+        return submitJob(modelId, rawPrompt, totalLayers, weightsBytes, globalsBytes, kvBytes,
+                sampling, stop, gpuSelection, List.of());
+    }
+
+    public JobSubmissionResult submitJob(
+            String modelId,
+            String rawPrompt,
+            int totalLayers,
+            long weightsBytes,
+            long globalsBytes,
+            long kvBytes,
+            SamplingConfig sampling,
+            StopConfig stop,
+            GpuSelection gpuSelection,
+            List<ChatMessage> messages
+    ) {
         requireNonBlank(modelId, "modelId");
         requireNonBlank(rawPrompt, "prompt");
         Objects.requireNonNull(sampling, "sampling must not be null");
@@ -611,12 +699,13 @@ public final class JobOrchestrator {
         Instant now = Instant.now();
 
         int[] promptTokens = tokenizerService != null
-                ? tokenizerService.tokenizePrompt(modelId, rawPrompt)
+                ? tokenizerService.tokenizePrompt(modelId, rawPrompt, sampling, stop,
+                        messages == null ? List.of() : messages)
                 : new int[0];
 
         SessionRecord record = new SessionRecord(
                 sessionId, jobId, modelId, rawPrompt, sampling, stop, promptTokens,
-                requirements, DEFAULT_MAX_RECOVERY_ATTEMPTS, now);
+                requirements, DEFAULT_MAX_RECOVERY_ATTEMPTS, now, gpuSelection);
         PipelineAssignment pipeline;
 
         synchronized (record) {
@@ -639,7 +728,7 @@ public final class JobOrchestrator {
         JobDispatcher activeDispatcher = this.dispatcher;
         if (activeDispatcher != null) {
             JobDispatch dispatch = new JobDispatch(
-                    sessionId, jobId, modelId, promptTokens, sampling, stop, pipeline);
+                    sessionId, jobId, modelId, promptTokens, sampling, stop, pipeline, 0, gpuSelection);
             try {
                 activeDispatcher.dispatch(dispatch);
             } catch (RuntimeException ex) {
@@ -823,7 +912,8 @@ public final class JobOrchestrator {
                                 record.sampling,
                                 remainingStop,
                                 newPipeline,
-                                committedCount);
+                                committedCount,
+                                record.gpuSelection);
                     } catch (RuntimeException ex) {
                         terminalPayload = expireUnrecoverableLocked(record);
                         notifyList = new ArrayList<>(record.subscribers);
