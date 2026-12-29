@@ -598,6 +598,114 @@ void test_mock_backend_mixed_batch_and_parity() {
     CHECK(err_res.entries[2].next_sequence_pos == 4u);
 }
 
+void test_turn_reset_and_stop_commit_semantics() {
+    // 1. A STOP decode return (or DECODE_COMPLETE without token payload) must
+    //    not record a placeholder token in committed_tokens.
+    {
+        gpumesh::BatchScheduler sched(gpumesh::BatchSchedulerConfig{});
+        const auto scfg = make_session_cfg(64u, 4u, 7u);
+        CHECK(sched.submit_turn(801u, {1, 2}, scfg));
+        gpumesh::ScheduledBatch b{};
+        CHECK(sched.next_batch(b));
+        CHECK(sched.on_decode_token(801u, 2u, 0, gpumesh::ExecutionStatus::STOP_MAX_TOKENS, 1u));
+        gpumesh::PreemptedSessionInfo p{};
+        CHECK(sched.preempt_for_kv_pressure(p));
+        CHECK(p.session_id == 801u);
+        CHECK(p.committed_tokens.empty());
+    }
+    {
+        gpumesh::BatchScheduler sched(gpumesh::BatchSchedulerConfig{});
+        const auto scfg = make_session_cfg(64u, 4u, 8u);
+        CHECK(sched.submit_turn(802u, {3, 4}, scfg));
+        gpumesh::ScheduledBatch b{};
+        CHECK(sched.next_batch(b));
+        CHECK(sched.on_credit(b.batch_id, 1u));
+        CHECK(sched.on_decode_token(802u, 2u, 222, gpumesh::ExecutionStatus::OK, 1u));
+        CHECK(sched.next_batch(b));
+        CHECK(b.entries.size() == 1u);
+        CHECK(b.entries[0].phase == gpumesh::BatchPhase::DECODE);
+        CHECK(sched.on_credit(b.batch_id, 1u));
+        CHECK(sched.on_decode_token(802u, 3u, 333, gpumesh::ExecutionStatus::STOP_MAX_TOKENS, 1u));
+        gpumesh::PreemptedSessionInfo p{};
+        CHECK(sched.preempt_for_kv_pressure(p));
+        CHECK(p.session_id == 802u);
+        CHECK((p.committed_tokens == std::vector<int32_t>{222}));
+    }
+
+    // 2. Truncate to sequence_pos == 0 starts a new turn: max_tokens counter resets.
+    {
+        gpumesh::MockBackendConfig bcfg{};
+        bcfg.hidden_size = 16u;
+        bcfg.vocab_size = 1000u;
+        bcfg.deterministic_seed = 99u;
+        gpumesh::MockComputeBackend mock(bcfg);
+        CHECK(mock.initialize(gpumesh::StageRole::SINGLE));
+        CHECK(mock.load_model_shard(make_shard(gpumesh::StageRole::SINGLE, 0u, 3u)));
+
+        const auto mt = make_session_cfg(64u, 2u, 77u);
+        CHECK(mock.allocate_kv_cache("mt", mt));
+
+        gpumesh::BatchExecutionRequest pre{};
+        pre.batch_id = 1u;
+        pre.entries = {{"mt", 0u, 0u, gpumesh::BatchPhase::PREFILL, true, false,
+                       make_token_tensor({1, 2, 3})}};
+        const auto r1 = mock.run_batch(pre);
+        CHECK(r1.status == gpumesh::ExecutionStatus::OK);
+        CHECK(r1.entries.size() == 1u);
+        CHECK(r1.entries[0].result.status == gpumesh::ExecutionStatus::OK);
+        CHECK(r1.entries[0].result.sampled_token_id.has_value());
+        CHECK(r1.entries[0].next_sequence_pos == 3u);
+        const int32_t t1 = *r1.entries[0].result.sampled_token_id;
+
+        gpumesh::BatchExecutionRequest dec{};
+        dec.batch_id = 2u;
+        dec.entries = {{"mt", 0u, 3u, gpumesh::BatchPhase::DECODE, true, false,
+                       make_token_tensor({t1})}};
+        const auto r2 = mock.run_batch(dec);
+        CHECK(r2.entries.size() == 1u);
+        CHECK(r2.entries[0].result.status == gpumesh::ExecutionStatus::STOP_MAX_TOKENS);
+        CHECK(r2.entries[0].next_sequence_pos == 4u);
+
+        // New turn on the same session with truncate at pos 0.
+        gpumesh::BatchExecutionRequest turn2{pre};
+        turn2.batch_id = 3u;
+        turn2.entries[0].truncate = true;
+        const auto r3 = mock.run_batch(turn2);
+        CHECK(r3.entries.size() == 1u);
+        CHECK(r3.entries[0].result.status == gpumesh::ExecutionStatus::OK);
+        CHECK(r3.entries[0].result.sampled_token_id.has_value());
+        CHECK(r3.entries[0].next_sequence_pos == 3u);
+        const int32_t t2 = *r3.entries[0].result.sampled_token_id;
+        CHECK(t2 == t1);
+
+        gpumesh::BatchExecutionRequest dec2{dec};
+        dec2.batch_id = 4u;
+        dec2.entries[0].payload = make_token_tensor({t2});
+        const auto r4 = mock.run_batch(dec2);
+        CHECK(r4.entries.size() == 1u);
+        CHECK(r4.entries[0].result.status == gpumesh::ExecutionStatus::STOP_MAX_TOKENS);
+
+        // max_tokens == 0 means unlimited (parity with LlamaCppBackend).
+        const auto unlim = make_session_cfg(64u, 0u, 88u);
+        CHECK(mock.allocate_kv_cache("ul", unlim));
+        gpumesh::BatchExecutionRequest upre{};
+        upre.batch_id = 5u;
+        upre.entries = {{"ul", 0u, 0u, gpumesh::BatchPhase::PREFILL, true, false,
+                         make_token_tensor({5, 6})}};
+        const auto u1 = mock.run_batch(upre);
+        CHECK(u1.entries.size() == 1u);
+        CHECK(u1.entries[0].result.status == gpumesh::ExecutionStatus::OK);
+        CHECK(u1.entries[0].result.sampled_token_id.has_value());
+        gpumesh::BatchExecutionRequest udec{};
+        udec.batch_id = 6u;
+        udec.entries = {{"ul", 0u, 2u, gpumesh::BatchPhase::DECODE, true, false,
+                         make_token_tensor({*u1.entries[0].result.sampled_token_id})}};
+        const auto u2 = mock.run_batch(udec);
+        CHECK(u2.entries.size() == 1u);
+        CHECK(u2.entries[0].result.status == gpumesh::ExecutionStatus::OK);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -606,6 +714,7 @@ int main() {
     test_inflight_credits_and_generation_fencing();
     test_preemption_order_and_kv_exhausted();
     test_mock_backend_mixed_batch_and_parity();
+    test_turn_reset_and_stop_commit_semantics();
 
     if (g_failures != 0) {
         std::cerr << "FAILED: " << g_failures << " check(s) failed.\n";

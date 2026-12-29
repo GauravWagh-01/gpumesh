@@ -135,6 +135,7 @@ private:
         uint64_t decode_ready_seq = 0;
         uint64_t last_activity_seq = 0;
         uint32_t preemption_count = 0;
+        // Tokens committed from OK decode returns (fed-back context tokens).
         std::vector<int32_t> committed_tokens{};
     };
 

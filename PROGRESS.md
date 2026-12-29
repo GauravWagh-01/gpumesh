@@ -127,6 +127,19 @@
   - One-command startup for CoordinatorMain (HTTP + mTLS), mTLS `artifact_server.py`, and N enrolled daemons with clear flags, log directory, and Ctrl+C cleanup; PowerShell syntax validated and Bash launcher smoke-tested (Coordinator ready + 2 enrolled daemons).
 - **Next target (Day 5, Target 5B from `docs/development/FREEBUFF_5H_TARGETS.md`):** Security/fuzz negative tests and §22.1 performance benchmark/doc refresh.
 
+### 2026-12-26 — Target 2/3 Recheck & Edge-Case Fixes
+- **`BatchScheduler` / `MockComputeBackend` (`batch_scheduler.hpp/.cpp`, `mock_backend.cpp`, `test_batch_scheduler.cpp`)**:
+  - `on_decode_token` records a committed token only for `ExecutionStatus::OK`; `STOP_EOS`/`STOP_MAX_TOKENS` (and `DECODE_COMPLETE` without a token payload) no longer store a placeholder token.
+  - Truncate to `sequence_pos == 0` resets per-turn `generated_tokens`/`decode_steps` counters in `MockComputeBackend`; `max_tokens == 0` now means unlimited in `MockComputeBackend`, matching `LlamaCppBackend`.
+- **`LlamaCppBackend` (`llama_cpp_backend.cpp`, `test_llama_cpp_live.cpp`)**:
+  - Truncate to `sequence_pos == 0` resets `generated_tokens` and sampler state for the new turn in both single-sequence and multi-sequence paths.
+  - Entry payload/position/phase validation now runs before KV truncation, so malformed batch entries cannot mutate committed session state.
+- **`WorkerNode` Per-Session Config & Failure Cleanup (`worker_node.hpp/.cpp`, `test_continuous_batching.cpp`, `test_batch_node_loss_soak.cpp`)**:
+  - Added `configure_batched_session` so downstream stages apply per-session `SamplingConfig`/`StopConfig` (§8.4); mixed stop/continue batch test added.
+  - Activation frame parsing is two-pass (all wire entries validated before any session/KV allocation).
+  - FIRST send-failure path closes the dead next-hop socket, evicts active sessions, resets all inflight batches, and finishes active sessions; soak test now replays both surviving sessions concurrently under generation 2 and does not let MIDDLE shutdown signal FIRST completion.
+- **Verification (each check run twice unless noted)**: C++20 build 0 warnings; fast CTest **25/25 PASSED** (2 runs); `gpumesh_test_batch_node_loss_soak` **10/10 PASSED**; live `gpumesh_test_llama_cpp_live` **PASS** including 4-shard batched `run_batch` and truncate new-turn check; `GPUmesh.App.Tests` **21/21 PASSED** (2 runs).
+
 ### 2026-12-26 — Target 3: `v2-M4` Part 2 Complete (`PagedKvAllocator`, Desktop v2 Topology/GPU/Chat History & Node-Loss Soak Test)
 - **Paged KV Block Allocator & BatchScheduler Budget (`paged_kv_allocator.hpp/.cpp`, `batch_scheduler.hpp/.cpp`, `test_paged_kv.cpp`)**:
   - Added standalone `PagedKvAllocator` with fixed-size page/block tables per `session_id`, page reuse on `evict_session`/preemption, fragmentation and watermark accounting, and zero-leak cleanup.

@@ -788,6 +788,84 @@ void test_single_worker_kv_preemption() {
     CHECK(node.batch_scheduler_inflight_batches() == 0u);
 }
 
+// ---------------------------------------------------------------------------
+// Test 5: Mixed stop-and-continue batch with per-session StopConfig (§8.4)
+// ---------------------------------------------------------------------------
+void test_mixed_stop_and_continue_batch(const TestPki& pki) {
+    gpumesh::MockBackendConfig backend_cfg{};
+    backend_cfg.hidden_size = 32u;
+    backend_cfg.vocab_size = 32000u;
+    backend_cfg.prefill_latency_ms = 2u;
+    backend_cfg.decode_latency_ms = 2u;
+    backend_cfg.deterministic_seed = 1357ULL;
+
+    gpumesh::BatchSchedulerConfig sched_cfg{};
+    sched_cfg.n_batch = 64u;
+    sched_cfg.prefill_chunk_size = 16u;
+    sched_cfg.max_prefill_per_decode_batch = 32u;
+    sched_cfg.min_prefill_tokens_per_batch = 16u;
+    sched_cfg.max_batch_sequences = 8u;
+    sched_cfg.max_inflight_batches = 4u;
+    sched_cfg.pipeline_generation_id = 17u;
+
+    const auto cfg_a = make_session_config(256u, 2u, 3333ULL);
+    const auto cfg_b = make_session_config(512u, 5u, 4444ULL);
+    const auto default_cfg = make_session_config(256u, 5u, 5555ULL);
+
+    constexpr uint64_t kShortId = 8001ULL;
+    constexpr uint64_t kLongId = 8002ULL;
+    const std::vector<int32_t> prompt_a = make_prompt(6u, 20);
+    const std::vector<int32_t> prompt_b = make_prompt(10u, 70);
+
+    constexpr auto kTimeout = std::chrono::milliseconds(15000);
+
+    ContinuousBatchingRing ring;
+    CHECK(ring.start(pki, backend_cfg, default_cfg, sched_cfg));
+
+    auto configure_downstream = [&](uint64_t sid, const gpumesh::SessionConfig& cfg) {
+        CHECK(ring.mid1->configure_batched_session(sid, cfg));
+        CHECK(ring.mid2->configure_batched_session(sid, cfg));
+        CHECK(ring.last->configure_batched_session(sid, cfg));
+    };
+    configure_downstream(kShortId, cfg_a);
+    configure_downstream(kLongId, cfg_b);
+
+    CHECK(ring.first->submit_batched_turn(kShortId, prompt_a, cfg_a));
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    CHECK(ring.first->submit_batched_turn(kLongId, prompt_b, cfg_b));
+
+    const std::vector<uint64_t> ids = {kShortId, kLongId};
+    CHECK(ring.last_tracker.wait_for_all_finished(ids, kTimeout));
+    CHECK(ring.first_tracker.wait_for_all_finished(ids, kTimeout));
+    CHECK(ring.mid1_tracker.wait_for_all_finished(ids, kTimeout));
+    CHECK(ring.mid2_tracker.wait_for_all_finished(ids, kTimeout));
+
+    ring.stop();
+    ring.check_clean_counters();
+
+    for (uint64_t sid : ids) {
+        CHECK(ring.last_tracker.status_for(sid) == gpumesh::ExecutionStatus::STOP_MAX_TOKENS);
+        CHECK(ring.first_tracker.status_for(sid) == gpumesh::ExecutionStatus::STOP_MAX_TOKENS);
+    }
+    const auto short_events = ring.last_tracker.tokens_for(kShortId);
+    const auto long_events = ring.last_tracker.tokens_for(kLongId);
+    CHECK(short_events.size() == 2u);
+    CHECK(long_events.size() == 5u);
+    for (std::size_t i = 0; i < short_events.size(); ++i) {
+        CHECK(short_events[i].sequence_pos == static_cast<uint32_t>(prompt_a.size() + i));
+        CHECK(short_events[i].is_final == (i + 1u == short_events.size()));
+    }
+    for (std::size_t i = 0; i < long_events.size(); ++i) {
+        CHECK(long_events[i].sequence_pos == static_cast<uint32_t>(prompt_b.size() + i));
+        CHECK(long_events[i].is_final == (i + 1u == long_events.size()));
+    }
+    // The longer session must keep decoding after the short session stops.
+    CHECK(!short_events.empty() && !long_events.empty());
+    if (!short_events.empty() && !long_events.empty()) {
+        CHECK(long_events.back().sequence_pos > short_events.back().sequence_pos);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -815,6 +893,7 @@ int main() {
     test_chunked_prefill_bounded_decode_latency(pki);
     test_single_worker_continuous_batching();
     test_single_worker_kv_preemption();
+    test_mixed_stop_and_continue_batch(pki);
 
     if (g_failures != 0) {
         std::cerr << "FAILED: " << g_failures << " check(s) failed.\n";

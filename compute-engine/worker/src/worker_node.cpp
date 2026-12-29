@@ -688,6 +688,48 @@ bool WorkerNode::submit_batched_turn(uint64_t session_id,
     return true;
 }
 
+bool WorkerNode::configure_batched_session(uint64_t session_id,
+                                           const SessionConfig& config) {
+    if (!running_.load(std::memory_order_acquire) || !backend_) {
+        return false;
+    }
+    if (!config_.enable_continuous_batching) {
+        return false;
+    }
+    if (config_.role != StageRole::MIDDLE && config_.role != StageRole::LAST &&
+        config_.role != StageRole::SINGLE) {
+        return false;
+    }
+
+    auto state = get_or_create_session(session_id,
+                                       /*sequence_id=*/0u,
+                                       config,
+                                       /*create_if_missing=*/true);
+    if (!state) {
+        return false;
+    }
+
+    bool drop_kv = false;
+    {
+        std::lock_guard<std::mutex> lock(state->step_mutex);
+        if (state->finished) {
+            return false;
+        }
+        if (state->kv_allocated &&
+            state->config.context_length != config.context_length) {
+            drop_kv = true;
+            state->kv_allocated = false;
+            state->prefill_done = false;
+            state->next_sequence_pos = 0u;
+        }
+        state->config = config;
+    }
+    if (drop_kv) {
+        backend_->evict_session(state->session_id_str);
+    }
+    return true;
+}
+
 bool WorkerNode::cancel_batched_session(uint64_t session_id) {
     if (!config_.enable_continuous_batching) {
         return false;
@@ -1065,26 +1107,50 @@ void WorkerNode::handle_first_batch_result(const ScheduledBatch& batch,
                              packed_payload.data(),
                              packed_payload.size(),
                              batch.batch_id)) {
-        for (std::size_t i = 0; i < out_entries.size(); ++i) {
-            const uint64_t sid = decode_uuid_to_u64(out_entries[i].session_id);
-            {
-                std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
-                if (batch_scheduler_) {
+        // Peer link failed: no credit can return for any inflight batch.
+        // Abandon all inflight batches and fail every active session now so
+        // the scheduler cannot stay blocked or report stale inflight credits.
+        std::vector<uint64_t> active_ids;
+        {
+            std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
+            if (batch_scheduler_) {
+                active_ids = batch_scheduler_->active_session_ids();
+                for (uint64_t sid : active_ids) {
                     batch_scheduler_->evict_session(sid);
                 }
+                batch_scheduler_->reset_inflight_batches();
             }
+        }
+        {
+            std::lock_guard<std::mutex> lock(next_hop_mutex_);
+            if (next_hop_mtls_socket_) {
+                next_hop_mtls_socket_->close();
+                next_hop_mtls_socket_.reset();
+            }
+            next_hop_mtls_ctx_.reset();
+            next_hop_link_seq_ = 1u;
+        }
+        for (std::size_t i = 0; i < out_entries.size(); ++i) {
             if (out_states[i]) {
                 finish_session(out_states[i],
                                ExecutionStatus::ERROR,
                                "FIRST failed to send batched activation to next hop");
             }
         }
-        {
-            std::lock_guard<std::mutex> lock(batch_scheduler_mutex_);
-            if (batch_scheduler_) {
-                batch_scheduler_->on_credit(batch.batch_id, batch.pipeline_generation_id);
+        for (uint64_t sid : active_ids) {
+            auto state = get_or_create_session(
+                sid, 0u, config_.default_session_config, false);
+            if (state) {
+                finish_session(state,
+                               ExecutionStatus::ERROR,
+                               "FIRST failed to send batched activation to next hop");
             }
         }
+        last_ring_activity_ms_.store(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count(),
+            std::memory_order_release);
         scheduler_cv_.notify_all();
     }
 }
@@ -1433,8 +1499,11 @@ bool WorkerNode::handle_mtls_activations_batch(const FrameHeaderV2& header,
 
     std::vector<ParsedActivationEntry> parsed;
     parsed.reserve(entries.size());
+    std::vector<std::size_t> valid_indices;
+    valid_indices.reserve(entries.size());
 
-    // Validate wire payloads before touching backend state so protocol errors reject cleanly.
+    // Pass 1: validate all wire payloads before touching backend state so
+    // protocol errors reject cleanly with no session or KV allocation leaks.
     for (std::size_t i = 0; i < entries.size(); ++i) {
         const net::FrameEntryV2& entry = entries[i];
         if ((entry.entry_flags & ENTRY_FLAG_SKIPPED) != 0u) {
@@ -1460,10 +1529,20 @@ bool WorkerNode::handle_mtls_activations_batch(const FrameHeaderV2& header,
             protocol_errors_.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
+        valid_indices.push_back(i);
+    }
 
-        if (config_.role != StageRole::MIDDLE && config_.role != StageRole::LAST) {
-            continue;
-        }
+    if (config_.role != StageRole::MIDDLE && config_.role != StageRole::LAST) {
+        return true;
+    }
+
+    // Pass 2: create or reuse sessions and allocate KV cache.
+    for (std::size_t i : valid_indices) {
+        const net::FrameEntryV2& entry = entries[i];
+        const uint64_t offset = static_cast<uint64_t>(entry.payload_offset);
+        const uint64_t len = static_cast<uint64_t>(entry.payload_len);
+        const uint32_t hidden_dim =
+            static_cast<uint32_t>(len / (4ull * static_cast<uint64_t>(entry.token_count)));
 
         const uint64_t session_id = decode_uuid_to_u64(entry.session_id);
         auto state = get_or_create_session(session_id,
@@ -1523,10 +1602,6 @@ bool WorkerNode::handle_mtls_activations_batch(const FrameHeaderV2& header,
         item.exec_entry.truncate = (entry.entry_flags & ENTRY_FLAG_TRUNCATE) != 0u;
         item.exec_entry.payload = std::move(activation);
         parsed.push_back(std::move(item));
-    }
-
-    if (config_.role != StageRole::MIDDLE && config_.role != StageRole::LAST) {
-        return true;
     }
 
     if (parsed.empty()) {

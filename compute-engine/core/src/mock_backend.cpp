@@ -153,7 +153,7 @@ ExecutionResult make_error(int32_t code, std::string message) {
     if (it != stop.eos_token_ids.end()) {
         return ExecutionStatus::STOP_EOS;
     }
-    if (generated_tokens >= stop.max_tokens) {
+    if (stop.max_tokens > 0u && generated_tokens >= stop.max_tokens) {
         return ExecutionStatus::STOP_MAX_TOKENS;
     }
     return ExecutionStatus::OK;
@@ -623,6 +623,11 @@ BatchExecutionResult MockComputeBackend::run_batch(const BatchExecutionRequest& 
             state.next_sequence_pos = entry.sequence_pos;
             if (entry.phase == BatchPhase::PREFILL) {
                 state.prefill_done = false;
+            }
+            if (entry.sequence_pos == 0u) {
+                // New turn: max_tokens and step counters are per turn (INV-1).
+                state.generated_tokens = 0u;
+                state.decode_steps = 0u;
             }
         } else if (entry.sequence_pos != state.next_sequence_pos) {
             entry_res.result = make_error(

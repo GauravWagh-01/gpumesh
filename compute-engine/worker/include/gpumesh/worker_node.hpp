@@ -93,6 +93,10 @@ public:
                              const std::vector<int32_t>& prompt_tokens,
                              const SessionConfig& config,
                              std::array<uint8_t, 16> turn_id = {});
+    // Sets per-session SamplingConfig/StopConfig on downstream stages so
+    // sessions in one batch can use different settings (§8.4). Call before
+    // FIRST sends the turn's activation entries.
+    bool configure_batched_session(uint64_t session_id, const SessionConfig& config);
     bool cancel_batched_session(uint64_t session_id);
     [[nodiscard]] uint64_t batch_scheduler_stale_drops() const noexcept;
     [[nodiscard]] std::size_t batch_scheduler_inflight_batches() const noexcept;

@@ -370,11 +370,16 @@ struct SoakRing {
                     tracker.on_token(sid, pos, tok, is_final, st);
                 };
             }
-            ncfg.on_session_finished = [&tracker](uint64_t sid,
-                                                  gpumesh::ExecutionStatus st,
-                                                  const std::string&) {
-                tracker.on_finished(sid, st);
-            };
+            // Only FIRST and LAST own edge completion. MIDDLE nodes share
+            // first_tracker storage but must not signal session completion
+            // during peer shutdown.
+            if (role == gpumesh::StageRole::FIRST || role == gpumesh::StageRole::LAST) {
+                ncfg.on_session_finished = [&tracker](uint64_t sid,
+                                                      gpumesh::ExecutionStatus st,
+                                                      const std::string&) {
+                    tracker.on_finished(sid, st);
+                };
+            }
             auto backend = std::make_shared<gpumesh::MockComputeBackend>(backend_cfg);
             return std::make_unique<gpumesh::WorkerNode>(std::move(ncfg), std::move(backend));
         };
@@ -558,36 +563,51 @@ int main() {
         replay_solo.stop();
     }
 
-    // 3) Recovery: generation 2 rings replay committed tokens (INV-9) for both
-    //    surviving sessions without deadlock or token corruption.
-    for (uint64_t sid : {kSessionA, kSessionB}) {
-        const auto replay_cfg = make_replay_cfg(sid);
+    // 3) Recovery: one generation 2 ring replays committed tokens (INV-9) for
+    //    both surviving sessions concurrently, each with its own SessionConfig,
+    //    without deadlock or token corruption.
+    {
         SoakRing recovered;
-        CHECK(recovered.start(pki, backend_cfg, replay_cfg, sched_cfg, 2u));
+        CHECK(recovered.start(pki, backend_cfg, session_cfg, sched_cfg, 2u));
         CHECK(recovered.first->pipeline_generation_id() == 2u);
-        CHECK(recovered.first->submit_batched_turn(
-            sid, make_replay_prompt(sid), replay_cfg));
-        CHECK(recovered.first_tracker.wait_finished({sid}, kTimeout));
-        CHECK(recovered.last_tracker.wait_finished({sid}, kTimeout));
-        CHECK(recovered.first_tracker.status_for(sid) ==
-              gpumesh::ExecutionStatus::STOP_MAX_TOKENS);
-        CHECK(recovered.last_tracker.status_for(sid) ==
-              gpumesh::ExecutionStatus::STOP_MAX_TOKENS);
-
-        const auto replay_events = recovered.last_tracker.tokens_for(sid);
-        std::vector<int32_t> combined = committed[sid];
-        std::vector<int32_t> replay_toks;
-        for (const auto& ev : replay_events) {
-            combined.push_back(ev.token_id);
-            replay_toks.push_back(ev.token_id);
+        for (uint64_t sid : {kSessionA, kSessionB}) {
+            const auto replay_cfg = make_replay_cfg(sid);
+            CHECK(recovered.mid1->configure_batched_session(sid, replay_cfg));
+            CHECK(recovered.mid2->configure_batched_session(sid, replay_cfg));
+            CHECK(recovered.last->configure_batched_session(sid, replay_cfg));
         }
-        CHECK(replay_events.size() == kTotalTokens - committed[sid].size());
-        CHECK(combined.size() == kTotalTokens);
-        CHECK(replay_toks == replay_expected[sid]);
+        for (uint64_t sid : {kSessionA, kSessionB}) {
+            const auto replay_cfg = make_replay_cfg(sid);
+            CHECK(recovered.first->submit_batched_turn(
+                sid, make_replay_prompt(sid), replay_cfg));
+        }
+        CHECK(recovered.first_tracker.wait_finished({kSessionA, kSessionB}, kTimeout));
+        CHECK(recovered.last_tracker.wait_finished({kSessionA, kSessionB}, kTimeout));
+        for (uint64_t sid : {kSessionA, kSessionB}) {
+            CHECK(recovered.first_tracker.status_for(sid) ==
+                  gpumesh::ExecutionStatus::STOP_MAX_TOKENS);
+            CHECK(recovered.last_tracker.status_for(sid) ==
+                  gpumesh::ExecutionStatus::STOP_MAX_TOKENS);
 
+            const auto replay_events = recovered.last_tracker.tokens_for(sid);
+            std::vector<int32_t> combined = committed[sid];
+            std::vector<int32_t> replay_toks;
+            for (const auto& ev : replay_events) {
+                CHECK(ev.sequence_pos ==
+                      static_cast<uint32_t>(make_replay_prompt(sid).size() +
+                                            replay_toks.size()));
+                combined.push_back(ev.token_id);
+                replay_toks.push_back(ev.token_id);
+            }
+            CHECK(replay_events.size() == kTotalTokens - committed[sid].size());
+            CHECK(combined.size() == kTotalTokens);
+            CHECK(replay_toks == replay_expected[sid]);
+        }
         recovered.stop();
         CHECK(recovered.first->batch_scheduler_stale_drops() == 0u);
         CHECK(recovered.first->batch_scheduler_inflight_batches() == 0u);
+        CHECK(recovered.first->protocol_errors() == 0u);
+        CHECK(recovered.last->protocol_errors() == 0u);
     }
 
     // A fresh session submitted on a generation 2 ring also finishes cleanly.

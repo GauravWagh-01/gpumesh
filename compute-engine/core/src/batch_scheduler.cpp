@@ -310,14 +310,15 @@ bool BatchScheduler::on_decode_token(uint64_t session_id,
         return true;
     }
 
-    s.committed_tokens.push_back(token_id);
-
     if (status == ExecutionStatus::STOP_EOS || status == ExecutionStatus::STOP_MAX_TOKENS) {
+        // DECODE_COMPLETE carries no token payload; never record a placeholder
+        // token. The stopping token is not fed back into the KV cache.
         s.decode_ready = false;
         s.is_idle = true;
         return true;
     }
 
+    s.committed_tokens.push_back(token_id);
     s.pending_decode_token = token_id;
     s.next_decode_pos = next_sequence_pos;
     s.decode_ready = true;

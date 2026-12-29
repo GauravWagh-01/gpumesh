@@ -784,20 +784,11 @@ BatchExecutionResult LlamaCppBackend::run_batch(const BatchExecutionRequest& req
             llama_memory_t mem = llama_get_memory(state.ctx);
 
             if (entry.truncate) {
-                if (entry.sequence_pos > state.next_sequence_pos ||
-                    !llama_memory_seq_rm(mem, state.seq_id,
-                                         static_cast<llama_pos>(entry.sequence_pos), -1)) {
+                if (entry.sequence_pos > state.next_sequence_pos) {
                     entry_res.result = make_error_result(
                         kErrPositionMismatch,
                         "POSITION_MISMATCH: failed to truncate KV cache");
                     continue;
-                }
-                state.next_sequence_pos = entry.sequence_pos;
-                if (entry.phase == BatchPhase::PREFILL) {
-                    state.prefill_done = false;
-                }
-                if (entry.sequence_pos == 0u && state.sampler != nullptr) {
-                    llama_sampler_reset(state.sampler);
                 }
             } else if (entry.sequence_pos != state.next_sequence_pos) {
                 entry_res.result = make_error_result(
@@ -806,7 +797,9 @@ BatchExecutionResult LlamaCppBackend::run_batch(const BatchExecutionRequest& req
                 continue;
             }
 
-            if (entry.phase == BatchPhase::PREFILL && state.prefill_done) {
+            const bool resets_prefill =
+                entry.truncate && entry.phase == BatchPhase::PREFILL;
+            if (entry.phase == BatchPhase::PREFILL && state.prefill_done && !resets_prefill) {
                 entry_res.result = make_error_result(
                     kErrInvalidConfig, "prefill already ran for session: " + entry.session_id);
                 continue;
@@ -859,6 +852,29 @@ BatchExecutionResult LlamaCppBackend::run_batch(const BatchExecutionRequest& req
                 entry_res.result = make_error_result(
                     kErrInvalidConfig, "batch entry exceeds session context_length");
                 continue;
+            }
+
+            // Apply truncation only after all entry validation passed, so a
+            // malformed payload cannot mutate committed session state.
+            if (entry.truncate) {
+                if (!llama_memory_seq_rm(mem, state.seq_id,
+                                         static_cast<llama_pos>(entry.sequence_pos), -1)) {
+                    entry_res.result = make_error_result(
+                        kErrPositionMismatch,
+                        "POSITION_MISMATCH: failed to truncate KV cache");
+                    continue;
+                }
+                state.next_sequence_pos = entry.sequence_pos;
+                if (entry.phase == BatchPhase::PREFILL) {
+                    state.prefill_done = false;
+                }
+                if (entry.sequence_pos == 0u) {
+                    // New turn: counters and sampler state are per turn.
+                    state.generated_tokens = 0u;
+                    if (state.sampler != nullptr) {
+                        llama_sampler_reset(state.sampler);
+                    }
+                }
             }
 
             llama_batch_ext* batch = llama_batch_ext_init(state.ctx);
@@ -978,6 +994,7 @@ BatchExecutionResult LlamaCppBackend::run_batch(const BatchExecutionRequest& req
 
     struct PreparedEntry {
         bool active = false;
+        bool truncate = false;
         Impl::SessionState* state = nullptr;
         BatchPhase phase = BatchPhase::PREFILL;
         uint32_t sequence_pos = 0;
@@ -1008,21 +1025,14 @@ BatchExecutionResult LlamaCppBackend::run_batch(const BatchExecutionRequest& req
         }
         Impl::SessionState& state = it->second;
 
+        // Validate position and phase before payload parsing. KV truncation is
+        // deferred until after full validation so bad entries never mutate state.
         if (entry.truncate) {
-            if (entry.sequence_pos > state.next_sequence_pos ||
-                !llama_memory_seq_rm(mem, state.seq_id,
-                                     static_cast<llama_pos>(entry.sequence_pos), -1)) {
+            if (entry.sequence_pos > state.next_sequence_pos) {
                 entry_res.result = make_error_result(
                     kErrPositionMismatch,
                     "POSITION_MISMATCH: failed to truncate KV cache");
                 continue;
-            }
-            state.next_sequence_pos = entry.sequence_pos;
-            if (entry.phase == BatchPhase::PREFILL) {
-                state.prefill_done = false;
-            }
-            if (entry.sequence_pos == 0u && state.sampler != nullptr) {
-                llama_sampler_reset(state.sampler);
             }
         } else if (entry.sequence_pos != state.next_sequence_pos) {
             entry_res.result = make_error_result(
@@ -1031,7 +1041,9 @@ BatchExecutionResult LlamaCppBackend::run_batch(const BatchExecutionRequest& req
             continue;
         }
 
-        if (entry.phase == BatchPhase::PREFILL && state.prefill_done) {
+        const bool resets_prefill =
+            entry.truncate && entry.phase == BatchPhase::PREFILL;
+        if (entry.phase == BatchPhase::PREFILL && state.prefill_done && !resets_prefill) {
             entry_res.result = make_error_result(
                 kErrInvalidConfig, "prefill already ran for session: " + entry.session_id);
             continue;
@@ -1047,6 +1059,7 @@ BatchExecutionResult LlamaCppBackend::run_batch(const BatchExecutionRequest& req
         p.phase = entry.phase;
         p.sequence_pos = entry.sequence_pos;
         p.output_requested = entry.output_requested;
+        p.truncate = entry.truncate;
 
         if (token_input) {
             if (entry.payload.data_type != DataType::INT32 || !entry.payload.is_valid()) {
@@ -1111,10 +1124,32 @@ BatchExecutionResult LlamaCppBackend::run_batch(const BatchExecutionRequest& req
         return out;
     }
 
+    size_t built_entries = 0u;
     for (size_t e = 0; e < request.entries.size(); ++e) {
         PreparedEntry& p = prepared[e];
         if (!p.active) {
             continue;
+        }
+        if (p.truncate) {
+            if (!llama_memory_seq_rm(mem, p.state->seq_id,
+                                     static_cast<llama_pos>(p.sequence_pos), -1)) {
+                out.entries[e].result = make_error_result(
+                    kErrPositionMismatch,
+                    "POSITION_MISMATCH: failed to truncate KV cache");
+                p.active = false;
+                continue;
+            }
+            p.state->next_sequence_pos = p.sequence_pos;
+            if (p.phase == BatchPhase::PREFILL) {
+                p.state->prefill_done = false;
+            }
+            if (p.sequence_pos == 0u) {
+                // New turn: counters and sampler state are per turn.
+                p.state->generated_tokens = 0u;
+                if (p.state->sampler != nullptr) {
+                    llama_sampler_reset(p.state->sampler);
+                }
+            }
         }
         p.batch_indices.reserve(p.rows);
         bool entry_ok = true;
@@ -1153,6 +1188,12 @@ BatchExecutionResult LlamaCppBackend::run_batch(const BatchExecutionRequest& req
             out.error_message = last_error_;
             return out;
         }
+        ++built_entries;
+    }
+    if (built_entries == 0u) {
+        llama_batch_ext_free(batch);
+        last_error_.clear();
+        return out;
     }
 
     const int32_t rc = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch);

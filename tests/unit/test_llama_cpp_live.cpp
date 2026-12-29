@@ -245,6 +245,8 @@ int main() {
             stage.backend->set_source_gguf_path(model_str);
             stage.backend->set_shard_output_dir(shard_dir_str);
             stage.backend->set_threads(8);
+            stage.backend->set_max_batch_sequences(4u);
+            stage.backend->set_max_batch_tokens(128u);
             CHECK(stage.backend->initialize(stage.role));
             gpumesh::ShardAssignment assign{};
             assign.model_id = "llama-3.2-1b-instruct";
@@ -304,6 +306,100 @@ int main() {
                 for (size_t i = 0; i < compare; ++i) {
                     CHECK(pipe_ids[i] == single_ids[i]);
                 }
+            }
+
+            // ---- 2b. Multi-sequence batched run_batch across all 4 shards ----
+            // Exercises llama_batch_ext_get_embeddings on FIRST/MIDDLE and
+            // llama_batch_ext_get_logits on LAST with 2 concurrent sessions.
+            std::vector<int32_t> prompt_b_pipe;
+            CHECK(first.tokenize("Two plus two equals", prompt_b_pipe, true));
+            CHECK(!prompt_b_pipe.empty());
+            gpumesh::SessionConfig cfg_batched = make_greedy_config(256u, 4u);
+            bool alloc_ok = true;
+            for (auto& stage : stages) {
+                alloc_ok = stage.backend->allocate_kv_cache("sess-b0", cfg_batched) && alloc_ok;
+                alloc_ok = stage.backend->allocate_kv_cache("sess-b1", cfg_batched) && alloc_ok;
+            }
+            CHECK(alloc_ok);
+            if (alloc_ok && !prompt_b_pipe.empty()) {
+                auto run_stage_batch = [&](gpumesh::BatchExecutionRequest req,
+                                           gpumesh::BatchExecutionResult& last_out) {
+                    for (int i = 0; i < 4; ++i) {
+                        gpumesh::BatchExecutionResult res = stages[i].backend->run_batch(req);
+                        CHECK(res.status == gpumesh::ExecutionStatus::OK);
+                        CHECK(res.entries.size() == 2u);
+                        if (i < 3) {
+                            for (size_t j = 0; j < req.entries.size() && j < res.entries.size(); ++j) {
+                                CHECK(res.entries[j].result.status == gpumesh::ExecutionStatus::OK);
+                                CHECK(res.entries[j].result.output_activation.has_value());
+                                if (res.entries[j].result.output_activation.has_value()) {
+                                    req.entries[j].payload = *res.entries[j].result.output_activation;
+                                }
+                            }
+                        } else {
+                            last_out = std::move(res);
+                        }
+                    }
+                };
+
+                std::vector<int32_t> b0_ids;
+                std::vector<int32_t> b1_ids;
+                gpumesh::BatchExecutionRequest pre_b{};
+                pre_b.batch_id = 1u;
+                pre_b.entries = {
+                    {"sess-b0", 0u, 0u, gpumesh::BatchPhase::PREFILL, true, false,
+                     make_token_tensor(prompt_tokens)},
+                    {"sess-b1", 1u, 0u, gpumesh::BatchPhase::PREFILL, true, false,
+                     make_token_tensor(prompt_b_pipe)},
+                };
+                gpumesh::BatchExecutionResult pre_out{};
+                run_stage_batch(pre_b, pre_out);
+                if (pre_out.entries.size() == 2u &&
+                    pre_out.entries[0].result.sampled_token_id.has_value() &&
+                    pre_out.entries[1].result.sampled_token_id.has_value()) {
+                    b0_ids.push_back(*pre_out.entries[0].result.sampled_token_id);
+                    b1_ids.push_back(*pre_out.entries[1].result.sampled_token_id);
+                }
+                uint32_t pos0 = static_cast<uint32_t>(prompt_tokens.size());
+                uint32_t pos1 = static_cast<uint32_t>(prompt_b_pipe.size());
+                for (int step = 0; step < 3 && !b0_ids.empty() && !b1_ids.empty(); ++step) {
+                    gpumesh::BatchExecutionRequest dec_b{};
+                    dec_b.batch_id = static_cast<uint64_t>(2 + step);
+                    dec_b.entries = {
+                        {"sess-b0", 0u, pos0, gpumesh::BatchPhase::DECODE, true, false,
+                         make_token_tensor({b0_ids.back()})},
+                        {"sess-b1", 1u, pos1, gpumesh::BatchPhase::DECODE, true, false,
+                         make_token_tensor({b1_ids.back()})},
+                    };
+                    gpumesh::BatchExecutionResult dec_out{};
+                    run_stage_batch(dec_b, dec_out);
+                    if (dec_out.entries.size() == 2u &&
+                        dec_out.entries[0].result.sampled_token_id.has_value() &&
+                        dec_out.entries[1].result.sampled_token_id.has_value()) {
+                        b0_ids.push_back(*dec_out.entries[0].result.sampled_token_id);
+                        b1_ids.push_back(*dec_out.entries[1].result.sampled_token_id);
+                    } else {
+                        break;
+                    }
+                    ++pos0;
+                    ++pos1;
+                }
+                CHECK(b0_ids.size() == 4u);
+                CHECK(b1_ids.size() == 4u);
+                std::cout << "[INFO] 4-shard batched tokens b0:";
+                for (int32_t id : b0_ids) {
+                    std::cout << ' ' << id;
+                }
+                std::cout << " b1:";
+                for (int32_t id : b1_ids) {
+                    std::cout << ' ' << id;
+                }
+                std::cout << '\n';
+            }
+            for (auto& stage : stages) {
+                stage.backend->evict_session("sess-b0");
+                stage.backend->evict_session("sess-b1");
+                stage.backend->evict_session("sess-pipe");
             }
         }
     }
@@ -468,6 +564,25 @@ int main() {
         for (size_t i = 0; i < std::min(batch_b_ids.size(), solo_b_ids.size()); ++i) {
             CHECK(batch_b_ids[i] == solo_b_ids[i]);
         }
+        // New turn on the same SINGLE session with truncate at pos 0: per-turn
+        // generated_tokens and sampler state must reset (INV-1).
+        gpumesh::BatchExecutionRequest rt{};
+        rt.batch_id = 100u;
+        rt.entries.push_back({"batch-a", 0u, 0u, gpumesh::BatchPhase::PREFILL,
+                              true, true, make_token_tensor(prompt_tokens)});
+        const gpumesh::BatchExecutionResult tr = batched.run_batch(rt);
+        CHECK(tr.status == gpumesh::ExecutionStatus::OK);
+        CHECK(tr.entries.size() == 1u);
+        if (tr.entries.size() == 1u) {
+            CHECK(tr.entries[0].result.status == gpumesh::ExecutionStatus::OK);
+            CHECK(tr.entries[0].result.sampled_token_id.has_value());
+            CHECK(tr.entries[0].next_sequence_pos ==
+                  static_cast<uint32_t>(prompt_tokens.size()));
+            if (tr.entries[0].result.sampled_token_id.has_value() && !batch_a_ids.empty()) {
+                CHECK(*tr.entries[0].result.sampled_token_id == batch_a_ids.front());
+            }
+        }
+
         solo_a_chunked.evict_session("solo-a");
         batched.evict_session("batch-a");
         batched.evict_session("batch-b");
