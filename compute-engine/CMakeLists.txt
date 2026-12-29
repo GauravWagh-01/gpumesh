@@ -27,6 +27,27 @@ endfunction()
 
 find_package(Threads REQUIRED)
 
+# On Windows, copy the matching MSYS2 runtime DLLs next to the built executables.
+# This prevents executables from loading an older libstdc++ from another directory
+# earlier on PATH (for example Git for Windows' ucrt64/bin), which causes
+# "Entry Point Not Found" errors when tests or tools are run directly from Explorer.
+if(WIN32 AND MINGW)
+    get_filename_component(_gpumesh_mingw_bin "${CMAKE_CXX_COMPILER}" DIRECTORY)
+    set(_gpumesh_runtime_dlls "")
+    foreach(_gpumesh_dll_name libstdc++-6.dll libgcc_s_seh-1.dll libwinpthread-1.dll libgomp-1.dll)
+        if(EXISTS "${_gpumesh_mingw_bin}/${_gpumesh_dll_name}")
+            list(APPEND _gpumesh_runtime_dlls "${_gpumesh_mingw_bin}/${_gpumesh_dll_name}")
+        endif()
+    endforeach()
+    if(_gpumesh_runtime_dlls)
+        add_custom_target(gpumesh_copy_runtime_dlls ALL
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${_gpumesh_runtime_dlls} "${CMAKE_BINARY_DIR}"
+            COMMENT "Copying MinGW runtime DLLs to ${CMAKE_BINARY_DIR}"
+            VERBATIM
+        )
+    endif()
+endif()
+
 # Continuous batching scheduler (v2-M4, FIRST-owned)
 add_library(gpumesh_execution STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/core/src/batch_scheduler.cpp"

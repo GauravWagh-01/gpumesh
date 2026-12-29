@@ -135,7 +135,18 @@ $SRCS = Get-ChildItem "$ROOT\src\main\java","$ROOT\src\test\java" -Recurse -Filt
 & "$JDK\java.exe" -cp $OUT com.gpumesh.V2M3PlacementAndKvTest
 & "$JDK\java.exe" -cp $OUT com.gpumesh.V2NegativeHardeningTest
 ```
-All **16** suites pass with Java 25 `-Xlint:all -Werror`.
+All **16** suites (**100** tests) pass with Java 25 `-Xlint:all -Werror`.
+
+The unified Spring Boot + mTLS gRPC + Flyway PostgreSQL runtime (Target 4) is built with the opt-in `spring-boot` profile:
+```powershell
+Set-Location "D:\GPU Project\GPUmesh\backend\gpumesh-server"
+$env:GPUMESH_DB_URL = "jdbc:postgresql://127.0.0.1:5432/gpumesh"
+$env:GPUMESH_DB_USER = "postgres"
+$env:GPUMESH_DB_PASSWORD = "postgres"
+mvn -B -Pspring-boot test
+mvn -B -Pspring-boot spring-boot:run
+```
+The profile compiles `src/spring-boot/java` and `src/spring-boot-test/java`, generates gRPC stubs from `shared/protobuf/gpumesh_v2_control.proto`, runs Flyway `V1`/`V2`, and starts REST/SSE on `GPUMESH_HTTP_PORT` (default 8080), mTLS `NodeControl` gRPC on `GPUMESH_MTLS_GRPC_PORT` (default 9443), and server-auth TLS `NodeEnrollment` gRPC on `GPUMESH_ENROLLMENT_GRPC_PORT` (default 9444). The default zero-dependency build (`src/main/java`, `src/test/java`) is unchanged.
 
 ### C. `.NET 10` Desktop Unit Tests
 ```powershell
@@ -145,7 +156,7 @@ dotnet run --project tests\unit\desktop\GPUmesh.Modules.Tests\GPUmesh.Modules.Te
 dotnet run --project tests\unit\desktop\GPUmesh.App.Tests\GPUmesh.App.Tests.csproj --no-restore --disable-build-servers -p:UseSharedCompilation=false
 dotnet build apps\desktop\GPUmesh.App.WinUI\GPUmesh.App.WinUI.csproj --no-restore --disable-build-servers -p:UseSharedCompilation=false -c Release -p:Platform=x64
 ```
-Verified: Contracts **19/19**, Modules **17/17**, App **19/19**, WinUI Release `win-x64` **0 warnings, 0 errors**.
+Verified: Contracts **19/19**, Modules **17/17**, App **21/21** (**57/57**), WinUI Release `win-x64` **0 warnings, 0 errors**.
 
 ### D. Python Integration & Spec Checks
 ```powershell
@@ -309,14 +320,17 @@ On Windows, keep the AF_UNIX socket path short (under ~100 characters). `enroll`
   ```powershell
   psql "$env:DATABASE_URL" -f "infrastructure\database\schema.sql"
   ```
-- **Compile Spring Boot / gRPC / Protobuf profile (requires internet):**
+- **Run the Spring Boot / gRPC / PostgreSQL runtime (requires online Maven + local PostgreSQL 17):**
   ```powershell
   Set-Location "D:\GPU Project\GPUmesh\backend\gpumesh-server"
-  mvn -Pspring-boot compile
+  $env:GPUMESH_DB_URL = "jdbc:postgresql://127.0.0.1:5432/gpumesh"
+  $env:GPUMESH_DB_USER = "postgres"
+  $env:GPUMESH_DB_PASSWORD = "postgres"
+  mvn -B -Pspring-boot test
   ```
-  (Uses pinned Spring Boot `3.5.16`, gRPC `1.86.0`, Protobuf `4.37.0`, and Flyway `V1__init_schema.sql`. Environment variables: `GPUMESH_SERVER_PORT=8080`, `GPUMESH_GRPC_PORT=9090`, `GPUMESH_DB_URL`, `GPUMESH_DB_USER`, `GPUMESH_DB_PASSWORD`.)
+  The test creates the `gpumesh_spring_it` database if needed, applies Flyway `V1__init_schema.sql` and `V2__v2_nodes_pipelines_sessions.sql`, and verifies mTLS gRPC enrollment/control, token-batch persistence, `Idempotency-Key` turn deduplication, and `Last-Event-ID` SSE replay across a Coordinator restart. The unified runtime is `com.gpumesh.spring.GpumeshSpringBootApplication`; JDBC repositories cover `nodes`, `node_state_transitions`, `node_certificates`, `enrollment_tokens`, `pipelines`, `pipeline_stages`, `sessions`, `session_turns`, and `session_token_batches`.
 - **Two-PC LAN Testing:** Follow `docs/security/M6_REMOTE_WORKERS.md` for default ports (`8080`, `8081`, `5000–5004`), Private-profile Windows Firewall rules, bearer tokens, manifest HMACs, and mutual P2P HMAC secrets.
-- **Offline fallbacks completed locally:** Target 4B (full-stack mTLS smoke harness + cluster launch scripts) and Target 5B (negative security tests + §22.1 benchmark refresh) are implemented and verified without Spring Boot/PostgreSQL, a second PC, or GPU hardware. The remaining external gates are tracked in `PROGRESS.md` and `docs/architecture/V2_FREEZE_REPORT.md`.
+- **Completed targets and remaining gate:** Target 4 (Spring Boot + mTLS gRPC + Flyway PostgreSQL), Target 4B (full-stack mTLS smoke harness + cluster launch scripts), Target 5B (negative security tests + §22.1 benchmark refresh), and Target 6 (final 4-stack verification + `v2.1-rc1`) are complete locally. Target 5 (2-PC LAN validation + external `Mistral`/`Qwen2` GGUF parity on CUDA/Vulkan) still needs a second physical PC, external GGUF models, and a CUDA/Vulkan-enabled llama.cpp build; the remaining gates are tracked in `PROGRESS.md` and `docs/architecture/V2_FREEZE_REPORT.md`.
 
 ---
 
@@ -326,7 +340,7 @@ On Windows, keep the AF_UNIX socket path short (under ~100 characters). `enroll`
 |---|---|
 | `GPUmesh.App.WinUI.exe` won't launch | Install the **.NET 10 Windows Desktop Runtime** and **Windows App SDK 2.7 Runtime** (app is built framework-dependent). |
 | Visual Studio 2022 warns `.NET 10` is unsupported | Build/run via `dotnet` CLI or open in VS 2022 Preview / VS 2026. |
-| Missing DLL error running `gpumesh_test_llama_cpp_*.exe` directly | Run via `ctest` (which prepends the MSYS2 UCRT64 bin folder to `PATH`), or add your MSYS2 `ucrt64\bin` folder to `PATH`. |
+| Missing DLL / `Entry Point Not Found` running `gpumesh_test_*.exe` directly | The matching MSYS2 runtime DLLs are copied into `compute-engine/build` during the build (re-run CMake configure/build after a clean). You can also run via `ctest` or add your MSYS2 `ucrt64\bin` folder first on `PATH`; do not let Git for Windows' older `ucrt64\bin` win. |
 | `401 Unauthorized` from `artifact_server.py` or `CoordinatorHttpServer` | Pass matching `Authorization: Bearer <token>` header (omit `--auth-token` / `AuthConfig.bearerToken` for open local testing). |
 | `git push origin main` blocked inside agent sandbox | Run `git push origin main` directly in your PowerShell terminal from `D:\GPU Project\GPUmesh`. |
 | `PROGRESS.md` / current status check | Open `PROGRESS.md` at the repo root for milestone completion status and recent test logs. |

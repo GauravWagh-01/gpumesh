@@ -461,6 +461,47 @@ public final class TokenCommitManager {
         }
     }
 
+    /**
+     * Restores published token history after a Coordinator restart from durable PostgreSQL
+     * batches so SSE {@code Last-Event-ID} replay works without in-memory state (§15.2).
+     */
+    public void restorePersistedHistory(
+            String sessionId,
+            List<PublishedTokenEvent> events,
+            long persistedThroughIndex,
+            String currentTurnId,
+            FinishReason finishReason
+    ) {
+        requireNonBlank(sessionId, "sessionId");
+        Objects.requireNonNull(events, "events must not be null");
+        Objects.requireNonNull(finishReason, "finishReason must not be null");
+        if (persistedThroughIndex < 0) {
+            throw new IllegalArgumentException("persistedThroughIndex must be >= 0");
+        }
+        SessionState state = requireSession(sessionId);
+        synchronized (state) {
+            state.committedTokens.clear();
+            state.unpersistedTokens.clear();
+            state.publishedHistory.clear();
+            long maxIndex = persistedThroughIndex;
+            state.retainedMinIndex = 1L;
+            for (PublishedTokenEvent event : events) {
+                if (!sessionId.equals(event.sessionId())) {
+                    throw new IllegalArgumentException("Persisted event session mismatch for " + sessionId);
+                }
+                state.publishedHistory.addLast(event);
+                maxIndex = Math.max(maxIndex, event.tokenIndex());
+            }
+            state.lastCommitted = maxIndex;
+            state.lastReleased = maxIndex;
+            state.persistedThroughIndex = maxIndex;
+            state.tokenIndexReserved = Math.max(state.tokenIndexReserved, maxIndex);
+            state.currentTurnId = currentTurnId;
+            state.currentTurnFinished = finishReason != FinishReason.UNSPECIFIED;
+            state.currentTurnFinishReason = finishReason;
+        }
+    }
+
     public SessionSnapshot snapshot(String sessionId) {
         SessionState state = requireSession(sessionId);
         synchronized (state) {

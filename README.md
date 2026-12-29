@@ -2,7 +2,7 @@
 
 GPUmesh runs Large Language Model inference across multiple GPUs/workers with layer-wise pipeline parallelism (`FIRST → MIDDLE* → LAST`, or `SINGLE`), continuous batching, paged KV allocation, and an mTLS-secured control/data plane.
 
-**Current milestone:** **v2.1 release candidate** — local 4-stack implementation and verification complete; hardware-only gates (2-PC LAN, CUDA/Vulkan GPU execution, external Mistral/Qwen2 GGUF parity, Spring Boot/PostgreSQL runtime) remain documented in `PROGRESS.md`.
+**Current milestone:** **v2.1 release candidate** — local 4-stack implementation and verification complete, including the Spring Boot + mTLS gRPC + Flyway PostgreSQL runtime; hardware-only gates (2-PC LAN, CUDA/Vulkan GPU execution, external Mistral/Qwen2 GGUF parity) remain documented in `PROGRESS.md`.
 
 ## Architecture at a Glance
 
@@ -34,7 +34,7 @@ The frozen v1.2 architecture remains in `docs/architecture/ARCHITECTURE_v1.2-fro
 | Path | Purpose |
 | --- | --- |
 | `compute-engine/` | C++20 runtime: batch scheduler, paged KV allocator, GPMS v2/mTLS transport, worker daemon, mock/llama.cpp backends |
-| `backend/gpumesh-server/` | Java 25 control plane (`CoordinatorMain`, HTTP/SSE, mTLS NodeControl, enrollment/CA, token commit, lifecycle, placement/KV admission) |
+| `backend/gpumesh-server/` | Java 25 control plane (`CoordinatorMain`, HTTP/SSE, mTLS NodeControl, enrollment/CA, token commit, lifecycle, placement/KV admission) + Spring Boot runtime (`-Pspring-boot`: REST/SSE, mTLS gRPC, Flyway PostgreSQL repositories) |
 | `apps/desktop/` | .NET 10 desktop modules (`Network`, `App`, `Runtime`, `Agent`, `Hardware`, `Security`) + unpackaged WinUI 3 app |
 | `infrastructure/scripts/` | `artifact_server.py`, `full_stack_mtls_smoke.py`, `run_v2_cluster.ps1/.sh`, firewall and validation scripts |
 | `infrastructure/database/` | PostgreSQL schema and Flyway `V1`/`V2` migrations |
@@ -57,7 +57,7 @@ ctest --test-dir compute-engine\build -E "gpumesh_test_llama_cpp_|gpumesh_test_w
 ctest --test-dir compute-engine\build -R "gpumesh_test_llama_cpp_" --output-on-failure
 ```
 
-Fast CTest covers 25 targets including `gpumesh_test_paged_kv`, `gpumesh_test_batch_node_loss_soak`, `gpumesh_test_continuous_batching`, `gpumesh_test_wire_v2`, `gpumesh_test_mtls_transport`, `gpumesh_test_mtls_ring_v2`, `gpumesh_bench_pipeline`, and `gpumesh_bench_mtls`. `gpumesh_test_win_uds` qualifies Windows AF_UNIX IPC directly.
+Fast CTest covers 25 targets including `gpumesh_test_paged_kv`, `gpumesh_test_batch_node_loss_soak`, `gpumesh_test_continuous_batching`, `gpumesh_test_wire_v2`, `gpumesh_test_mtls_transport`, `gpumesh_test_mtls_ring_v2`, `gpumesh_bench_pipeline`, and `gpumesh_bench_mtls`. `gpumesh_test_win_uds` qualifies Windows AF_UNIX IPC directly. On MinGW builds the matching MSYS2 runtime DLLs (`libstdc++-6.dll`, `libgcc_s_seh-1.dll`, `libwinpthread-1.dll`, `libgomp-1.dll`) are copied into `compute-engine/build` automatically, so the executables also run directly from Explorer.
 
 ### Java 25 (`-Xlint:all -Werror`)
 
@@ -74,6 +74,22 @@ foreach ($s in @("ControlPlaneSelfTest","HttpControlPlaneSelfTest","TokenizerCon
 }
 ```
 
+All **16** zero-dependency suites pass (**100/100** tests) with Java 25 `-Xlint:all -Werror`.
+
+Spring Boot + mTLS gRPC + Flyway PostgreSQL runtime (requires online Maven and a running PostgreSQL 17):
+
+```powershell
+Set-Location "D:\GPU Project\GPUmesh\backend\gpumesh-server"
+$env:GPUMESH_DB_URL = "jdbc:postgresql://127.0.0.1:5432/gpumesh"
+$env:GPUMESH_DB_USER = "postgres"
+$env:GPUMESH_DB_PASSWORD = "postgres"
+mvn -B -Pspring-boot test
+# Run the unified Coordinator runtime (HTTP 8080, mTLS gRPC 9443, enrollment gRPC 9444):
+mvn -B -Pspring-boot spring-boot:run
+```
+
+The profile generates the protobuf/gRPC stubs from `shared/protobuf/gpumesh_v2_control.proto`, runs Flyway `V1__init_schema.sql` + `V2__v2_nodes_pipelines_sessions.sql`, and runs `SpringBootPersistenceIntegrationTest` (token batches, `Idempotency-Key` deduplication, and `Last-Event-ID` SSE replay across a Coordinator restart). Runtime ports use `GPUMESH_HTTP_PORT`, `GPUMESH_MTLS_GRPC_PORT`, and `GPUMESH_ENROLLMENT_GRPC_PORT`.
+
 ### .NET 10 (`TreatWarningsAsErrors`) and WinUI 3
 
 ```powershell
@@ -84,7 +100,7 @@ dotnet run --project tests\unit\desktop\GPUmesh.App.Tests\GPUmesh.App.Tests.cspr
 dotnet build apps\desktop\GPUmesh.App.WinUI\GPUmesh.App.WinUI.csproj --no-restore --disable-build-servers -p:UseSharedCompilation=false -c Release -p:Platform=x64
 ```
 
-Verified counts: Contracts **19/19**, Modules **17/17**, App **19/19**, WinUI Release `win-x64` **0 warnings, 0 errors**.
+Verified counts: Contracts **19/19**, Modules **17/17**, App **21/21** (**57/57**), WinUI Release `win-x64` **0 warnings, 0 errors**.
 
 ### Python
 
@@ -139,4 +155,4 @@ See `docs/USER_MANUAL.md` for the complete guide, flags, and troubleshooting.
 - `docs/architecture/ARCHITECTURE_v2.1.md` — v2.1 invariants and contracts
 - `docs/architecture/V2_FREEZE_REPORT.md` — v2.1 freeze verification, benchmark results, and numeric targets
 - `docs/architecture/M7_OPTIMIZATION_NOTES.md` — transport, pooling, telemetry scheduling, and benchmark notes
-- `docs/development/FREEBUFF_5H_TARGETS.md` — schedule and targets (Targets 4/5 external hardware paths, fallbacks 4B/5B completed locally)
+- `docs/development/FREEBUFF_5H_TARGETS.md` — schedule and targets (Target 4 and fallbacks 4B/5B completed; Target 5 hardware gates need a second PC and external Mistral/Qwen2 GGUF models)

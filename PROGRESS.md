@@ -1,6 +1,6 @@
 # GPUmesh Development Progress (v1.2-frozen)
 
-**Current Milestone:** **v2.1 Release Candidate (`v2.1-rc1`)** — local 4-stack implementation complete and verified (C++20, Java 25, .NET 10/WinUI, Python); remaining external gates are hardware/online-only (Spring Boot + PostgreSQL, 2-PC LAN, CUDA/Vulkan GPU, external Mistral/Qwen2 GGUF parity)
+**Current Milestone:** **v2.1 Release Candidate (`v2.1-rc1`)** — local 4-stack implementation complete and verified (C++20, Java 25, .NET 10/WinUI, Python) including the Spring Boot + mTLS gRPC + Flyway PostgreSQL runtime (Target 4); remaining external gates are hardware-only (2-PC LAN, CUDA/Vulkan GPU execution, external Mistral/Qwen2 GGUF parity)
 **Repository:** `D:/GPU Project/GPUmesh` (`https://github.com/GauravWagh-01/gpumesh`, branch `main`)
 **Schedule:** `CRON_TZ=Asia/Kolkata 0 6,11,16,21 * * *`
 
@@ -8,11 +8,11 @@
 - Available: `git 2.56.1`, `cmake 4.4.4`, `g++ 15.2.0` (MSYS2 UCRT64), JDK `25.0.5.1`, `mvn 3.10.3`, `.NET SDK 10.0.405` (and `9.0.321`), `python 3.12`
 - Local `llama.cpp` clone: present at `third_party/llama.cpp` (git-ignored) at pinned commit `892a853fd86852ea26e14c68d1202954b8b4b12d`; CPU-only static build at `third_party/llama.cpp/build` (`libllama.a`, `ggml.a`, `ggml-cpu.a`, `ggml-base.a`)
 - Model present: `models/test-models/Llama-3.2-1B-Instruct-Q4_K_M.gguf` (Llama 3.2 1B Instruct, 16 layers, 807,694,464 bytes, git-ignored)
-- Fork patch tracked at `third_party/patches/llama.cpp/0001-gpumesh-m4-partial-shard.patch` (applied to the pinned clone)
-- External dependencies still needed for remaining live integration:
-  - `protoc` (or Maven `protobuf-maven-plugin` once online Spring Boot/gRPC deps are pinned)
-  - PostgreSQL (`psql`) instance (Milestone 5 live DB migration/persistence)
-  - Second physical PC on LAN (Milestone 6 multi-PC validation)
+- Fork patches tracked at `third_party/patches/llama.cpp/0001-gpumesh-m4-partial-shard.patch` and `0002-gpumesh-m4-batch-outputs.patch` (applied to the pinned clone)
+- Spring Boot / PostgreSQL runtime prerequisites (Target 4): `protoc 36.2`, online Maven Central access, and local PostgreSQL 17 (`postgresql-x64-17` service running; local `postgres`/`postgres` login) are available; `mvn -Pspring-boot test` passes.
+- Remaining external gates:
+  - Second physical PC on LAN (Milestone 6 / Target 5 multi-PC validation)
+  - External `Mistral`/`Qwen2` GGUF files in `models/` and a CUDA/Vulkan-enabled `llama.cpp` build (GPU present: NVIDIA GTX 1650 4 GB; CUDA toolkit not installed)
   - Windows App SDK `2.7.2` / BuildTools `10.0.26100.4654` **FOUND CACHED** in `~/.nuget/packages` (unpackaged WinUI 3 `win-x64` app builds offline!)
 
 ## Milestone 1: Architecture and Foundation — COMPLETE (`5e18d01`)
@@ -63,7 +63,7 @@
 - [x] `.NET 10` desktop modules `GPUmesh.Hardware`, `GPUmesh.Runtime`, `GPUmesh.Security` + `GPUmesh.Modules.Tests`
 - [x] Coordinator-side `llama.cpp` C++ `vocab_only` tokenization sidecar (`backend/gpumesh-server/native-tokenizer/`) + `TokenizerService` / `SidecarTokenizerService` + `JobOrchestrator` prompt tokenization, UTF-8 detokenization, & `stopSequences` enforcement (`TokenizerControlPlaneTest`)
 - [x] Desktop `GPUmesh.Agent` worker supervisor (`WorkerAgentSupervisor`) + `GPUmesh.App` MVVM ViewModels & WinUI 3 XAML shell (`MainWindow.xaml` / `#if GPUMESH_WINUI`) + `GPUmesh.App.Tests`
-- [ ] Spring Boot REST/WebSocket/gRPC server wiring & live Flyway/PostgreSQL run (profile `-Pspring-boot` pinned to Spring Boot `3.5.16` / gRPC `1.86.0` / Protobuf `4.37.0` + `V1__init_schema.sql` + `docker-compose.postgres.yml`; requires online `mvn` + `psql`/`docker`)
+- [x] Spring Boot REST/SSE + mTLS gRPC server wiring & live Flyway/PostgreSQL run (Target 4: profile `-Pspring-boot` pinned to Spring Boot `3.5.16` / gRPC `1.86.0` / Protobuf `4.37.0`, Flyway `V1__init_schema.sql` + `V2__v2_nodes_pipelines_sessions.sql`, JDBC repositories for nodes/certs/tokens/pipelines/stages/sessions/turns/token batches, `SpringBootPersistenceIntegrationTest` with restart recovery)
 - [x] WinUI 3 Windows App SDK native unpackaged build (`apps/desktop/GPUmesh.App.WinUI/`, `net10.0-windows10.0.19041.0`, `win-x64`, `Microsoft.WindowsAppSDK 2.7.2`, offline build 0 warnings/0 errors)
 
 ## Milestone 6: Physical Network Workers — CORE COMPLETE
@@ -79,12 +79,28 @@
 
 ## v2.1 Roadmap (`docs/architecture/ARCHITECTURE_v2.1.md`)
 - [x] **v2.1 Freeze Checklist (§22.1) — Baseline Verified (`docs/architecture/V2_FREEZE_REPORT.md`):** Reconciled v1.2→v2 `GPMS` header codec (`wire_protocol_v2.hpp` + `test_wire_v2.cpp`), verified pinned `llama.cpp` (`892a853fd8`) `llama_memory_seq_rm` / `n_seq_max` / `llama_batch_ext` (noting `llama.h:1122` output getters TODO), qualified Windows `AF_UNIX` UDS (`test_win_uds.cpp` on host), captured live baseline benchmarks (`TOKEN_ID` RTT p50 `42.8 us`, 64 KiB `1,940.57 MB/s`, `TensorBufferPool` `99.5%`), and documented §22.1 targets + remaining external gates (`protoc`, TLS benchmark, GPU `ms_per_layer_i`)
-- [ ] **v2-M1 — Control Plane, Daemon & Identity (Local Full-Stack Complete; Spring Boot/PostgreSQL Pending):** Unified Spring Boot + mTLS gRPC (`shared/protobuf/gpumesh_v2_control.proto` + `V2__v2_nodes_pipelines_sessions.sql` added), Cluster CA + token enrollment, C++20 `gpumesh-worker-daemon` + local IPC, token commit/lifecycle + PostgreSQL schema, Model Catalog API; local full-stack mTLS smoke harness (`full_stack_mtls_smoke.py`) + `run_v2_cluster.ps1/.sh` verified (CoordinatorMain + mTLS NodeControl + artifact mTLS + 4 enrolled daemons + multi-turn SSE replay + drain/rotate); Spring Boot/gRPC/PostgreSQL remain external gate
+- [x] **v2-M1 — Control Plane, Daemon & Identity (Complete Locally):** Unified Spring Boot `3.5.16` + mTLS gRPC `1.86.0` + Flyway PostgreSQL runtime (Target 4: generated `NodeEnrollment`/`NodeControl`/`LocalWorker` stubs, REST/SSE controllers, mTLS gRPC services wired to `NodeManager`/`PipelineLifecycleManager`/`TokenCommitManager`/`KvAdmissionController`/`GpuPlacementPlanner`/`ModelCatalogRegistry`/`JobOrchestrator`, JDBC repositories, restart persistence test), Cluster CA + token enrollment, C++20 `gpumesh-worker-daemon` + local IPC, token commit/lifecycle + PostgreSQL schema, Model Catalog API; local full-stack mTLS smoke harness (`full_stack_mtls_smoke.py`) + `run_v2_cluster.ps1/.sh` verified (CoordinatorMain + mTLS NodeControl + artifact mTLS + 4 enrolled daemons + multi-turn SSE replay + drain/rotate)
 - [ ] **v2-M2 — Secure Multi-PC (Core Complete; 2-PC LAN Pending):** mTLS Data & Artifact planes (legacy GPMA removed), `GPMS` v2 (`entry_count=1`), generation fencing, drain, cert rotation/revocation, link probing, firewall scripts (`configure_firewall.ps1/.sh`), loopback mTLS benchmark (`gpumesh_bench_mtls`: 1 MiB `611.72 MB/s`, ping pong p50 `60.10 us`); live 2+ PC Windows/Linux recovery validation requires second physical PC on LAN
 - [ ] **v2-M3 — GPU & Architectures (Local Core Complete; Live GPU Hardware Pending):** CUDA then Vulkan backends, partial offload (`GpuPlacementPlanner`, `LlamaCppBackend` offload), KV admission control (`KvAdmissionController` wired into `POST /api/v1/sessions` with oldest-first idle eviction/release lifecycle and `REJECTED_INSUFFICIENT_KV`), concrete dynamic CUDA/Vulkan device probing (`GPUMESH_ENABLE_CUDA` / `GPUMESH_ENABLE_VULKAN`), `ms_per_layer_i` timing helper, `ArchitectureRegistry` (`llama`, `mistral`, `qwen2`, `gemma2` stretch); live CUDA/Vulkan hardware execution & external Mistral/Qwen2 GGUF parity require a GPU and external GGUF models
 - [x] **v2-M4 — Continuous Batching & Desktop v2 (Complete):** `llama_batch_ext_get_embeddings` / `llama_batch_ext_get_logits` patch (`0002-gpumesh-m4-batch-outputs.patch`), `FIRST`-owned `BatchScheduler` (chunked prefill, decode priority, anti-starvation, credit flow control, generation fencing, preemption), `MockComputeBackend`/`LlamaCppBackend` multi-sequence `run_batch`, `WorkerNode` `GPMS` v2 `entry_count >= 1` batched ring, `PagedKvAllocator` + paged KV budget in `BatchScheduler`, Desktop v2 live topology/GPU cards/link probes + drain/resume + chat rename/delete + model metadata, and node-loss soak test (`test_paged_kv`, `test_batch_scheduler`, `test_continuous_batching`, `test_batch_node_loss_soak`, live Llama 3.2 1B batched parity)
 
 ## Latest Run Log
+### 2026-12-29 — Target 4 Complete, Target 5 Gate Check & Target 6 Final Re-Verification
+- **Target 4 — Spring Boot + mTLS gRPC + Flyway PostgreSQL (`src/spring-boot/`, `pom.xml`, `TokenCommitManager.restorePersistedHistory`)**:
+  - Added the `spring-boot` profile source roots (`src/spring-boot/java`, `src/spring-boot-test/java`) so the default zero-dependency JDK 25 build stays unchanged. Profile compiles with `-Xlint:all,-serial,-fallthrough -Werror` (generated protobuf code excluded for serial/fallthrough lints only; all handwritten code is warning-free), generates gRPC stubs from `shared/protobuf/gpumesh_v2_control.proto`, and runs `SpringBootPersistenceIntegrationTest` via Surefire.
+  - Wired `GpumeshSpringBootApplication` + `ControlPlaneConfiguration` to `JobOrchestrator`, `PipelineScheduler`, `TelemetryHub`, `ModelCatalogRegistry`, `KvAdmissionController`, `GpuPlacementPlanner`, `NodeManager`, `NodeEnrollmentService`, `PipelineLifecycleManager`, and `TokenCommitManager`.
+  - Added REST/SSE controllers (`SessionController`, `ClusterController`) for `POST/GET/DELETE /api/v1/sessions`, `POST /api/v1/sessions/{id}/messages` with `Idempotency-Key`, `GET /api/v1/sessions/{id}/stream` with `Last-Event-ID`, nodes/enrollment-tokens/models/cluster status/pipelines.
+  - Added mTLS gRPC services (`NodeEnrollmentGrpcService`, `NodeControlGrpcService`, `MtlsIdentityInterceptor`, `GrpcServerLifecycle`): server-auth TLS `NodeEnrollment` on `:9444` and mTLS `NodeControl` (`Control`, `Tokens`, `RenewCertificate`) on `:9443`.
+  - Added JDBC repositories for `nodes`, `node_state_transitions`, `node_certificates`, `enrollment_tokens`, `pipelines`, `pipeline_stages`, `sessions`, `session_turns`, and `session_token_batches`; `CoordinatorTokenPersistence` implements `TokenCommitManager` persisters and restores published token history from PostgreSQL on startup.
+  - `SpringBootPersistenceIntegrationTest` **1/1 PASS** against live PostgreSQL 17: Flyway V1/V2 applied; gRPC enroll + mTLS Register/Heartbeat + `RenewCertificate`; token batch + turn + finish reason persisted; `Idempotency-Key` duplicate returns same turn with no extra row; `Last-Event-ID: <session>:1` replays tokens 2..4; after Coordinator restart, SSE replay, idempotency dedup, and a new turn continuing at token index 5 all work from PostgreSQL.
+- **Target 5 prerequisite check (blocked, fallback 5B already complete)**: second physical LAN PC is not confirmed, external `Mistral`/`Qwen2` GGUF files are absent (`models/test-models` has only `Llama-3.2-1B-Instruct-Q4_K_M.gguf`), and no CUDA toolkit is installed (GTX 1650 GPU present with Vulkan runtime). Target 5 remains an external hardware/model gate.
+- **Target 6 — Clean 4-Stack Re-Verification (`v2.1-rc1` refresh)**:
+  - C++20 clean rebuild (`compute-engine/build` removed, `-DGPUMESH_ENABLE_LLAMA_CPP=ON`): **0 warnings**; CMake now copies matching MSYS2 runtime DLLs into `compute-engine/build` (fixes the `Entry Point Not Found` / `0xc0000139` error caused by Git for Windows' older `libstdc++-6.dll` earlier on `PATH`).
+  - Fast CTest: **25/25 PASSED** (`31.87s`); `gpumesh_test_win_uds` **PASS**; live `gpumesh_test_llama_cpp_live` (`177.51s`) + `gpumesh_test_llama_cpp_recovery` (`325.54s`) **2/2 PASSED** (`503.06s` total).
+  - Java 25 offline (`-Xlint:all -Werror`): clean compile, **16/16 suites, 100/100 tests PASSED**; Spring Boot profile `mvn -Pspring-boot test`: **1/1 PASS**.
+  - .NET 10 (`TreatWarningsAsErrors`): Contracts **19/19**, Modules **17/17**, App **21/21** (**57/57**); WinUI Release `win-x64`: **0 warnings, 0 errors**. Python: `validate_specs.py` **5/5**, `test_artifact_range_cache.py` **7/7**, `test_artifact_auth.py` **12/12**, `full_stack_mtls_smoke.py` **PASS**.
+  - Synced `README.md`, `docs/USER_MANUAL.md`, `PROGRESS.md`; local tag `v2.1-rc1` moved to the final commit.
+
 ### 2026-12-26 — Target 6: Final 4-Stack Verification, Documentation Sync & `v2.1-rc1` Readiness
 - **C++20 (`-Wall -Wextra -Wpedantic`, 0 warnings)**:
   - Full `cmake --build compute-engine/build -j 4` built all **28** targets cleanly.
