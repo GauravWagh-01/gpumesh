@@ -409,6 +409,31 @@ public:
         return false;
     }
 
+    [[nodiscard]] bool try_consume_null() noexcept {
+        skip_ws();
+        if (input_.substr(pos_, 4u) == "null") {
+            pos_ += 4u;
+            return true;
+        }
+        return false;
+    }
+
+    [[nodiscard]] bool parse_nullable_string(std::string& out, std::string& err_out) {
+        if (try_consume_null()) {
+            out.clear();
+            return true;
+        }
+        return parse_string(out, err_out);
+    }
+
+    [[nodiscard]] bool parse_nullable_u32(uint32_t& out, std::string& err_out) {
+        if (try_consume_null()) {
+            out = 0u;
+            return true;
+        }
+        return parse_u32(out, err_out);
+    }
+
     [[nodiscard]] bool parse_bool(bool& out, std::string& err_out) {
         skip_ws();
         if (input_.substr(pos_, 4u) == "true") {
@@ -509,8 +534,48 @@ public:
         return true;
     }
 
+    [[nodiscard]] bool parse_f32(float& out, std::string& err_out) {
+        double v = 0.0;
+        if (!parse_f64(v, err_out)) {
+            return false;
+        }
+        out = static_cast<float>(v);
+        return true;
+    }
+
+    [[nodiscard]] bool parse_i32_array(std::vector<int32_t>& out, std::string& err_out) {
+        out.clear();
+        if (try_consume_null()) {
+            return true;
+        }
+        if (!consume('[')) {
+            err_out = "expected '[' for JSON int32 array";
+            return false;
+        }
+        if (consume(']')) {
+            return true;
+        }
+        while (true) {
+            int32_t item = 0;
+            if (!parse_i32(item, err_out)) {
+                return false;
+            }
+            out.push_back(item);
+            if (consume(']')) {
+                return true;
+            }
+            if (!consume(',')) {
+                err_out = "expected ',' or ']' in JSON int32 array";
+                return false;
+            }
+        }
+    }
+
     [[nodiscard]] bool parse_string_array(std::vector<std::string>& out, std::string& err_out) {
         out.clear();
+        if (try_consume_null()) {
+            return true;
+        }
         if (!consume('[')) {
             err_out = "expected '[' for JSON string array";
             return false;
@@ -529,6 +594,63 @@ public:
             }
             if (!consume(',')) {
                 err_out = "expected ',' or ']' in JSON string array";
+                return false;
+            }
+        }
+    }
+
+    template <typename FieldHandler>
+    [[nodiscard]] bool parse_object_fields(FieldHandler&& on_field, std::string& err_out) {
+        if (!consume('{')) {
+            err_out = "expected '{' at start of JSON object";
+            return false;
+        }
+        if (consume('}')) {
+            return true;
+        }
+        while (true) {
+            std::string key;
+            if (!parse_string(key, err_out)) {
+                return false;
+            }
+            if (!consume(':')) {
+                err_out = "expected ':' after key '" + key + "'";
+                return false;
+            }
+            if (!on_field(key, *this, err_out)) {
+                return false;
+            }
+            if (consume('}')) {
+                return true;
+            }
+            if (!consume(',')) {
+                err_out = "expected ',' or '}' in JSON object";
+                return false;
+            }
+        }
+    }
+
+    template <typename ElementHandler>
+    [[nodiscard]] bool parse_array_of_objects(ElementHandler&& on_elem, std::string& err_out) {
+        if (try_consume_null()) {
+            return true;
+        }
+        if (!consume('[')) {
+            err_out = "expected '[' for JSON object array";
+            return false;
+        }
+        if (consume(']')) {
+            return true;
+        }
+        while (true) {
+            if (!on_elem(*this, err_out)) {
+                return false;
+            }
+            if (consume(']')) {
+                return true;
+            }
+            if (!consume(',')) {
+                err_out = "expected ',' or ']' in JSON object array";
                 return false;
             }
         }
@@ -614,31 +736,8 @@ template <typename FieldHandler>
     std::string& err_out) {
     err_out.clear();
     JsonReader reader(json);
-    if (!reader.consume('{')) {
-        err_out = "expected '{' at start of JSON object";
+    if (!reader.parse_object_fields(on_field, err_out)) {
         return false;
-    }
-    if (!reader.consume('}')) {
-        while (true) {
-            std::string key;
-            if (!reader.parse_string(key, err_out)) {
-                return false;
-            }
-            if (!reader.consume(':')) {
-                err_out = "expected ':' after key '" + key + "'";
-                return false;
-            }
-            if (!on_field(key, reader, err_out)) {
-                return false;
-            }
-            if (reader.consume('}')) {
-                break;
-            }
-            if (!reader.consume(',')) {
-                err_out = "expected ',' or '}' in JSON object";
-                return false;
-            }
-        }
     }
     reader.skip_ws();
     if (!reader.at_end()) {
@@ -949,6 +1048,9 @@ std::string build_register_json(const ControlRegisterMessage& msg) {
         append_json_escaped(esc, msg.data_advertise_host);
         ss << esc;
     }
+    if (msg.data_port > 0u) {
+        ss << ",\"dataPort\":" << msg.data_port;
+    }
     ss << ",\"timestampUnixMs\":" << msg.timestamp_unix_ms << '}';
     return ss.str();
 }
@@ -1050,6 +1152,7 @@ std::string build_command_result_json(const ControlCommandResultMessage& msg) {
     ss << "{\"type\":\"CommandResult\",\"nodeId\":" << nid
        << ",\"commandId\":" << cid
        << ",\"pipelineId\":" << pid
+       << ",\"generation\":" << msg.pipeline_generation_id
        << ",\"pipelineGenerationId\":" << msg.pipeline_generation_id
        << ",\"status\":" << st
        << ",\"progressPct\":" << msg.progress_pct
@@ -1057,7 +1160,29 @@ std::string build_command_result_json(const ControlCommandResultMessage& msg) {
        << ",\"errorCode\":" << ec
        << ",\"errorMessage\":" << em
        << ",\"retryable\":" << (msg.retryable ? "true" : "false")
-       << ",\"timestampUnixMs\":" << msg.timestamp_unix_ms << '}';
+       << ",\"timestampUnixMs\":" << msg.timestamp_unix_ms;
+    if (!msg.command_type.empty()) {
+        std::string ct;
+        append_json_escaped(ct, msg.command_type);
+        ss << ",\"commandType\":" << ct;
+    }
+    if (msg.has_stage_index) {
+        ss << ",\"stageIndex\":" << msg.stage_index;
+    }
+    if (!msg.session_id.empty()) {
+        std::string sid;
+        append_json_escaped(sid, msg.session_id);
+        ss << ",\"sessionId\":" << sid;
+    }
+    if (!msg.phase.empty()) {
+        std::string ph;
+        append_json_escaped(ph, msg.phase);
+        ss << ",\"phase\":" << ph;
+    }
+    if (msg.has_sequence_id) {
+        ss << ",\"sequenceId\":" << msg.sequence_id;
+    }
+    ss << '}';
     return ss.str();
 }
 
@@ -1099,6 +1224,18 @@ bool parse_register_json(
             if (key == "vramTotalBytes") return r.parse_u64(parsed.vram_total_bytes, e);
             if (key == "maxConcurrentSessions") return r.parse_u32(parsed.max_concurrent_sessions, e);
             if (key == "dataAdvertiseHost") return r.parse_string(parsed.data_advertise_host, e);
+            if (key == "dataPort") {
+                uint32_t port = 0u;
+                if (!r.parse_u32(port, e)) {
+                    return false;
+                }
+                if (port > 65535u) {
+                    e = "dataPort out of uint16 range";
+                    return false;
+                }
+                parsed.data_port = static_cast<uint16_t>(port);
+                return true;
+            }
             if (key == "timestampUnixMs") return r.parse_u64(parsed.timestamp_unix_ms, e);
             return r.skip_value(e);
         },
@@ -1229,19 +1366,42 @@ bool parse_command_result_json(
     std::string& err_out) {
     ControlCommandResultMessage parsed{};
     std::string type;
+    bool has_pipeline_gen = false;
     const bool ok = parse_json_object(
         json,
         [&](const std::string& key, JsonReader& r, std::string& e) -> bool {
             if (key == "type") return r.parse_string(type, e);
-            if (key == "nodeId") return r.parse_string(parsed.node_id, e);
-            if (key == "commandId") return r.parse_string(parsed.command_id, e);
-            if (key == "pipelineId") return r.parse_string(parsed.pipeline_id, e);
-            if (key == "pipelineGenerationId") return r.parse_u64(parsed.pipeline_generation_id, e);
-            if (key == "status") return r.parse_string(parsed.status, e);
+            if (key == "nodeId") return r.parse_nullable_string(parsed.node_id, e);
+            if (key == "commandId") return r.parse_nullable_string(parsed.command_id, e);
+            if (key == "commandType") return r.parse_nullable_string(parsed.command_type, e);
+            if (key == "pipelineId") return r.parse_nullable_string(parsed.pipeline_id, e);
+            if (key == "pipelineGenerationId") {
+                has_pipeline_gen = true;
+                return r.parse_u64(parsed.pipeline_generation_id, e);
+            }
+            if (key == "generation") {
+                uint64_t gen = 0u;
+                if (!r.parse_u64(gen, e)) return false;
+                if (!has_pipeline_gen) {
+                    parsed.pipeline_generation_id = gen;
+                }
+                return true;
+            }
+            if (key == "stageIndex") {
+                parsed.has_stage_index = true;
+                return r.parse_u32(parsed.stage_index, e);
+            }
+            if (key == "sessionId") return r.parse_nullable_string(parsed.session_id, e);
+            if (key == "phase") return r.parse_nullable_string(parsed.phase, e);
+            if (key == "sequenceId") {
+                parsed.has_sequence_id = true;
+                return r.parse_u64(parsed.sequence_id, e);
+            }
+            if (key == "status") return r.parse_nullable_string(parsed.status, e);
             if (key == "progressPct") return r.parse_u32(parsed.progress_pct, e);
             if (key == "nPast") return r.parse_u32(parsed.n_past, e);
-            if (key == "errorCode") return r.parse_string(parsed.error_code, e);
-            if (key == "errorMessage") return r.parse_string(parsed.error_message, e);
+            if (key == "errorCode") return r.parse_nullable_string(parsed.error_code, e);
+            if (key == "errorMessage") return r.parse_nullable_string(parsed.error_message, e);
             if (key == "retryable") return r.parse_bool(parsed.retryable, e);
             if (key == "timestampUnixMs") return r.parse_u64(parsed.timestamp_unix_ms, e);
             return r.skip_value(e);
@@ -1284,6 +1444,468 @@ bool parse_leaving_json(
     }
     out = std::move(parsed);
     return true;
+}
+
+bool parse_registered_json(
+    std::string_view json,
+    ControlRegisteredMessage& out,
+    std::string& err_out) {
+    ControlRegisteredMessage parsed{};
+    std::string type;
+    const bool ok = parse_json_object(
+        json,
+        [&](const std::string& key, JsonReader& r, std::string& e) -> bool {
+            if (key == "type") return r.parse_string(type, e);
+            if (key == "nodeId") return r.parse_nullable_string(parsed.node_id, e);
+            if (key == "heartbeatMs") return r.parse_u32(parsed.heartbeat_ms, e);
+            if (key == "leaseMs") return r.parse_u32(parsed.lease_ms, e);
+            return r.skip_value(e);
+        },
+        err_out);
+    if (!ok) {
+        return false;
+    }
+    if (!type.empty() && type != "Registered") {
+        err_out = "unexpected message type for Registered: " + type;
+        return false;
+    }
+    out = std::move(parsed);
+    return true;
+}
+
+bool parse_assign_pipeline_json(
+    std::string_view json,
+    ControlAssignPipelineMessage& out,
+    std::string& err_out) {
+    ControlAssignPipelineMessage parsed{};
+    std::string type;
+    bool has_gen = false;
+    const bool ok = parse_json_object(
+        json,
+        [&](const std::string& key, JsonReader& r, std::string& e) -> bool {
+            if (key == "type") return r.parse_string(type, e);
+            if (key == "commandId") return r.parse_nullable_string(parsed.command_id, e);
+            if (key == "pipelineId") return r.parse_nullable_string(parsed.pipeline_id, e);
+            if (key == "generation") {
+                has_gen = true;
+                return r.parse_u64(parsed.generation, e);
+            }
+            if (key == "pipelineGenerationId") {
+                uint64_t gen = 0u;
+                if (!r.parse_u64(gen, e)) return false;
+                if (!has_gen) {
+                    parsed.generation = gen;
+                }
+                return true;
+            }
+            if (key == "modelId") return r.parse_nullable_string(parsed.model_id, e);
+            if (key == "modelVersion") return r.parse_nullable_string(parsed.model_version, e);
+            if (key == "securityMode") return r.parse_nullable_string(parsed.security_mode, e);
+            if (key == "stages") {
+                parsed.stages.clear();
+                return r.parse_array_of_objects(
+                    [&](JsonReader& sr, std::string& se) -> bool {
+                        ControlAssignPipelineStage st{};
+                        if (!sr.parse_object_fields(
+                                [&](const std::string& skey, JsonReader& fr, std::string& fe) -> bool {
+                                    if (skey == "nodeId") return fr.parse_nullable_string(st.node_id, fe);
+                                    if (skey == "workerId") return fr.parse_nullable_string(st.worker_id, fe);
+                                    if (skey == "role") return fr.parse_nullable_string(st.role, fe);
+                                    if (skey == "stageIndex") return fr.parse_u32(st.stage_index, fe);
+                                    if (skey == "startLayer") return fr.parse_u32(st.start_layer, fe);
+                                    if (skey == "endLayer") return fr.parse_u32(st.end_layer, fe);
+                                    if (skey == "backend") return fr.parse_nullable_string(st.backend, fe);
+                                    if (skey == "gpuLayers") return fr.parse_u32(st.gpu_layers, fe);
+                                    if (skey == "dataHost") return fr.parse_nullable_string(st.data_host, fe);
+                                    if (skey == "dataPort") return fr.parse_nullable_u32(st.data_port, fe);
+                                    return fr.skip_value(fe);
+                                },
+                                se)) {
+                            return false;
+                        }
+                        parsed.stages.push_back(std::move(st));
+                        return true;
+                    },
+                    e);
+            }
+            return r.skip_value(e);
+        },
+        err_out);
+    if (!ok) {
+        return false;
+    }
+    if (!type.empty() && type != "AssignPipeline") {
+        err_out = "unexpected message type for AssignPipeline: " + type;
+        return false;
+    }
+    out = std::move(parsed);
+    return true;
+}
+
+bool parse_allocate_session_json(
+    std::string_view json,
+    ControlAllocateSessionMessage& out,
+    std::string& err_out) {
+    ControlAllocateSessionMessage parsed{};
+    std::string type;
+    bool has_gen = false;
+    const bool ok = parse_json_object(
+        json,
+        [&](const std::string& key, JsonReader& r, std::string& e) -> bool {
+            if (key == "type") return r.parse_string(type, e);
+            if (key == "commandId") return r.parse_nullable_string(parsed.command_id, e);
+            if (key == "sessionId") return r.parse_nullable_string(parsed.session_id, e);
+            if (key == "sequenceId") return r.parse_u64(parsed.sequence_id, e);
+            if (key == "pipelineId") return r.parse_nullable_string(parsed.pipeline_id, e);
+            if (key == "generation") {
+                has_gen = true;
+                return r.parse_u64(parsed.generation, e);
+            }
+            if (key == "pipelineGenerationId") {
+                uint64_t gen = 0u;
+                if (!r.parse_u64(gen, e)) return false;
+                if (!has_gen) {
+                    parsed.generation = gen;
+                }
+                return true;
+            }
+            if (key == "nCtx") return r.parse_u32(parsed.n_ctx, e);
+            if (key == "phase") return r.parse_nullable_string(parsed.phase, e);
+            if (key == "kvCacheDataType") {
+                if (!r.parse_nullable_string(parsed.kv_cache_data_type, e)) return false;
+                if (parsed.kv_cache_data_type.empty()) {
+                    parsed.kv_cache_data_type = "FP16";
+                }
+                return true;
+            }
+            return r.skip_value(e);
+        },
+        err_out);
+    if (!ok) {
+        return false;
+    }
+    if (!type.empty() && type != "AllocateSession") {
+        err_out = "unexpected message type for AllocateSession: " + type;
+        return false;
+    }
+    out = std::move(parsed);
+    return true;
+}
+
+bool parse_submit_turn_json(
+    std::string_view json,
+    ControlSubmitTurnMessage& out,
+    std::string& err_out) {
+    ControlSubmitTurnMessage parsed{};
+    std::string type;
+    bool has_gen = false;
+    const bool ok = parse_json_object(
+        json,
+        [&](const std::string& key, JsonReader& r, std::string& e) -> bool {
+            if (key == "type") return r.parse_string(type, e);
+            if (key == "commandId") return r.parse_nullable_string(parsed.command_id, e);
+            if (key == "sessionId") return r.parse_nullable_string(parsed.session_id, e);
+            if (key == "turnId") return r.parse_nullable_string(parsed.turn_id, e);
+            if (key == "pipelineId") return r.parse_nullable_string(parsed.pipeline_id, e);
+            if (key == "generation") {
+                has_gen = true;
+                return r.parse_u64(parsed.generation, e);
+            }
+            if (key == "pipelineGenerationId") {
+                uint64_t gen = 0u;
+                if (!r.parse_u64(gen, e)) return false;
+                if (!has_gen) {
+                    parsed.generation = gen;
+                }
+                return true;
+            }
+            if (key == "inputTokenIds") return r.parse_i32_array(parsed.input_token_ids, e);
+            if (key == "startSequencePos") return r.parse_u32(parsed.start_sequence_pos, e);
+            if (key == "firstTokenIndex") return r.parse_u32(parsed.first_token_index, e);
+            if (key == "samplingConfig") {
+                if (r.try_consume_null()) {
+                    return true;
+                }
+                return r.parse_object_fields(
+                    [&](const std::string& skey, JsonReader& sr, std::string& se) -> bool {
+                        if (skey == "temperature") return sr.parse_f32(parsed.sampling_config.temperature, se);
+                        if (skey == "topP") return sr.parse_f32(parsed.sampling_config.top_p, se);
+                        if (skey == "topK") return sr.parse_i32(parsed.sampling_config.top_k, se);
+                        if (skey == "minP") return sr.parse_f32(parsed.sampling_config.min_p, se);
+                        if (skey == "repeatPenalty") return sr.parse_f32(parsed.sampling_config.repeat_penalty, se);
+                        if (skey == "repeatLastN") return sr.parse_i32(parsed.sampling_config.repeat_last_n, se);
+                        if (skey == "seed") return sr.parse_u64(parsed.sampling_config.seed, se);
+                        if (skey == "greedy") return sr.parse_bool(parsed.sampling_config.greedy, se);
+                        return sr.skip_value(se);
+                    },
+                    e);
+            }
+            if (key == "stopConfig") {
+                if (r.try_consume_null()) {
+                    return true;
+                }
+                return r.parse_object_fields(
+                    [&](const std::string& skey, JsonReader& sr, std::string& se) -> bool {
+                        if (skey == "eosTokenIds") return sr.parse_i32_array(parsed.stop_config.eos_token_ids, se);
+                        if (skey == "maxTokens") return sr.parse_i32(parsed.stop_config.max_tokens, se);
+                        if (skey == "stopSequences") return sr.parse_string_array(parsed.stop_config.stop_sequences, se);
+                        return sr.skip_value(se);
+                    },
+                    e);
+            }
+            return r.skip_value(e);
+        },
+        err_out);
+    if (!ok) {
+        return false;
+    }
+    if (!type.empty() && type != "SubmitTurn") {
+        err_out = "unexpected message type for SubmitTurn: " + type;
+        return false;
+    }
+    out = std::move(parsed);
+    return true;
+}
+
+bool parse_cancel_session_json(
+    std::string_view json,
+    ControlCancelSessionMessage& out,
+    std::string& err_out) {
+    ControlCancelSessionMessage parsed{};
+    std::string type;
+    bool has_gen = false;
+    const bool ok = parse_json_object(
+        json,
+        [&](const std::string& key, JsonReader& r, std::string& e) -> bool {
+            if (key == "type") return r.parse_string(type, e);
+            if (key == "commandId") return r.parse_nullable_string(parsed.command_id, e);
+            if (key == "sessionId") return r.parse_nullable_string(parsed.session_id, e);
+            if (key == "turnId") return r.parse_nullable_string(parsed.turn_id, e);
+            if (key == "generation") {
+                has_gen = true;
+                return r.parse_u64(parsed.generation, e);
+            }
+            if (key == "pipelineGenerationId") {
+                uint64_t gen = 0u;
+                if (!r.parse_u64(gen, e)) return false;
+                if (!has_gen) {
+                    parsed.generation = gen;
+                }
+                return true;
+            }
+            if (key == "reason") return r.parse_nullable_string(parsed.reason, e);
+            if (key == "detail") return r.parse_nullable_string(parsed.detail, e);
+            return r.skip_value(e);
+        },
+        err_out);
+    if (!ok) {
+        return false;
+    }
+    if (!type.empty() && type != "CancelSession") {
+        err_out = "unexpected message type for CancelSession: " + type;
+        return false;
+    }
+    out = std::move(parsed);
+    return true;
+}
+
+bool parse_evict_session_json(
+    std::string_view json,
+    ControlEvictSessionMessage& out,
+    std::string& err_out) {
+    ControlEvictSessionMessage parsed{};
+    std::string type;
+    bool has_gen = false;
+    const bool ok = parse_json_object(
+        json,
+        [&](const std::string& key, JsonReader& r, std::string& e) -> bool {
+            if (key == "type") return r.parse_string(type, e);
+            if (key == "commandId") return r.parse_nullable_string(parsed.command_id, e);
+            if (key == "sessionId") return r.parse_nullable_string(parsed.session_id, e);
+            if (key == "generation") {
+                has_gen = true;
+                return r.parse_u64(parsed.generation, e);
+            }
+            if (key == "pipelineGenerationId") {
+                uint64_t gen = 0u;
+                if (!r.parse_u64(gen, e)) return false;
+                if (!has_gen) {
+                    parsed.generation = gen;
+                }
+                return true;
+            }
+            if (key == "reason") return r.parse_nullable_string(parsed.reason, e);
+            return r.skip_value(e);
+        },
+        err_out);
+    if (!ok) {
+        return false;
+    }
+    if (!type.empty() && type != "EvictSession") {
+        err_out = "unexpected message type for EvictSession: " + type;
+        return false;
+    }
+    out = std::move(parsed);
+    return true;
+}
+
+bool parse_drain_json(
+    std::string_view json,
+    ControlDrainMessage& out,
+    std::string& err_out) {
+    ControlDrainMessage parsed{};
+    std::string type;
+    const bool ok = parse_json_object(
+        json,
+        [&](const std::string& key, JsonReader& r, std::string& e) -> bool {
+            if (key == "type") return r.parse_string(type, e);
+            if (key == "commandId") return r.parse_nullable_string(parsed.command_id, e);
+            if (key == "deadlineMs") return r.parse_u64(parsed.deadline_ms, e);
+            if (key == "force") return r.parse_bool(parsed.force, e);
+            if (key == "reason") return r.parse_nullable_string(parsed.reason, e);
+            return r.skip_value(e);
+        },
+        err_out);
+    if (!ok) {
+        return false;
+    }
+    if (!type.empty() && type != "Drain") {
+        err_out = "unexpected message type for Drain: " + type;
+        return false;
+    }
+    out = std::move(parsed);
+    return true;
+}
+
+bool parse_revocation_list_json(
+    std::string_view json,
+    ControlRevocationListMessage& out,
+    std::string& err_out) {
+    ControlRevocationListMessage parsed{};
+    std::string type;
+    const bool ok = parse_json_object(
+        json,
+        [&](const std::string& key, JsonReader& r, std::string& e) -> bool {
+            if (key == "type") return r.parse_string(type, e);
+            if (key == "revokedSerials") return r.parse_string_array(parsed.revoked_serials, e);
+            if (key == "revokedNodeIds") return r.parse_string_array(parsed.revoked_node_ids, e);
+            return r.skip_value(e);
+        },
+        err_out);
+    if (!ok) {
+        return false;
+    }
+    if (!type.empty() && type != "RevocationList") {
+        err_out = "unexpected message type for RevocationList: " + type;
+        return false;
+    }
+    out = std::move(parsed);
+    return true;
+}
+
+bool parse_token_ack_json(
+    std::string_view json,
+    ControlTokenAckMessage& out,
+    std::string& err_out) {
+    ControlTokenAckMessage parsed{};
+    std::string type;
+    bool has_gen = false;
+    const bool ok = parse_json_object(
+        json,
+        [&](const std::string& key, JsonReader& r, std::string& e) -> bool {
+            if (key == "type") return r.parse_string(type, e);
+            if (key == "sessionId") return r.parse_nullable_string(parsed.session_id, e);
+            if (key == "generation") {
+                has_gen = true;
+                return r.parse_u64(parsed.generation, e);
+            }
+            if (key == "pipelineGenerationId") {
+                uint64_t gen = 0u;
+                if (!r.parse_u64(gen, e)) return false;
+                if (!has_gen) {
+                    parsed.generation = gen;
+                }
+                return true;
+            }
+            if (key == "committedThroughIndex") return r.parse_u32(parsed.committed_through_index, e);
+            return r.skip_value(e);
+        },
+        err_out);
+    if (!ok) {
+        return false;
+    }
+    if (!type.empty() && type != "TokenAck") {
+        err_out = "unexpected message type for TokenAck: " + type;
+        return false;
+    }
+    out = std::move(parsed);
+    return true;
+}
+
+bool parse_coordinator_command_json(
+    std::string_view json,
+    CoordinatorCommandPayload& out,
+    std::string& err_out) {
+    std::string msg_type;
+    if (!parse_control_message_type(json, msg_type, err_out)) {
+        return false;
+    }
+    if (msg_type == "Registered") {
+        ControlRegisteredMessage msg{};
+        if (!parse_registered_json(json, msg, err_out)) return false;
+        out = std::move(msg);
+        return true;
+    }
+    if (msg_type == "AssignPipeline") {
+        ControlAssignPipelineMessage msg{};
+        if (!parse_assign_pipeline_json(json, msg, err_out)) return false;
+        out = std::move(msg);
+        return true;
+    }
+    if (msg_type == "AllocateSession") {
+        ControlAllocateSessionMessage msg{};
+        if (!parse_allocate_session_json(json, msg, err_out)) return false;
+        out = std::move(msg);
+        return true;
+    }
+    if (msg_type == "SubmitTurn") {
+        ControlSubmitTurnMessage msg{};
+        if (!parse_submit_turn_json(json, msg, err_out)) return false;
+        out = std::move(msg);
+        return true;
+    }
+    if (msg_type == "CancelSession") {
+        ControlCancelSessionMessage msg{};
+        if (!parse_cancel_session_json(json, msg, err_out)) return false;
+        out = std::move(msg);
+        return true;
+    }
+    if (msg_type == "EvictSession") {
+        ControlEvictSessionMessage msg{};
+        if (!parse_evict_session_json(json, msg, err_out)) return false;
+        out = std::move(msg);
+        return true;
+    }
+    if (msg_type == "Drain") {
+        ControlDrainMessage msg{};
+        if (!parse_drain_json(json, msg, err_out)) return false;
+        out = std::move(msg);
+        return true;
+    }
+    if (msg_type == "RevocationList") {
+        ControlRevocationListMessage msg{};
+        if (!parse_revocation_list_json(json, msg, err_out)) return false;
+        out = std::move(msg);
+        return true;
+    }
+    if (msg_type == "TokenAck") {
+        ControlTokenAckMessage msg{};
+        if (!parse_token_ack_json(json, msg, err_out)) return false;
+        out = std::move(msg);
+        return true;
+    }
+    err_out = "unsupported coordinator command type: " + msg_type;
+    return false;
 }
 
 DaemonControlClient::~DaemonControlClient() {

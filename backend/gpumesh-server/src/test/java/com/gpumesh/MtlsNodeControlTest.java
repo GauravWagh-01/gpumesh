@@ -11,6 +11,7 @@ import com.gpumesh.control.NodeManager.NodeState;
 import com.gpumesh.control.NodeManager.NodeView;
 import com.gpumesh.control.NodeManager.ProtocolVersions;
 import com.gpumesh.control.PipelineLifecycleManager;
+import com.gpumesh.control.RemoteDaemonDispatcher;
 import com.gpumesh.control.PipelineLifecycleManager.AllocatePhase;
 import com.gpumesh.control.PipelineLifecycleManager.PipelineRecord;
 import com.gpumesh.control.PipelineLifecycleManager.PipelineState;
@@ -33,6 +34,7 @@ import com.gpumesh.security.NodeEnrollmentService;
 import com.gpumesh.security.NodeEnrollmentService.EnrollResult;
 import com.gpumesh.security.NodeEnrollmentService.JoinCode;
 import com.gpumesh.telemetry.TelemetryHub;
+import com.gpumesh.tokenizer.ByteTokenizerService;
 
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocket;
@@ -89,6 +91,10 @@ public final class MtlsNodeControlTest {
                 MtlsNodeControlTest::testRevokeNodeAndBroadcastFailsPipelinesAndDisconnects);
         run("8. ProbePeer push and inbound ProbeResult records LinkProbeMetric with authenticated sourceNodeId",
                 MtlsNodeControlTest::testSendProbePeerAndInboundProbeResult);
+        run("9. SUBMIT_TURN CommandResult does not falsely trigger markStageActivated and data endpoints propagate in AssignPipeline",
+                MtlsNodeControlTest::testSubmitTurnCommandResultAndDataEndpoints);
+        run("10. RemoteDaemonDispatcher end-to-end: AssignPipeline -> PREPARE -> COMMIT -> SubmitTurn -> TokenEvent -> COMPLETED",
+                MtlsNodeControlTest::testRemoteDaemonDispatcherEndToEndAndCancel);
 
         System.out.println("=== Summary: " + passed + " passed, " + failed + " failed ===");
         if (failed > 0) {
@@ -804,6 +810,319 @@ public final class MtlsNodeControlTest {
                 assertEquals(2.35, recorded.rttMs(), "rttMs matches");
                 assertEquals(9800.0, recorded.bandwidthMbps(), "bandwidthMbps matches");
                 assertEquals(0.05, recorded.packetLossPct(), "packetLossPct matches");
+            }
+        }
+    }
+
+    private static void sendRegisterFrameWithDataEndpoint(
+            SSLSocket socket,
+            String nodeName,
+            String platform,
+            String dataAdvertiseHost,
+            int dataPort,
+            long vramTotalBytes,
+            long vramAvailableBytes
+    ) throws IOException {
+        String registerJson = "{"
+                + "\"type\":\"Register\","
+                + "\"nodeName\":\"" + nodeName + "\","
+                + "\"platform\":\"" + platform + "\","
+                + "\"dataAdvertiseHost\":\"" + dataAdvertiseHost + "\","
+                + "\"dataPort\":" + dataPort + ","
+                + "\"capabilities\":{"
+                + "\"os\":\"linux\","
+                + "\"arch\":\"x86_64\","
+                + "\"cpuCores\":16,"
+                + "\"ramTotalBytes\":34359738368,"
+                + "\"ramAvailableBytes\":25769803776,"
+                + "\"gpuName\":\"RTX 4090\","
+                + "\"gpuVendor\":\"NVIDIA\","
+                + "\"computeBackend\":\"cuda\","
+                + "\"vramTotalBytes\":" + vramTotalBytes + ","
+                + "\"vramAvailableBytes\":" + vramAvailableBytes + ","
+                + "\"networkBandwidthBps\":10000000000,"
+                + "\"diskCacheTotalBytes\":107374182400,"
+                + "\"diskCacheAvailableBytes\":85899345920,"
+                + "\"supportedDataTypes\":[\"FP16\",\"BF16\"],"
+                + "\"maxConcurrentSessions\":8"
+                + "},"
+                + "\"protocolVersions\":{"
+                + "\"daemonVersion\":\"2.1.0\","
+                + "\"engineVersion\":\"2.1.0\","
+                + "\"llamaCppCommit\":\"abc1234\","
+                + "\"ipcVersion\":1,"
+                + "\"controlVersion\":2,"
+                + "\"gpmsVersion\":1"
+                + "}"
+                + "}";
+        writeFrame(socket.getOutputStream(), registerJson);
+    }
+
+    private static void testSubmitTurnCommandResultAndDataEndpoints() throws Exception {
+        ClusterCertificateAuthority ca = ClusterCertificateAuthority.createSelfSigned("gpumesh-test-ca");
+        NodeEnrollmentService enrollment = new NodeEnrollmentService(ca, CLUSTER_ID, "127.0.0.1:9444");
+        NodeManager nodeManager = new NodeManager();
+        PipelineLifecycleManager lifecycle = new PipelineLifecycleManager();
+
+        try (MtlsNodeControlServer server = new MtlsNodeControlServer(
+                "127.0.0.1", 0, ca, enrollment, nodeManager, lifecycle, null, null, CLUSTER_ID)) {
+            server.start();
+            EnrolledClient node = enrollNode(ca, enrollment, "submit-turn-node", "linux-x86_64");
+
+            try (SSLSocket socket = connectMtls(node, server.boundPort())) {
+                sendRegisterFrameWithDataEndpoint(
+                        socket, "submit-turn-node", "linux-x86_64", "10.20.30.40", 5101, 24L * GIB, 20L * GIB);
+                assertContains(readFrame(socket.getInputStream()), "\"type\":\"Registered\"", "Registered");
+
+                MtlsNodeControlServer.PeerEndpoint ep = server.getNodeDataEndpoint(node.nodeId()).orElseThrow();
+                assertEquals("10.20.30.40", ep.host(), "dataHost recorded");
+                assertEquals(5101, ep.port(), "dataPort recorded");
+
+                List<StageSpec> stages = List.of(
+                        new StageSpec(node.nodeId(), "w-0", StageRole.SINGLE, 0, 0, 15, "cuda", 16));
+                lifecycle.createPipeline("pipe-loading-only", "llama-3-8b", "1.0.0", stages);
+                PipelineRecord loading = lifecycle.beginLoading("pipe-loading-only", "cmd-load-only");
+
+                assertTrue(server.sendAssignPipeline(node.nodeId(), "cmd-load-only", loading),
+                        "AssignPipeline sent");
+                String assignFrame = readFrame(socket.getInputStream());
+                assertContains(assignFrame, "\"dataHost\":\"10.20.30.40\"", "AssignPipeline includes dataHost");
+                assertContains(assignFrame, "\"dataPort\":5101", "AssignPipeline includes dataPort");
+
+                // A SUBMIT_TURN CommandResult referencing the LOADING pipeline must NOT trigger markStageActivated!
+                var waiter = server.expectCommandResult(node.nodeId(), "cmd-turn-1");
+                writeFrame(socket.getOutputStream(), "{"
+                        + "\"type\":\"CommandResult\","
+                        + "\"commandId\":\"cmd-turn-1\","
+                        + "\"commandType\":\"SUBMIT_TURN\","
+                        + "\"pipelineId\":\"pipe-loading-only\","
+                        + "\"generation\":1,"
+                        + "\"stageIndex\":0,"
+                        + "\"sessionId\":\"sess-x\","
+                        + "\"success\":true"
+                        + "}");
+                MtlsNodeControlServer.CommandResultEvent res = waiter.get(3, TimeUnit.SECONDS);
+                assertTrue(res.success(), "SUBMIT_TURN waiter completed");
+                assertEquals("SUBMIT_TURN", res.commandType(), "commandType preserved");
+                assertEquals(PipelineState.LOADING,
+                        lifecycle.getPipeline("pipe-loading-only").orElseThrow().state(),
+                        "SUBMIT_TURN CommandResult must not falsely mark pipeline ACTIVE");
+            }
+        }
+    }
+
+    private static void testRemoteDaemonDispatcherEndToEndAndCancel() throws Exception {
+        ClusterCertificateAuthority ca = ClusterCertificateAuthority.createSelfSigned("gpumesh-test-ca");
+        NodeEnrollmentService enrollment = new NodeEnrollmentService(ca, CLUSTER_ID, "127.0.0.1:9444");
+        NodeManager nodeManager = new NodeManager();
+        PipelineLifecycleManager lifecycle = new PipelineLifecycleManager();
+        TokenCommitManager tokenCommit = new TokenCommitManager((_, _) -> {}, (_, _, _, _, _) -> {});
+        JobOrchestrator orchestrator = new JobOrchestrator(
+                new PipelineScheduler(), new TelemetryHub(), new ByteTokenizerService());
+
+        try (MtlsNodeControlServer server = new MtlsNodeControlServer(
+                "127.0.0.1", 0, ca, enrollment, nodeManager, lifecycle, tokenCommit, orchestrator, CLUSTER_ID);
+             RemoteDaemonDispatcher dispatcher = new RemoteDaemonDispatcher(
+                     orchestrator, server, nodeManager, lifecycle, tokenCommit, Duration.ofSeconds(5))) {
+            server.start();
+            orchestrator.setDispatcher(dispatcher);
+            int port = server.boundPort();
+
+            EnrolledClient nodeA = enrollNode(ca, enrollment, "remote-node-a", "linux-x86_64");
+            EnrolledClient nodeB = enrollNode(ca, enrollment, "remote-node-b", "linux-x86_64");
+
+            try (SSLSocket sockA = connectMtls(nodeA, port);
+                 SSLSocket sockB = connectMtls(nodeB, port)) {
+                // 3 GiB VRAM each for a ~4.375 GiB model -> scheduler splits across both nodes (FIRST + LAST)
+                sendRegisterFrameWithDataEndpoint(
+                        sockA, "remote-node-a", "linux-x86_64", "10.0.1.10", 5201, 3L * GIB, 3L * GIB);
+                sendRegisterFrameWithDataEndpoint(
+                        sockB, "remote-node-b", "linux-x86_64", "10.0.1.11", 5202, 3L * GIB, 3L * GIB);
+                assertContains(readFrame(sockA.getInputStream()), "\"type\":\"Registered\"", "nodeA Registered");
+                assertContains(readFrame(sockB.getInputStream()), "\"type\":\"Registered\"", "nodeB Registered");
+
+                int synced = dispatcher.syncConnectedNodes();
+                assertEquals(2, synced, "2 connected AVAILABLE nodes synced");
+
+                JobSubmissionResult sub = orchestrator.submitJob(
+                        "llama-3-8b",
+                        "Hi",
+                        16,
+                        4L * GIB,
+                        128L * MIB,
+                        256L * MIB,
+                        SamplingConfig.greedyDefault(),
+                        new StopConfig(List.of(2), 4, List.of()));
+                String sessionId = sub.sessionId();
+                assertEquals(2, sub.pipeline().stages().size(), "pipeline split across 2 remote nodes");
+
+                String firstNodeId = sub.pipeline().stages().getFirst().workerId();
+                SSLSocket firstSock = firstNodeId.equals(nodeA.nodeId()) ? sockA : sockB;
+                SSLSocket lastSock = firstNodeId.equals(nodeA.nodeId()) ? sockB : sockA;
+                int firstStageIdx = sub.pipeline().stages().getFirst().stageId();
+                int lastStageIdx = sub.pipeline().stages().getLast().stageId();
+
+                // 1. Both nodes receive AssignPipeline with dataHost/dataPort -> reply LOAD_SHARD
+                String assignFirst = readFrame(firstSock.getInputStream());
+                String assignLast = readFrame(lastSock.getInputStream());
+                assertContains(assignFirst, "\"type\":\"AssignPipeline\"", "FIRST got AssignPipeline");
+                assertContains(assignLast, "\"type\":\"AssignPipeline\"", "LAST got AssignPipeline");
+                assertContains(assignFirst, "\"dataHost\":\"10.0.1.10\"", "AssignPipeline includes nodeA dataHost");
+                assertContains(assignFirst, "\"dataPort\":5201", "AssignPipeline includes nodeA dataPort");
+                assertContains(assignFirst, "\"dataHost\":\"10.0.1.11\"", "AssignPipeline includes nodeB dataHost");
+                assertContains(assignFirst, "\"dataPort\":5202", "AssignPipeline includes nodeB dataPort");
+
+                String pipelineId = extractJsonString(assignFirst, "pipelineId");
+                String assignCmdFirst = extractJsonString(assignFirst, "commandId");
+                String assignCmdLast = extractJsonString(assignLast, "commandId");
+
+                writeFrame(firstSock.getOutputStream(), "{"
+                        + "\"type\":\"CommandResult\","
+                        + "\"commandId\":\"" + assignCmdFirst + "\","
+                        + "\"commandType\":\"LOAD_SHARD\","
+                        + "\"pipelineId\":\"" + pipelineId + "\","
+                        + "\"generation\":1,"
+                        + "\"stageIndex\":" + firstStageIdx + ","
+                        + "\"success\":true"
+                        + "}");
+                writeFrame(lastSock.getOutputStream(), "{"
+                        + "\"type\":\"CommandResult\","
+                        + "\"commandId\":\"" + assignCmdLast + "\","
+                        + "\"commandType\":\"LOAD_SHARD\","
+                        + "\"pipelineId\":\"" + pipelineId + "\","
+                        + "\"generation\":1,"
+                        + "\"stageIndex\":" + lastStageIdx + ","
+                        + "\"success\":true"
+                        + "}");
+
+                // 2. Both nodes receive AllocateSession(PREPARE)
+                String prepFirst = readFrame(firstSock.getInputStream());
+                String prepLast = readFrame(lastSock.getInputStream());
+                assertContains(prepFirst, "\"type\":\"AllocateSession\"", "FIRST got AllocateSession");
+                assertContains(prepFirst, "\"phase\":\"PREPARE\"", "FIRST got PREPARE");
+                assertContains(prepLast, "\"phase\":\"PREPARE\"", "LAST got PREPARE");
+
+                writeFrame(firstSock.getOutputStream(), "{"
+                        + "\"type\":\"CommandResult\","
+                        + "\"commandId\":\"" + extractJsonString(prepFirst, "commandId") + "\","
+                        + "\"commandType\":\"ALLOCATE_SESSION\","
+                        + "\"pipelineId\":\"" + pipelineId + "\","
+                        + "\"generation\":1,"
+                        + "\"stageIndex\":" + firstStageIdx + ","
+                        + "\"sessionId\":\"" + sessionId + "\","
+                        + "\"phase\":\"PREPARE\","
+                        + "\"success\":true"
+                        + "}");
+                writeFrame(lastSock.getOutputStream(), "{"
+                        + "\"type\":\"CommandResult\","
+                        + "\"commandId\":\"" + extractJsonString(prepLast, "commandId") + "\","
+                        + "\"commandType\":\"ALLOCATE_SESSION\","
+                        + "\"pipelineId\":\"" + pipelineId + "\","
+                        + "\"generation\":1,"
+                        + "\"stageIndex\":" + lastStageIdx + ","
+                        + "\"sessionId\":\"" + sessionId + "\","
+                        + "\"phase\":\"PREPARE\","
+                        + "\"success\":true"
+                        + "}");
+
+                // 3. Both nodes receive AllocateSession(COMMIT)
+                String commitFirst = readFrame(firstSock.getInputStream());
+                String commitLast = readFrame(lastSock.getInputStream());
+                assertContains(commitFirst, "\"phase\":\"COMMIT\"", "FIRST got COMMIT");
+                assertContains(commitLast, "\"phase\":\"COMMIT\"", "LAST got COMMIT");
+
+                writeFrame(firstSock.getOutputStream(), "{"
+                        + "\"type\":\"CommandResult\","
+                        + "\"commandId\":\"" + extractJsonString(commitFirst, "commandId") + "\","
+                        + "\"commandType\":\"ALLOCATE_SESSION\","
+                        + "\"pipelineId\":\"" + pipelineId + "\","
+                        + "\"generation\":1,"
+                        + "\"stageIndex\":" + firstStageIdx + ","
+                        + "\"sessionId\":\"" + sessionId + "\","
+                        + "\"phase\":\"COMMIT\","
+                        + "\"success\":true"
+                        + "}");
+                writeFrame(lastSock.getOutputStream(), "{"
+                        + "\"type\":\"CommandResult\","
+                        + "\"commandId\":\"" + extractJsonString(commitLast, "commandId") + "\","
+                        + "\"commandType\":\"ALLOCATE_SESSION\","
+                        + "\"pipelineId\":\"" + pipelineId + "\","
+                        + "\"generation\":1,"
+                        + "\"stageIndex\":" + lastStageIdx + ","
+                        + "\"sessionId\":\"" + sessionId + "\","
+                        + "\"phase\":\"COMMIT\","
+                        + "\"success\":true"
+                        + "}");
+
+                // 4. FIRST node receives SubmitTurn
+                String submitTurn = readFrame(firstSock.getInputStream());
+                assertContains(submitTurn, "\"type\":\"SubmitTurn\"", "FIRST got SubmitTurn");
+                assertContains(submitTurn, "\"sessionId\":\"" + sessionId + "\"", "SubmitTurn sessionId");
+                String turnId = extractJsonString(submitTurn, "turnId");
+                String submitCmdId = extractJsonString(submitTurn, "commandId");
+
+                writeFrame(firstSock.getOutputStream(), "{"
+                        + "\"type\":\"CommandResult\","
+                        + "\"commandId\":\"" + submitCmdId + "\","
+                        + "\"commandType\":\"SUBMIT_TURN\","
+                        + "\"pipelineId\":\"" + pipelineId + "\","
+                        + "\"generation\":1,"
+                        + "\"sessionId\":\"" + sessionId + "\","
+                        + "\"success\":true"
+                        + "}");
+
+                // 5. LAST node streams TokenEvents -> TokenAck + JobOrchestrator COMPLETED
+                writeFrame(lastSock.getOutputStream(), "{"
+                        + "\"type\":\"TokenEvent\","
+                        + "\"sessionId\":\"" + sessionId + "\","
+                        + "\"turnId\":\"" + turnId + "\","
+                        + "\"generation\":1,"
+                        + "\"tokenIndex\":1,"
+                        + "\"tokenId\":72,"
+                        + "\"finishReason\":\"UNSPECIFIED\""
+                        + "}");
+                assertContains(readFrame(lastSock.getInputStream()), "\"committedThroughIndex\":1", "TokenAck 1");
+
+                writeFrame(lastSock.getOutputStream(), "{"
+                        + "\"type\":\"TokenEvent\","
+                        + "\"sessionId\":\"" + sessionId + "\","
+                        + "\"turnId\":\"" + turnId + "\","
+                        + "\"generation\":1,"
+                        + "\"tokenIndex\":2,"
+                        + "\"tokenId\":105,"
+                        + "\"finishReason\":\"EOS_TOKEN\""
+                        + "}");
+                assertContains(readFrame(lastSock.getInputStream()), "\"committedThroughIndex\":2", "TokenAck 2");
+
+                awaitCondition(() -> orchestrator.getSessionState(sessionId)
+                        .map(s -> s == SessionState.COMPLETED)
+                        .orElse(false), "JobOrchestrator session reached COMPLETED");
+                assertEquals(2L, tokenCommit.snapshot(sessionId).lastCommitted(),
+                        "TokenCommitManager committed 2 tokens");
+
+                // 6. Test cancelSession dispatches CancelSession + EvictSession
+                JobSubmissionResult cancelSub = orchestrator.submitJob(
+                        "llama-3-8b",
+                        "Cancel me",
+                        16,
+                        4L * GIB,
+                        128L * MIB,
+                        256L * MIB,
+                        SamplingConfig.greedyDefault(),
+                        new StopConfig(List.of(2), 4, List.of()));
+                String cancelSessId = cancelSub.sessionId();
+                // Drain AssignPipeline frames before cancelling
+                readFrame(firstSock.getInputStream());
+                readFrame(lastSock.getInputStream());
+
+                orchestrator.cancelSession(cancelSessId);
+                String cancelFrame = readFrame(firstSock.getInputStream());
+                assertContains(cancelFrame, "\"type\":\"CancelSession\"", "FIRST got CancelSession");
+                assertContains(cancelFrame, "\"sessionId\":\"" + cancelSessId + "\"", "CancelSession sessionId");
+                String evictFirst = readFrame(firstSock.getInputStream());
+                String evictLast = readFrame(lastSock.getInputStream());
+                assertContains(evictFirst, "\"type\":\"EvictSession\"", "FIRST got EvictSession");
+                assertContains(evictLast, "\"type\":\"EvictSession\"", "LAST got EvictSession");
             }
         }
     }

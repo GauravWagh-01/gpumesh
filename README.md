@@ -37,6 +37,8 @@ The frozen v1.2 architecture remains in `docs/architecture/ARCHITECTURE_v1.2-fro
 | `backend/gpumesh-server/` | Java 25 control plane (`CoordinatorMain`, HTTP/SSE, mTLS NodeControl, enrollment/CA, token commit, lifecycle, placement/KV admission) + Spring Boot runtime (`-Pspring-boot`: REST/SSE, mTLS gRPC, Flyway PostgreSQL repositories) |
 | `apps/desktop/` | .NET 10 desktop modules (`Network`, `App`, `Runtime`, `Agent`, `Hardware`, `Security`) + unpackaged WinUI 3 app |
 | `infrastructure/scripts/` | `artifact_server.py`, `full_stack_mtls_smoke.py`, `run_v2_cluster.ps1/.sh`, firewall and validation scripts |
+| `deploy/docker/worker/` | Docker worker image and compose file for a second PC (PC-B): enrollment, mTLS NodeControl, identity volume |
+| `docs/setup/` | Second-PC Docker install guide and Wi-Fi-first / LAN-later setup guide |
 | `infrastructure/database/` | PostgreSQL schema and Flyway `V1`/`V2` migrations |
 | `shared/` | Protobuf contracts and JSON schemas |
 | `tests/` | C++ unit/simulation/performance tests, Java suites, .NET tests, Python integration tests |

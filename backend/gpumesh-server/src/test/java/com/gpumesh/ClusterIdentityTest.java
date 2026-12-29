@@ -17,6 +17,8 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.security.KeyPair;
 import java.security.cert.Certificate;
 import java.security.cert.X509Certificate;
@@ -55,6 +57,8 @@ public final class ClusterIdentityTest {
                 ClusterIdentityTest::testCertificateRenewalAndRevocation);
         run("Live loopback TLS 1.3 mTLS handshake, SPIFFE SAN verification, and revocation rejection",
                 ClusterIdentityTest::testLiveLoopbackTls13Mtls);
+        run("Persistent Cluster CA loadOrCreate persists PEMs, reloads identical fingerprint/key, verifies prior certs, and rejects partial state",
+                ClusterIdentityTest::testPersistentCaLoadOrCreate);
 
         System.out.println("=== Summary: " + passed + " passed, " + failed + " failed ===");
         if (failed > 0) {
@@ -299,6 +303,49 @@ public final class ClusterIdentityTest {
 
             assertTrue(serverRejectedRevoked.get(5, TimeUnit.SECONDS), "server must reject revoked client cert");
             assertTrue(clientHandshakeFailed, "client connection must fail after serial revocation");
+        }
+    }
+
+    private static void testPersistentCaLoadOrCreate() throws Exception {
+        Path tempDir = Files.createTempDirectory("gpumesh-ca-persist-test");
+        try {
+            Path caDir = tempDir.resolve("ca");
+            ClusterCertificateAuthority initial = ClusterCertificateAuthority.loadOrCreate(caDir, "gpumesh-persist-ca");
+            Path crtPath = caDir.resolve("ca.crt.pem");
+            Path keyPath = caDir.resolve("ca.key.pem");
+            assertTrue(Files.isRegularFile(crtPath), "ca.crt.pem created");
+            assertTrue(Files.isRegularFile(keyPath), "ca.key.pem created");
+
+            KeyPair nodeKeys = ClusterCertificateAuthority.generateEcP256KeyPair();
+            X509Certificate nodeCert = initial.signNodeCertificate(
+                    nodeKeys.getPublic(), "node-persist-1", "cluster-persist", "node-persist-1");
+
+            ClusterCertificateAuthority reloaded = ClusterCertificateAuthority.loadOrCreate(caDir, "gpumesh-persist-ca");
+            assertEquals(initial.caFingerprintSha256(), reloaded.caFingerprintSha256(),
+                    "reloaded CA fingerprint matches initial");
+            assertEquals(initial.caCertificatePem(), reloaded.caCertificatePem(),
+                    "reloaded CA cert PEM matches initial");
+            assertEquals(initial.caPrivateKeyPem(), reloaded.caPrivateKeyPem(),
+                    "reloaded CA private key PEM matches initial");
+
+            nodeCert.verify(reloaded.caCertificate().getPublicKey());
+
+            // Partial state (only ca.crt.pem present) must throw IllegalStateException rather than overwriting
+            Path partialDir = tempDir.resolve("partial-ca");
+            Files.createDirectories(partialDir);
+            Files.writeString(partialDir.resolve("ca.crt.pem"), initial.caCertificatePem(), StandardCharsets.UTF_8);
+            assertThrows(IllegalStateException.class, () ->
+                    ClusterCertificateAuthority.loadOrCreate(partialDir, "gpumesh-partial-ca"));
+        } finally {
+            try (var paths = Files.walk(tempDir)) {
+                paths.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                    try {
+                        Files.deleteIfExists(p);
+                    } catch (Exception ignored) {
+                        // Best-effort temp cleanup.
+                    }
+                });
+            }
         }
     }
 

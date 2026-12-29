@@ -28,3 +28,6 @@ Thumbs.db
 .DS_Store
 __pycache__/
 *.pyc
+
+# Local deployment secrets (Docker worker)
+deploy/docker/worker/.env

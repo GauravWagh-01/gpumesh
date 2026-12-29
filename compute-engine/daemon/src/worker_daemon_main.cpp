@@ -9,6 +9,7 @@
 #include <string>
 #include <thread>
 
+#include "gpumesh/daemon_command_dispatcher.hpp"
 #include "gpumesh/daemon_control_client.hpp"
 #include "gpumesh/daemon_enrollment.hpp"
 #ifdef GPUMESH_ENABLE_GRPC
@@ -41,6 +42,7 @@ void print_usage() {
         << "                            [--identity-dir <dir>] [--coordinator-mtls <host:port>]\n"
         << "                            [--coordinator-grpc <host:port>]\n"
         << "                            [--ca-pin <sha256>] [--node-name <name>]\n"
+        << "                            [--data-host <host>] [--data-port <port>]\n"
         << "  gpumesh-worker-daemon --generate-csr <node_name> [--spiffe <uri>]\n"
         << "  gpumesh-worker-daemon --verify-ca-pin <ca_pem_path> <sha256_hex>\n"
         << "  gpumesh-worker-daemon --socket-path <uds_path>\n";
@@ -271,6 +273,8 @@ int handle_run_command(int argc, char** argv) {
     std::string coordinator_grpc;
     std::string ca_pin;
     std::string node_name = default_node_name();
+    std::string data_host = "127.0.0.1";
+    uint16_t data_port = 5000u;
 
     for (int i = 2; i < argc; ++i) {
         const std::string arg = argv[i];
@@ -302,6 +306,18 @@ int handle_run_command(int argc, char** argv) {
             if (!require_value("--ca-pin", ca_pin)) return 1;
         } else if (arg == "--node-name") {
             if (!require_value("--node-name", node_name)) return 1;
+        } else if (arg == "--data-host") {
+            if (!require_value("--data-host", data_host)) return 1;
+        } else if (arg == "--data-port") {
+            std::string port_str;
+            if (!require_value("--data-port", port_str)) return 1;
+            char* end = nullptr;
+            const unsigned long parsed = std::strtoul(port_str.c_str(), &end, 10);
+            if (end != port_str.c_str() + port_str.size() || parsed == 0ul || parsed > 65535ul) {
+                std::cerr << "Error: invalid --data-port: " << port_str << '\n';
+                return 1;
+            }
+            data_port = static_cast<uint16_t>(parsed);
         } else {
             std::cerr << "Error: unknown option for run: " << arg << '\n';
             print_usage();
@@ -361,6 +377,10 @@ int handle_run_command(int argc, char** argv) {
         reg.node_id = node_name;
         reg.node_name = node_name;
         reg.platform = default_platform_name();
+        reg.cpu_cores = std::max(1u, std::thread::hardware_concurrency());
+        reg.ram_total_bytes = 16ull * 1024ull * 1024ull * 1024ull;
+        reg.data_advertise_host = data_host;
+        reg.data_port = data_port;
         reg.timestamp_unix_ms = unix_now_ms();
         if (!grpc_client.send_register(reg, err)) {
             std::cerr << "Error sending gRPC Register message: " << err << '\n';
@@ -398,6 +418,10 @@ int handle_run_command(int argc, char** argv) {
         reg.node_id = node_name;
         reg.node_name = node_name;
         reg.platform = default_platform_name();
+        reg.cpu_cores = std::max(1u, std::thread::hardware_concurrency());
+        reg.ram_total_bytes = 16ull * 1024ull * 1024ull * 1024ull;
+        reg.data_advertise_host = data_host;
+        reg.data_port = data_port;
         reg.timestamp_unix_ms = unix_now_ms();
         if (!control_client.send_json(gpumesh::daemon::build_register_json(reg), err)) {
             std::cerr << "Error sending Register message: " << err << '\n';
@@ -491,6 +515,10 @@ int handle_run_command(int argc, char** argv) {
     gpumesh::daemon::DaemonSupervisorConfig sup_cfg{};
     sup_cfg.socket_path = socket_path;
     sup_cfg.worker_executable = worker_exe;
+    if (!data_host.empty()) {
+        sup_cfg.worker_args.push_back("--host");
+        sup_cfg.worker_args.push_back(data_host);
+    }
 
     std::string err;
     if (!runtime.start(sup_cfg, err)) {
@@ -504,6 +532,45 @@ int handle_run_command(int argc, char** argv) {
 
     std::cout << "gpumesh-worker-daemon running on " << socket_path
               << " (worker pid=" << runtime.worker_pid() << ")" << std::endl;
+
+    gpumesh::daemon::DaemonDispatcherConfig disp_cfg{};
+    disp_cfg.node_id = node_name;
+    disp_cfg.data_advertise_host = data_host;
+    disp_cfg.default_data_port = data_port;
+    gpumesh::daemon::DaemonCommandDispatcher dispatcher(
+        runtime,
+        std::move(disp_cfg),
+        [&control_client](std::string_view json, std::string& send_err) -> bool {
+            return control_client.send_json(json, send_err);
+        });
+
+    std::thread command_reader_thread;
+    if (control_client.is_connected()) {
+        command_reader_thread = std::thread([&]() {
+            while (!g_stop_requested.load(std::memory_order_acquire) &&
+                   control_client.is_connected()) {
+                std::string inbound_json;
+                std::string recv_err;
+                if (control_client.recv_json(inbound_json, 200, recv_err)) {
+                    std::string dispatch_err;
+                    if (!dispatcher.handle_json(inbound_json, dispatch_err)) {
+                        std::cerr << "[daemon] inbound command dispatch error: "
+                                  << dispatch_err << '\n';
+                    }
+                    continue;
+                }
+                if (recv_err == "control read timed out" ||
+                    recv_err == "control socket timed out") {
+                    continue;
+                }
+                if (!g_stop_requested.load(std::memory_order_acquire)) {
+                    std::cerr << "[daemon] control stream read ended: "
+                              << recv_err << '\n';
+                }
+                break;
+            }
+        });
+    }
 
     uint64_t hb_seq = 0u;
     auto last_hb = std::chrono::steady_clock::now();
@@ -553,6 +620,9 @@ int handle_run_command(int argc, char** argv) {
         (void)control_client.send_json(
             gpumesh::daemon::build_leaving_json(leaving), leave_err);
         control_client.close();
+    }
+    if (command_reader_thread.joinable()) {
+        command_reader_thread.join();
     }
 #ifdef GPUMESH_ENABLE_GRPC
     if (grpc_client.is_connected()) {

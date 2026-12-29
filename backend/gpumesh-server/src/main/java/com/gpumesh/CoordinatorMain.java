@@ -4,6 +4,7 @@ import com.gpumesh.api.CoordinatorHttpServer;
 import com.gpumesh.control.JobOrchestrator;
 import com.gpumesh.control.LocalWorkerPipeline;
 import com.gpumesh.control.MtlsNodeControlServer;
+import com.gpumesh.control.RemoteDaemonDispatcher;
 import com.gpumesh.control.TokenCommitManager;
 import com.gpumesh.model.DomainTypes.SamplingConfig;
 import com.gpumesh.security.ClusterCertificateAuthority;
@@ -46,10 +47,16 @@ public final class CoordinatorMain {
     private static final String DEFAULT_LLAMA_WORKER =
             "compute-engine/build/gpumesh_llama_worker.exe";
 
+    private enum DispatchMode {
+        LOCAL,
+        REMOTE
+    }
+
     private static final class Options {
         String host = "127.0.0.1";
         int port = 8080;
         LocalWorkerPipeline.Mode mode = LocalWorkerPipeline.Mode.MOCK;
+        DispatchMode dispatchMode = DispatchMode.LOCAL;
         int workers = 4;
         int totalLayers = -1;
         int threads = 4;
@@ -59,6 +66,7 @@ public final class CoordinatorMain {
         Path llamaWorkerPath = Path.of(DEFAULT_LLAMA_WORKER);
         String bearerToken = System.getenv("GPUMESH_BEARER_TOKEN");
         String manifestKey = System.getenv("GPUMESH_MANIFEST_KEY");
+        Path caDir = envPathOrNull("GPUMESH_CA_DIR");
         int mtlsPort = -1;
         boolean help = false;
     }
@@ -84,21 +92,24 @@ public final class CoordinatorMain {
         Path projectRoot = Path.of("").toAbsolutePath();
         Path modelPath = options.modelPath.toAbsolutePath().normalize();
         boolean llamaMode = options.mode == LocalWorkerPipeline.Mode.LLAMA;
+        boolean remoteDispatch = options.dispatchMode == DispatchMode.REMOTE;
 
-        if (llamaMode) {
-            if (!Files.isRegularFile(options.llamaWorkerPath)) {
-                fail("Live llama.cpp worker executable not found: " + options.llamaWorkerPath
-                        + " (build compute-engine with -DGPUMESH_ENABLE_LLAMA_CPP=ON)");
+        if (!remoteDispatch) {
+            if (llamaMode) {
+                if (!Files.isRegularFile(options.llamaWorkerPath)) {
+                    fail("Live llama.cpp worker executable not found: " + options.llamaWorkerPath
+                            + " (build compute-engine with -DGPUMESH_ENABLE_LLAMA_CPP=ON)");
+                    return;
+                }
+                if (!Files.isRegularFile(modelPath)) {
+                    fail("GGUF model file not found: " + modelPath);
+                    return;
+                }
+            } else if (!Files.isRegularFile(options.mockWorkerPath)) {
+                fail("Mock worker executable not found: " + options.mockWorkerPath
+                        + " (build compute-engine first)");
                 return;
             }
-            if (!Files.isRegularFile(modelPath)) {
-                fail("GGUF model file not found: " + modelPath);
-                return;
-            }
-        } else if (!Files.isRegularFile(options.mockWorkerPath)) {
-            fail("Mock worker executable not found: " + options.mockWorkerPath
-                    + " (build compute-engine first)");
-            return;
         }
 
         TokenizerService tokenizer;
@@ -107,7 +118,7 @@ public final class CoordinatorMain {
         if (Files.isRegularFile(sidecar) && Files.isRegularFile(modelPath)) {
             tokenizer = new SidecarTokenizerService(sidecar, modelPath);
             tokenizerInfo = "llama.cpp tokenizer sidecar (" + modelPath.getFileName() + ")";
-        } else if (!llamaMode) {
+        } else if (!llamaMode || remoteDispatch) {
             tokenizer = new ByteTokenizerService();
             tokenizerInfo = "byte fallback (sidecar or model not found)";
         } else {
@@ -118,7 +129,7 @@ public final class CoordinatorMain {
         int totalLayers = options.totalLayers > 0
                 ? options.totalLayers
                 : (llamaMode ? 16 : 4);
-        long weightsBytes = llamaMode ? Files.size(modelPath) : 8L * GIB;
+        long weightsBytes = (llamaMode && Files.isRegularFile(modelPath)) ? Files.size(modelPath) : 8L * GIB;
         long globalsBytes = 128L * MIB;
         long kvBytes = 128L * MIB;
 
@@ -129,30 +140,36 @@ public final class CoordinatorMain {
         orchestrator.setModelDefaults(totalLayers, weightsBytes, globalsBytes, kvBytes);
 
         Path shardRoot = null;
-        if (llamaMode) {
-            shardRoot = Files.createTempDirectory("gpumesh-shards");
+        Path workerExecutable = null;
+        LocalWorkerPipeline pipeline = null;
+        if (!remoteDispatch) {
+            if (llamaMode) {
+                shardRoot = Files.createTempDirectory("gpumesh-shards");
+            }
+            workerExecutable = llamaMode
+                    ? options.llamaWorkerPath.toAbsolutePath().normalize()
+                    : options.mockWorkerPath.toAbsolutePath().normalize();
+            LocalWorkerPipeline.Config pipelineConfig = new LocalWorkerPipeline.Config(
+                    options.mode,
+                    workerExecutable,
+                    llamaMode ? modelPath : null,
+                    options.workers,
+                    totalLayers,
+                    weightsBytes,
+                    globalsBytes,
+                    kvBytes,
+                    options.threads,
+                    shardRoot);
+            pipeline = new LocalWorkerPipeline(pipelineConfig, orchestrator, projectRoot);
+            pipeline.registerWorkers();
+            orchestrator.setDispatcher(pipeline);
         }
-        Path workerExecutable = llamaMode
-                ? options.llamaWorkerPath.toAbsolutePath().normalize()
-                : options.mockWorkerPath.toAbsolutePath().normalize();
-        LocalWorkerPipeline.Config pipelineConfig = new LocalWorkerPipeline.Config(
-                options.mode,
-                workerExecutable,
-                llamaMode ? modelPath : null,
-                options.workers,
-                totalLayers,
-                weightsBytes,
-                globalsBytes,
-                kvBytes,
-                options.threads,
-                shardRoot);
-        LocalWorkerPipeline pipeline = new LocalWorkerPipeline(pipelineConfig, orchestrator, projectRoot);
-        pipeline.registerWorkers();
-        orchestrator.setDispatcher(pipeline);
 
         AuthConfig authConfig = new AuthConfig(options.bearerToken, options.manifestKey);
-        ClusterCertificateAuthority clusterCa =
-                ClusterCertificateAuthority.createSelfSigned("gpumesh-ca");
+        Path caDirResolved = options.caDir != null ? options.caDir.toAbsolutePath().normalize() : null;
+        ClusterCertificateAuthority clusterCa = caDirResolved != null
+                ? ClusterCertificateAuthority.loadOrCreate(caDirResolved, "gpumesh-ca")
+                : ClusterCertificateAuthority.createSelfSigned("gpumesh-ca");
         String clusterId = "gpumesh-local";
         NodeEnrollmentService enrollmentService = new NodeEnrollmentService(
                 clusterCa, clusterId, options.host + ":" + options.port);
@@ -172,6 +189,7 @@ public final class CoordinatorMain {
         server.start();
 
         MtlsNodeControlServer mtlsServer = null;
+        RemoteDaemonDispatcher remoteDispatcher = null;
         if (options.mtlsPort >= 0) {
             mtlsServer = new MtlsNodeControlServer(
                     options.host,
@@ -185,15 +203,36 @@ public final class CoordinatorMain {
                     clusterId);
             mtlsServer.start();
             server.setMtlsNodeControlServer(mtlsServer);
+            if (remoteDispatch) {
+                remoteDispatcher = new RemoteDaemonDispatcher(
+                        orchestrator,
+                        mtlsServer,
+                        server.nodeManager(),
+                        server.pipelineLifecycleManager(),
+                        server.tokenCommitManager());
+                remoteDispatcher.syncConnectedNodes();
+                orchestrator.setDispatcher(remoteDispatcher);
+            }
         }
+        final LocalWorkerPipeline pipelineForHook = pipeline;
+        final RemoteDaemonDispatcher remoteForHook = remoteDispatcher;
         final MtlsNodeControlServer mtlsForHook = mtlsServer;
 
         Path shardRootForHook = shardRoot;
         Thread shutdownHook = new Thread(() -> {
-            try {
-                pipeline.close();
-            } catch (RuntimeException ignored) {
-                // Best-effort shutdown.
+            if (pipelineForHook != null) {
+                try {
+                    pipelineForHook.close();
+                } catch (RuntimeException ignored) {
+                    // Best-effort shutdown.
+                }
+            }
+            if (remoteForHook != null) {
+                try {
+                    remoteForHook.close();
+                } catch (RuntimeException ignored) {
+                    // Best-effort shutdown.
+                }
             }
             if (mtlsForHook != null) {
                 mtlsForHook.close();
@@ -218,16 +257,20 @@ public final class CoordinatorMain {
 
         System.out.println("GPUmesh Coordinator " + CoordinatorHttpServer.SPEC_VERSION + " started");
         System.out.println("  URL:       http://" + options.host + ":" + server.boundPort());
+        System.out.println("  Dispatch:  " + options.dispatchMode.name().toLowerCase(Locale.ROOT));
         System.out.println("  Mode:      " + options.mode.name().toLowerCase(Locale.ROOT)
                 + " (" + options.workers + " worker(s), " + totalLayers + " layer(s))");
         System.out.println("  Tokenizer: " + tokenizerInfo);
-        System.out.println("  Worker:    " + workerExecutable);
+        if (workerExecutable != null) {
+            System.out.println("  Worker:    " + workerExecutable);
+        }
         System.out.println("  Auth:      " + (authConfig.isBearerAuthEnabled()
                 ? "bearer token enabled" : "disabled (local open mode)"));
         if (mtlsServer != null) {
             System.out.println("  mTLS:      " + options.host + ":" + mtlsServer.boundPort());
-            System.out.println("  CA pin:    " + clusterCa.caFingerprintSha256());
         }
+        System.out.println("  CA pin:    " + clusterCa.caFingerprintSha256());
+        System.out.println("  CA dir:    " + (caDirResolved != null ? caDirResolved : "in-memory (ephemeral)"));
         System.out.flush();
 
         new CountDownLatch(1).await();
@@ -249,6 +292,14 @@ public final class CoordinatorMain {
                         default -> throw new IllegalArgumentException("Invalid --mode value: " + mode);
                     };
                 }
+                case "--dispatch" -> {
+                    String dispatch = value(args, ++i, flag).toLowerCase(Locale.ROOT);
+                    options.dispatchMode = switch (dispatch) {
+                        case "local" -> DispatchMode.LOCAL;
+                        case "remote" -> DispatchMode.REMOTE;
+                        default -> throw new IllegalArgumentException("Invalid --dispatch value: " + dispatch);
+                    };
+                }
                 case "--workers" -> options.workers = parseInt(value(args, ++i, flag), flag);
                 case "--total-layers" -> options.totalLayers = parseInt(value(args, ++i, flag), flag);
                 case "--threads" -> options.threads = parseInt(value(args, ++i, flag), flag);
@@ -258,6 +309,13 @@ public final class CoordinatorMain {
                 case "--llama-worker" -> options.llamaWorkerPath = Path.of(value(args, ++i, flag));
                 case "--bearer-token" -> options.bearerToken = value(args, ++i, flag);
                 case "--manifest-key" -> options.manifestKey = value(args, ++i, flag);
+                case "--ca-dir" -> {
+                    String rawCaDir = value(args, ++i, flag);
+                    if (rawCaDir.isBlank()) {
+                        throw new IllegalArgumentException("--ca-dir must not be blank");
+                    }
+                    options.caDir = Path.of(rawCaDir.trim());
+                }
                 case "--mtls-port" -> options.mtlsPort = parseInt(value(args, ++i, flag), flag);
                 default -> throw new IllegalArgumentException("Unknown option: " + flag);
             }
@@ -267,6 +325,9 @@ public final class CoordinatorMain {
         }
         if (options.mtlsPort < -1 || options.mtlsPort > 65535) {
             throw new IllegalArgumentException("--mtls-port must be in [0, 65535]");
+        }
+        if (options.dispatchMode == DispatchMode.REMOTE && options.mtlsPort < 0) {
+            throw new IllegalArgumentException("--dispatch remote requires --mtls-port >= 0");
         }
         if (options.workers <= 0) {
             throw new IllegalArgumentException("--workers must be > 0");
@@ -278,6 +339,14 @@ public final class CoordinatorMain {
             throw new IllegalArgumentException("--host must not be blank");
         }
         return options;
+    }
+
+    private static Path envPathOrNull(String envName) {
+        String raw = System.getenv(envName);
+        if (raw == null || raw.isBlank()) {
+            return null;
+        }
+        return Path.of(raw.trim());
     }
 
     private static String value(String[] args, int index, String flag) {
@@ -307,6 +376,7 @@ public final class CoordinatorMain {
                 "  --host <addr>            Bind address (default 127.0.0.1)",
                 "  --port <port>            HTTP port (default 8080; 0 picks a free port)",
                 "  --mode <mock|llama>      Worker backend (default mock)",
+                "  --dispatch <local|remote> Job dispatcher mode (default local; remote requires --mtls-port)",
                 "  --workers <n>            Number of pipeline stages/workers (default 4)",
                 "  --total-layers <n>       Model layer count (default 4 mock, 16 llama)",
                 "  --threads <n>            Worker CPU threads for llama mode (default 4)",
@@ -316,10 +386,11 @@ public final class CoordinatorMain {
                 "  --llama-worker <path>    gpumesh_llama_worker executable",
                 "  --bearer-token <token>   Require Authorization: Bearer on /api/v1/*",
                 "  --manifest-key <key>     Enable HMAC manifest signing",
+                "  --ca-dir <path>          Persistent Cluster CA directory (default: ephemeral in-memory)",
                 "  --mtls-port <port>       Start mTLS node control server on port (0 picks a free port)",
                 "  --help                   Show this help",
                 "",
-                "Environment: GPUMESH_BEARER_TOKEN, GPUMESH_MANIFEST_KEY"));
+                "Environment: GPUMESH_BEARER_TOKEN, GPUMESH_MANIFEST_KEY, GPUMESH_CA_DIR"));
         for (String line : lines) {
             System.out.println(line);
         }

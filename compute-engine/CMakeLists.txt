@@ -268,6 +268,7 @@ add_library(gpumesh_daemon_lib STATIC
     "${CMAKE_CURRENT_SOURCE_DIR}/daemon/src/daemon_supervisor_loop.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/daemon/src/daemon_supervisor.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/daemon/src/daemon_control_client.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/daemon/src/daemon_command_dispatcher.cpp"
 )
 target_include_directories(gpumesh_daemon_lib
     PUBLIC

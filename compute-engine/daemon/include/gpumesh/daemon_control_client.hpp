@@ -4,6 +4,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 #include "gpumesh/local_ipc.hpp"
@@ -28,6 +29,7 @@ struct ControlRegisterMessage {
     uint64_t vram_total_bytes = 0u;
     uint32_t max_concurrent_sessions = 16u;
     std::string data_advertise_host{};
+    uint16_t data_port = 0u;
     uint64_t timestamp_unix_ms = 0u;
 };
 
@@ -84,6 +86,13 @@ struct ControlCommandResultMessage {
     std::string error_message{};
     bool retryable = false;
     uint64_t timestamp_unix_ms = 0u;
+    std::string command_type{};
+    uint32_t stage_index = 0u;
+    bool has_stage_index = false;
+    std::string session_id{};
+    std::string phase{};
+    uint64_t sequence_id = 0u;
+    bool has_sequence_id = false;
 };
 
 struct ControlLeavingMessage {
@@ -92,6 +101,106 @@ struct ControlLeavingMessage {
     std::string reason{};
     uint64_t timestamp_unix_ms = 0u;
 };
+
+// Inbound Coordinator -> Daemon control messages
+
+struct ControlRegisteredMessage {
+    std::string node_id{};
+    uint32_t heartbeat_ms = 2000u;
+    uint32_t lease_ms = 15000u;
+};
+
+struct ControlAssignPipelineStage {
+    std::string node_id{};
+    std::string worker_id{};
+    std::string role{};
+    uint32_t stage_index = 0u;
+    uint32_t start_layer = 0u;
+    uint32_t end_layer = 0u;
+    std::string backend{};
+    uint32_t gpu_layers = 0u;
+    std::string data_host{};
+    uint32_t data_port = 0u;
+};
+
+struct ControlAssignPipelineMessage {
+    std::string command_id{};
+    std::string pipeline_id{};
+    uint64_t generation = 0u;
+    std::string model_id{};
+    std::string model_version{};
+    std::string security_mode{};
+    std::vector<ControlAssignPipelineStage> stages{};
+};
+
+struct ControlAllocateSessionMessage {
+    std::string command_id{};
+    std::string session_id{};
+    uint64_t sequence_id = 0u;
+    std::string pipeline_id{};
+    uint64_t generation = 0u;
+    uint32_t n_ctx = 4096u;
+    std::string phase{};
+    std::string kv_cache_data_type = "FP16";
+};
+
+struct ControlSubmitTurnMessage {
+    std::string command_id{};
+    std::string session_id{};
+    std::string turn_id{};
+    std::string pipeline_id{};
+    uint64_t generation = 0u;
+    std::vector<int32_t> input_token_ids{};
+    uint32_t start_sequence_pos = 0u;
+    uint32_t first_token_index = 0u;
+    SamplingConfig sampling_config{};
+    StopConfig stop_config{};
+};
+
+struct ControlCancelSessionMessage {
+    std::string command_id{};
+    std::string session_id{};
+    std::string turn_id{};
+    uint64_t generation = 0u;
+    std::string reason{};
+    std::string detail{};
+};
+
+struct ControlEvictSessionMessage {
+    std::string command_id{};
+    std::string session_id{};
+    uint64_t generation = 0u;
+    std::string reason{};
+};
+
+struct ControlDrainMessage {
+    std::string command_id{};
+    uint64_t deadline_ms = 0u;
+    bool force = false;
+    std::string reason{};
+};
+
+struct ControlRevocationListMessage {
+    std::vector<std::string> revoked_serials{};
+    std::vector<std::string> revoked_node_ids{};
+};
+
+struct ControlTokenAckMessage {
+    std::string session_id{};
+    uint64_t generation = 0u;
+    uint32_t committed_through_index = 0u;
+};
+
+using CoordinatorCommandPayload = std::variant<
+    ControlRegisteredMessage,
+    ControlAssignPipelineMessage,
+    ControlAllocateSessionMessage,
+    ControlSubmitTurnMessage,
+    ControlCancelSessionMessage,
+    ControlEvictSessionMessage,
+    ControlDrainMessage,
+    ControlRevocationListMessage,
+    ControlTokenAckMessage>;
 
 /// Encodes a UTF-8 JSON payload into a 4-byte little-endian uint32 length-prefixed frame.
 [[nodiscard]] bool encode_control_json_frame(
@@ -142,6 +251,47 @@ struct ControlLeavingMessage {
 [[nodiscard]] bool parse_leaving_json(
     std::string_view json,
     ControlLeavingMessage& out,
+    std::string& err_out);
+
+[[nodiscard]] bool parse_registered_json(
+    std::string_view json,
+    ControlRegisteredMessage& out,
+    std::string& err_out);
+[[nodiscard]] bool parse_assign_pipeline_json(
+    std::string_view json,
+    ControlAssignPipelineMessage& out,
+    std::string& err_out);
+[[nodiscard]] bool parse_allocate_session_json(
+    std::string_view json,
+    ControlAllocateSessionMessage& out,
+    std::string& err_out);
+[[nodiscard]] bool parse_submit_turn_json(
+    std::string_view json,
+    ControlSubmitTurnMessage& out,
+    std::string& err_out);
+[[nodiscard]] bool parse_cancel_session_json(
+    std::string_view json,
+    ControlCancelSessionMessage& out,
+    std::string& err_out);
+[[nodiscard]] bool parse_evict_session_json(
+    std::string_view json,
+    ControlEvictSessionMessage& out,
+    std::string& err_out);
+[[nodiscard]] bool parse_drain_json(
+    std::string_view json,
+    ControlDrainMessage& out,
+    std::string& err_out);
+[[nodiscard]] bool parse_revocation_list_json(
+    std::string_view json,
+    ControlRevocationListMessage& out,
+    std::string& err_out);
+[[nodiscard]] bool parse_token_ack_json(
+    std::string_view json,
+    ControlTokenAckMessage& out,
+    std::string& err_out);
+[[nodiscard]] bool parse_coordinator_command_json(
+    std::string_view json,
+    CoordinatorCommandPayload& out,
     std::string& err_out);
 
 [[nodiscard]] const char* finish_reason_to_string(IpcFinishReason reason) noexcept;

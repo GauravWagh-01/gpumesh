@@ -135,7 +135,7 @@ $SRCS = Get-ChildItem "$ROOT\src\main\java","$ROOT\src\test\java" -Recurse -Filt
 & "$JDK\java.exe" -cp $OUT com.gpumesh.V2M3PlacementAndKvTest
 & "$JDK\java.exe" -cp $OUT com.gpumesh.V2NegativeHardeningTest
 ```
-All **16** suites (**100** tests) pass with Java 25 `-Xlint:all -Werror`.
+All **16** suites (**103** tests) pass with Java 25 `-Xlint:all -Werror`.
 
 The unified Spring Boot + mTLS gRPC + Flyway PostgreSQL runtime (Target 4) is built with the opt-in `spring-boot` profile:
 ```powershell
@@ -245,7 +245,7 @@ $SRCS = Get-ChildItem "backend\gpumesh-server\src\main\java","backend\gpumesh-se
 & "C:\Program Files\Java\jdk-25.0.5.1\bin\java.exe" -cp $OUT com.gpumesh.CoordinatorMain --mode llama --workers 4 --port 8080
 ```
 
-Key options: `--mode mock|llama`, `--workers N` (number of pipeline stages), `--total-layers N` (default 4 mock, 16 llama), `--threads N` (llama workers, default 4), `--model <gguf>`, `--sidecar <exe>`, `--bearer-token <token>`, `--manifest-key <key>`, and `--mtls-port <port>` (starts `MtlsNodeControlServer` with the shared cluster CA/enrollment service).
+Key options: `--mode mock|llama`, `--workers N` (number of pipeline stages), `--total-layers N` (default 4 mock, 16 llama), `--threads N` (llama workers, default 4), `--model <gguf>`, `--sidecar <exe>`, `--bearer-token <token>`, `--manifest-key <key>`, `--mtls-port <port>` (starts `MtlsNodeControlServer` with the shared cluster CA/enrollment service), `--ca-dir <dir>` (persist/reload Cluster CA across restarts; env `GPUMESH_CA_DIR`), and `--dispatch <local|remote>` (`local` spawns local worker processes; `remote` dispatches turns to connected mTLS daemon nodes).
 
 Then start the WinUI app (section 3) or submit a job with `curl.exe`:
 
@@ -271,7 +271,7 @@ Automated smoke test:
 Set-Location "D:\GPU Project\GPUmesh"
 python infrastructure\scripts\full_stack_mtls_smoke.py
 ```
-It starts `CoordinatorMain --mode mock --mtls-port <port>`, mints single-use enrollment tokens, enrolls 4 `gpumesh-worker-daemon` workers with CA pin, runs 4 `gpumesh_mock_worker` processes, and checks mTLS heartbeats, 2-turn inference, SSE `Last-Event-ID` replay, node drain/resume, certificate rotation, and an mTLS Range artifact fetch.
+It starts `CoordinatorMain --mode mock --mtls-port <port>`, mints single-use enrollment tokens, enrolls 4 `gpumesh-worker-daemon` workers with CA pin, runs 4 `gpumesh_mock_worker` processes, and checks mTLS heartbeats, 2-turn inference, SSE `Last-Event-ID` replay, node drain/resume, certificate rotation, an mTLS Range artifact fetch, and persistent Cluster CA + 2-node remote daemon dispatch across a Coordinator restart.
 
 Persistent cluster launch scripts:
 ```powershell
@@ -334,6 +334,7 @@ On Windows, keep the AF_UNIX socket path short (under ~100 characters). `enroll`
   ```
   The test creates the `gpumesh_spring_it` database if needed, applies Flyway `V1__init_schema.sql` and `V2__v2_nodes_pipelines_sessions.sql`, and verifies mTLS gRPC enrollment/control, token-batch persistence, `Idempotency-Key` turn deduplication, and `Last-Event-ID` SSE replay across a Coordinator restart. The unified runtime is `com.gpumesh.spring.GpumeshSpringBootApplication`; JDBC repositories cover `nodes`, `node_state_transitions`, `node_certificates`, `enrollment_tokens`, `pipelines`, `pipeline_stages`, `sessions`, `session_turns`, and `session_token_batches`.
 - **Two-PC LAN Testing:** Follow `docs/security/M6_REMOTE_WORKERS.md` for default ports (`8080`, `8081`, `5000–5004`), Private-profile Windows Firewall rules, bearer tokens, manifest HMACs, and mutual P2P HMAC secrets.
+- **Second PC with Docker (Wi-Fi first, LAN later):** Follow `docs/setup/PC2_DOCKER_INSTALL.md` to install Docker and build the `gpumesh-worker:2.1` image on PC-B, then `docs/setup/PC2_WIFI_FIRST_LAN_LATER.md` to enroll PC-B with `deploy/docker/worker/docker-compose.yml`, verify mTLS heartbeats on PC-A, and move PC-B to wired Ethernet. The container needs no published ports and reuses its identity volume across restarts.
 - **Completed targets and remaining gate:** Target 4 (Spring Boot + mTLS gRPC + Flyway PostgreSQL), Target 4B (full-stack mTLS smoke harness + cluster launch scripts), Target 5B (negative security tests + §22.1 benchmark refresh), and Target 6 (final 4-stack verification + `v2.1-rc1`) are complete locally. Target 5 (2-PC LAN validation + external `Mistral`/`Qwen2` GGUF parity on CUDA/Vulkan) still needs a second physical PC, external GGUF models, and a CUDA/Vulkan-enabled llama.cpp build; the remaining gates are tracked in `PROGRESS.md` and `docs/architecture/V2_FREEZE_REPORT.md`.
 
 ---

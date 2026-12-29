@@ -1,0 +1,28 @@
+# GPUmesh worker container for PC-B (second PC).
+# Usage (from this directory):
+#   Copy-Item .env.example .env
+#   # fill the values in .env, then:
+#   docker compose up -d --build
+#
+# The worker makes outbound connections only (HTTP or TLS gRPC enrollment on first
+# start, then mTLS NodeControl). No inbound ports are published.
+
+services:
+  worker:
+    build:
+      context: ../../..
+      dockerfile: deploy/docker/worker/Dockerfile
+    image: gpumesh-worker:2.1
+    container_name: gpumesh-worker
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      GPUMESH_IDENTITY_DIR: /data/identity
+      GPUMESH_SOCKET_PATH: /run/gpumesh/worker.sock
+      GPUMESH_WORKER_EXE: /usr/local/bin/gpumesh_mock_worker
+    volumes:
+      - gpumesh_identity:/data/identity
+
+volumes:
+  gpumesh_identity:

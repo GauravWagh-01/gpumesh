@@ -38,6 +38,7 @@
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 
+#include "gpumesh/daemon_command_dispatcher.hpp"
 #include "gpumesh/daemon_control.hpp"
 #include "gpumesh/daemon_control_client.hpp"
 #include "gpumesh/daemon_supervisor.hpp"
@@ -927,6 +928,247 @@ bool test_daemon_supervisor_runtime_and_restart() {
     return true;
 }
 
+bool test_daemon_command_dispatcher_live() {
+    const auto unique_tag = std::to_string(current_pid()) + "_disp_" +
+        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000);
+    const std::filesystem::path sock_fs =
+        std::filesystem::temp_directory_path() / ("gm_disp_" + unique_tag + ".sock");
+    std::error_code ec;
+    std::filesystem::remove(sock_fs, ec);
+
+    std::mutex ev_mutex;
+    std::condition_variable ev_cv;
+    std::vector<TokenEvent> tokens;
+    std::vector<SessionResult> session_results;
+
+    DaemonSupervisorCallbacks cbs{};
+    cbs.on_token_event = [&](const TokenEvent& ev) {
+        std::lock_guard<std::mutex> lock(ev_mutex);
+        tokens.push_back(ev);
+        ev_cv.notify_all();
+    };
+    cbs.on_session_result = [&](const SessionResult& sr) {
+        std::lock_guard<std::mutex> lock(ev_mutex);
+        session_results.push_back(sr);
+        ev_cv.notify_all();
+    };
+
+    DaemonSupervisorRuntime runtime(std::move(cbs));
+    DaemonSupervisorConfig cfg{};
+    cfg.socket_path = sock_fs.string();
+    cfg.worker_executable = std::filesystem::path(GPUMESH_MOCK_WORKER_PATH).make_preferred().string();
+    cfg.auto_restart = false;
+    cfg.hello_timeout_ms = 5000;
+    cfg.command_timeout_ms = 5000;
+    cfg.monitor_poll_interval = std::chrono::milliseconds{20};
+
+    std::string err;
+    int sys_err = 0;
+    if (!runtime.start(cfg, err, &sys_err)) {
+#ifdef _WIN32
+        if (sys_err == WSAEACCES) {
+            std::cout << "[INFO] AF_UNIX bind skipped under AppContainer sandbox\n";
+            return true;
+        }
+#endif
+        std::cerr << "[FAIL] test_daemon_command_dispatcher_live runtime::start failed: " << err << '\n';
+        return false;
+    }
+
+    std::mutex sent_mutex;
+    std::vector<ControlCommandResultMessage> emitted_results;
+
+    DaemonDispatcherConfig disp_cfg{};
+    disp_cfg.node_id = "node-1";
+    disp_cfg.data_advertise_host = "127.0.0.1";
+    disp_cfg.default_data_port = 0u;
+
+    DaemonCommandDispatcher dispatcher(
+        runtime,
+        disp_cfg,
+        [&](std::string_view json, std::string& send_err) -> bool {
+            ControlCommandResultMessage parsed{};
+            if (!parse_command_result_json(json, parsed, send_err)) {
+                return false;
+            }
+            std::lock_guard<std::mutex> lock(sent_mutex);
+            emitted_results.push_back(std::move(parsed));
+            return true;
+        });
+
+    // 1. Registered + RevocationList
+    if (!dispatcher.handle_json(
+            R"({"type":"Registered","nodeId":"node-1","heartbeatMs":2500,"leaseMs":20000})",
+            err) ||
+        !dispatcher.is_registered() ||
+        dispatcher.heartbeat_ms() != 2500u ||
+        dispatcher.lease_ms() != 20000u) {
+        runtime.stop(2000u);
+        std::cerr << "[FAIL] Registered dispatch failed: " << err << '\n';
+        return false;
+    }
+
+    if (!dispatcher.handle_json(
+            R"({"type":"RevocationList","revokedSerials":["deadbeef"],"revokedNodeIds":["node-rogue"]})",
+            err) ||
+        dispatcher.revoked_serials().size() != 1u ||
+        dispatcher.revoked_node_ids().size() != 1u) {
+        runtime.stop(2000u);
+        std::cerr << "[FAIL] RevocationList dispatch failed: " << err << '\n';
+        return false;
+    }
+
+    // 2. AssignPipeline with non-matching nodeId should fail
+    if (dispatcher.handle_json(
+            R"({"type":"AssignPipeline","commandId":"cmd-bad","pipelineId":"p1","generation":1,"modelId":"m","modelVersion":"1","securityMode":"MTLS","stages":[{"nodeId":"node-2","workerId":"w0","role":"FIRST","stageIndex":0,"startLayer":0,"endLayer":2,"backend":"cpu","gpuLayers":0},{"nodeId":"node-3","workerId":"w1","role":"LAST","stageIndex":1,"startLayer":2,"endLayer":4,"backend":"cpu","gpuLayers":0}]})",
+            err)) {
+        runtime.stop(2000u);
+        std::cerr << "[FAIL] AssignPipeline without matching stage should fail\n";
+        return false;
+    }
+
+    // 3. AssignPipeline (SINGLE) -> LOAD_SHARD SUCCEEDED
+    if (!dispatcher.handle_json(
+            R"({"type":"AssignPipeline","commandId":"cmd-load-1","pipelineId":"pipe-live","generation":1,"modelId":"mock-llama","modelVersion":"v1","securityMode":"MTLS","stages":[{"nodeId":"node-1","workerId":"w-0","role":"SINGLE","stageIndex":0,"startLayer":0,"endLayer":4,"backend":"cpu","gpuLayers":0}]})",
+            err)) {
+        runtime.stop(2000u);
+        std::cerr << "[FAIL] AssignPipeline(SINGLE) dispatch failed: " << err << '\n';
+        return false;
+    }
+    if (dispatcher.last_pipeline_id() != "pipe-live" || dispatcher.last_generation() != 1u) {
+        runtime.stop(2000u);
+        std::cerr << "[FAIL] dispatcher pipeline/generation state mismatch\n";
+        return false;
+    }
+
+    // 4. AllocateSession PREPARE + COMMIT
+    if (!dispatcher.handle_json(
+            R"({"type":"AllocateSession","commandId":"cmd-prep-1","sessionId":"sess-live-1","sequenceId":1,"pipelineId":"pipe-live","generation":1,"nCtx":512,"phase":"PREPARE","kvCacheDataType":"FP16"})",
+            err)) {
+        runtime.stop(2000u);
+        std::cerr << "[FAIL] AllocateSession(PREPARE) failed: " << err << '\n';
+        return false;
+    }
+    if (!dispatcher.handle_json(
+            R"({"type":"AllocateSession","commandId":"cmd-comm-1","sessionId":"sess-live-1","sequenceId":1,"pipelineId":"pipe-live","generation":1,"nCtx":512,"phase":"COMMIT","kvCacheDataType":"FP16"})",
+            err)) {
+        runtime.stop(2000u);
+        std::cerr << "[FAIL] AllocateSession(COMMIT) failed: " << err << '\n';
+        return false;
+    }
+
+    // 5. SubmitTurn -> wait for TokenEvents
+    if (!dispatcher.handle_json(
+            R"({"type":"SubmitTurn","commandId":"cmd-turn-1","sessionId":"sess-live-1","turnId":"turn-live-1","pipelineId":"pipe-live","generation":1,"inputTokenIds":[11,22,33],"startSequencePos":0,"firstTokenIndex":1,"samplingConfig":{"temperature":1.0,"topP":1.0,"topK":0,"minP":0.0,"repeatPenalty":1.0,"repeatLastN":64,"seed":42,"greedy":true},"stopConfig":{"eosTokenIds":[],"maxTokens":3,"stopSequences":[]}})",
+            err)) {
+        runtime.stop(2000u);
+        std::cerr << "[FAIL] SubmitTurn dispatch failed: " << err << '\n';
+        return false;
+    }
+
+    {
+        std::unique_lock<std::mutex> lock(ev_mutex);
+        const bool got_tokens = ev_cv.wait_for(
+            lock,
+            std::chrono::seconds{5},
+            [&]() {
+                return tokens.size() == 3u && session_results.size() >= 3u;
+            });
+        if (!got_tokens || tokens.back().finish_reason != IpcFinishReason::STOP_MAX_TOKENS) {
+            lock.unlock();
+            runtime.stop(2000u);
+            std::cerr << "[FAIL] timed out or finish_reason mismatch waiting for dispatched TokenEvents\n";
+            return false;
+        }
+    }
+
+    // 6. TokenAck
+    if (!dispatcher.handle_json(
+            R"({"type":"TokenAck","sessionId":"sess-live-1","generation":1,"committedThroughIndex":3})",
+            err)) {
+        runtime.stop(2000u);
+        std::cerr << "[FAIL] TokenAck dispatch failed: " << err << '\n';
+        return false;
+    }
+
+    // 7. Drain -> rejects subsequent SubmitTurn with NODE_DRAINING, but allows CancelSession & EvictSession
+    if (!dispatcher.handle_json(
+            R"({"type":"Drain","commandId":"cmd-drain-1","deadlineMs":3000,"force":false,"reason":null})",
+            err) ||
+        !dispatcher.draining()) {
+        runtime.stop(2000u);
+        std::cerr << "[FAIL] Drain dispatch failed: " << err << '\n';
+        return false;
+    }
+
+    if (!dispatcher.handle_json(
+            R"({"type":"SubmitTurn","commandId":"cmd-turn-rejected","sessionId":"sess-live-1","turnId":"turn-live-2","pipelineId":"pipe-live","generation":1,"inputTokenIds":[1],"startSequencePos":3,"firstTokenIndex":4,"samplingConfig":{"temperature":1.0,"topP":1.0,"topK":0,"minP":0.0,"repeatPenalty":1.0,"repeatLastN":64,"seed":0,"greedy":false},"stopConfig":{"eosTokenIds":[],"maxTokens":2,"stopSequences":[]}})",
+            err)) {
+        runtime.stop(2000u);
+        std::cerr << "[FAIL] SubmitTurn while draining failed to emit CommandResult: " << err << '\n';
+        return false;
+    }
+
+    if (!dispatcher.handle_json(
+            R"({"type":"CancelSession","commandId":"cmd-cancel-1","sessionId":"sess-live-1","turnId":"turn-live-1","generation":1,"reason":"CANCELLED","detail":null})",
+            err)) {
+        runtime.stop(2000u);
+        std::cerr << "[FAIL] CancelSession while draining failed: " << err << '\n';
+        return false;
+    }
+
+    if (!dispatcher.handle_json(
+            R"({"type":"EvictSession","commandId":"cmd-evict-1","sessionId":"sess-live-1","generation":1,"reason":null})",
+            err)) {
+        runtime.stop(2000u);
+        std::cerr << "[FAIL] EvictSession while draining failed: " << err << '\n';
+        return false;
+    }
+
+    // Verify all emitted CommandResult messages
+    {
+        std::lock_guard<std::mutex> lock(sent_mutex);
+        auto find_cmd = [&](const std::string& cid) -> const ControlCommandResultMessage* {
+            for (const auto& r : emitted_results) {
+                if (r.command_id == cid) {
+                    return &r;
+                }
+            }
+            return nullptr;
+        };
+        const auto* r_bad = find_cmd("cmd-bad");
+        const auto* r_load = find_cmd("cmd-load-1");
+        const auto* r_prep = find_cmd("cmd-prep-1");
+        const auto* r_comm = find_cmd("cmd-comm-1");
+        const auto* r_turn = find_cmd("cmd-turn-1");
+        const auto* r_drain = find_cmd("cmd-drain-1");
+        const auto* r_rej = find_cmd("cmd-turn-rejected");
+        const auto* r_cancel = find_cmd("cmd-cancel-1");
+        const auto* r_evict = find_cmd("cmd-evict-1");
+
+        if (!r_bad || r_bad->status != "FAILED" || r_bad->error_code != "STAGE_NOT_FOUND" ||
+            !r_load || r_load->status != "SUCCEEDED" || r_load->command_type != "LOAD_SHARD" ||
+            !r_load->has_stage_index || r_load->stage_index != 0u ||
+            !r_prep || r_prep->status != "SUCCEEDED" || r_prep->phase != "PREPARE" ||
+            !r_comm || r_comm->status != "SUCCEEDED" || r_comm->phase != "COMMIT" ||
+            !r_comm->has_sequence_id || r_comm->sequence_id != 1u ||
+            !r_turn || r_turn->status != "SUCCEEDED" || r_turn->command_type != "SUBMIT_TURN" ||
+            !r_drain || r_drain->status != "SUCCEEDED" || r_drain->command_type != "DRAIN" ||
+            !r_rej || r_rej->status != "FAILED" || r_rej->error_code != "NODE_DRAINING" ||
+            !r_cancel || r_cancel->status != "SUCCEEDED" || r_cancel->command_type != "CANCEL_SESSION" ||
+            !r_evict || r_evict->status != "SUCCEEDED" || r_evict->command_type != "EVICT_SESSION") {
+            runtime.stop(2000u);
+            std::cerr << "[FAIL] emitted CommandResult verification failed\n";
+            return false;
+        }
+    }
+
+    runtime.stop(5000u);
+    std::filesystem::remove(sock_fs, ec);
+    std::cout << "[PASS] Test 3: DaemonCommandDispatcher live -> DaemonSupervisorRuntime -> gpumesh_mock_worker\n";
+    return true;
+}
+
 } // namespace
 
 int main() {
@@ -934,6 +1176,9 @@ int main() {
         return 1;
     }
     if (!test_daemon_supervisor_runtime_and_restart()) {
+        return 1;
+    }
+    if (!test_daemon_command_dispatcher_live()) {
         return 1;
     }
     return 0;

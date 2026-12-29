@@ -9,11 +9,18 @@ import javax.net.ssl.X509ExtendedTrustManager;
 import javax.net.ssl.X509TrustManager;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.math.BigInteger;
 import java.net.InetAddress;
 import java.net.Socket;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.nio.file.attribute.PosixFileAttributeView;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
 import java.security.KeyPair;
@@ -157,6 +164,93 @@ public final class ClusterCertificateAuthority {
         return fromKeyPair(new KeyPair(cert.getPublicKey(), privateKey), cert);
     }
 
+    /**
+     * Loads an existing Cluster CA from {@code caDir} ({@code ca.crt.pem} and {@code ca.key.pem})
+     * or creates and persists a new self-signed Root CA with the default 10-year validity.
+     */
+    public static ClusterCertificateAuthority loadOrCreate(Path caDir, String commonName) {
+        return loadOrCreate(caDir, commonName, DEFAULT_CA_VALIDITY);
+    }
+
+    /**
+     * Loads an existing Cluster CA from {@code caDir} ({@code ca.crt.pem} and {@code ca.key.pem})
+     * or creates and persists a new self-signed Root CA with the specified validity duration.
+     */
+    public static ClusterCertificateAuthority loadOrCreate(Path caDir, String commonName, Duration validity) {
+        Objects.requireNonNull(caDir, "caDir must not be null");
+        if (commonName == null || commonName.isBlank()) {
+            throw new IllegalArgumentException("commonName must not be blank");
+        }
+        Objects.requireNonNull(validity, "validity must not be null");
+        if (validity.isZero() || validity.isNegative()) {
+            throw new IllegalArgumentException("validity must be positive");
+        }
+
+        Path crtPath = caDir.resolve("ca.crt.pem");
+        Path keyPath = caDir.resolve("ca.key.pem");
+        boolean crtExists = Files.exists(crtPath);
+        boolean keyExists = Files.exists(keyPath);
+
+        if (crtExists != keyExists) {
+            throw new IllegalStateException(
+                    "Partial CA state in " + caDir + ": expected both ca.crt.pem and ca.key.pem, found only "
+                            + (crtExists ? "ca.crt.pem" : "ca.key.pem"));
+        }
+
+        try {
+            if (crtExists) {
+                if (!Files.isRegularFile(crtPath) || !Files.isRegularFile(keyPath)) {
+                    throw new IllegalStateException(
+                            "CA files must be regular files in " + caDir);
+                }
+                String certPem = Files.readString(crtPath, StandardCharsets.UTF_8);
+                String keyPem = Files.readString(keyPath, StandardCharsets.UTF_8);
+                return fromPem(certPem, keyPem);
+            }
+
+            Files.createDirectories(caDir);
+            ClusterCertificateAuthority created = createSelfSigned(commonName, validity);
+            writeAtomically(crtPath, created.caCertificatePem(), false);
+            writeAtomically(keyPath, created.caPrivateKeyPem(), true);
+            return created;
+        } catch (IOException ex) {
+            throw new IllegalStateException("Failed to load or create Cluster CA in " + caDir, ex);
+        }
+    }
+
+    private static void writeAtomically(Path target, String content, boolean ownerOnlyPermissions) throws IOException {
+        Path parent = target.getParent();
+        Path tmp = Files.createTempFile(parent, target.getFileName().toString() + ".", ".tmp");
+        try {
+            if (ownerOnlyPermissions) {
+                setOwnerOnlyPermissionsIfPosix(tmp);
+            }
+            Files.writeString(tmp, content, StandardCharsets.UTF_8);
+            try {
+                Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+            } catch (AtomicMoveNotSupportedException ex) {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+            if (ownerOnlyPermissions) {
+                setOwnerOnlyPermissionsIfPosix(target);
+            }
+        } catch (IOException | RuntimeException ex) {
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException ignored) {
+                // Best-effort cleanup of temp file.
+            }
+            throw ex;
+        }
+    }
+
+    private static void setOwnerOnlyPermissionsIfPosix(Path path) throws IOException {
+        PosixFileAttributeView posixView = Files.getFileAttributeView(path, PosixFileAttributeView.class);
+        if (posixView != null) {
+            posixView.setPermissions(PosixFilePermissions.fromString("rw-------"));
+        }
+    }
+
     /** Loads an existing Cluster CA from an existing key pair and X.509 certificate. */
     public static ClusterCertificateAuthority fromKeyPair(KeyPair caKeyPair, X509Certificate caCertificate) {
         try {
@@ -173,6 +267,10 @@ public final class ClusterCertificateAuthority {
 
     public String caCertificatePem() {
         return caCertificatePem;
+    }
+
+    public String caPrivateKeyPem() {
+        return toPem(caKeyPair.getPrivate());
     }
 
     /** Returns the lowercase 64-character hex SHA-256 of the DER-encoded Root CA certificate. */

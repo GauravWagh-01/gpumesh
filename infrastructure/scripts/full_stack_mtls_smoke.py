@@ -470,9 +470,176 @@ def main(argv: Optional[list[str]] = None) -> int:
             raise RuntimeError(f"mTLS artifact Range fetch failed: status={status} body={body!r}")
         log("artifact mTLS Range fetch verified (206 Partial Content)")
 
+        # 6) Persistent CA across Coordinator restart + live remote daemon dispatch.
+        ca_dir = temp_root / "cluster-ca"
+        remote_http = free_port()
+        remote_mtls = free_port()
+        remote_data_ports = [free_port(), free_port()]
+
+        def start_remote_coordinator(log_name: str) -> tuple[subprocess.Popen[str], Path]:
+            c_log = temp_root / log_name
+            logs.append(c_log)
+            cmd = [
+                "java",
+                "-cp",
+                str(JAVA_CLASSES.relative_to(REPO_ROOT).as_posix()),
+                "com.gpumesh.CoordinatorMain",
+                "--host", "127.0.0.1",
+                "--port", str(remote_http),
+                "--mode", "mock",
+                "--workers", "2",
+                "--total-layers", "4",
+                "--mtls-port", str(remote_mtls),
+                "--ca-dir", str(ca_dir),
+                "--dispatch", "remote",
+            ]
+            with c_log.open("w", encoding="utf-8") as lh:
+                p = subprocess.Popen(
+                    cmd, cwd=str(REPO_ROOT), env=BUILD_ENV, stdout=lh, stderr=subprocess.STDOUT, text=True
+                )
+            procs.append(p)
+            r_url = f"http://127.0.0.1:{remote_http}"
+
+            def r_ready() -> bool:
+                if p.poll() is not None:
+                    raise RuntimeError(f"remote CoordinatorMain exited early: {tail_log(c_log, 10)}")
+                txt = c_log.read_text(encoding="utf-8", errors="replace")
+                if "GPUmesh Coordinator" not in txt or "mTLS:" not in txt:
+                    return False
+                st, _, _ = http_json("GET", f"{r_url}/api/v1/cluster/status", timeout=1.5)
+                return st == 200
+
+            wait_until(f"remote CoordinatorMain ({log_name})", r_ready, timeout=25.0, interval=0.2)
+            return p, c_log
+
+        remote_url = f"http://127.0.0.1:{remote_http}"
+        coord_v1, _ = start_remote_coordinator("remote_coord_1.log")
+        remote_node_ids: list[str] = []
+        remote_id_dirs: list[Path] = []
+        remote_ca_pin = ""
+        for i in range(2):
+            st, payload, text = http_json(
+                "POST", f"{remote_url}/api/v1/nodes/enrollment-tokens", body={"createdBy": "remote-smoke"}
+            )
+            if st != 201 or not isinstance(payload, dict):
+                raise RuntimeError(f"remote enrollment token failed: HTTP {st} {text}")
+            tok = payload.get("token") or payload.get("joinToken")
+            pin = str(payload.get("caFingerprintSha256") or "")
+            if not tok or not pin:
+                raise RuntimeError(f"remote token response missing fields: {text}")
+            remote_ca_pin = pin
+            id_dir = temp_root / f"remote_identity_{i}"
+            remote_id_dirs.append(id_dir)
+            enroll = run_checked(
+                [
+                    str(DAEMON_EXE), "enroll",
+                    "--coordinator", f"127.0.0.1:{remote_http}",
+                    "--token", str(tok),
+                    "--ca-pin", pin,
+                    "--node-name", f"remote-node-{i}",
+                    "--platform", "windows-x86_64" if os.name == "nt" else "linux-x86_64",
+                    "--identity-dir", str(id_dir),
+                ]
+            )
+            if enroll.returncode != 0:
+                raise RuntimeError(f"remote enroll {i} failed: {enroll.stderr.strip()} {enroll.stdout.strip()}")
+            match = re.search(r"Enrolled node:\s*(\S+)", enroll.stdout)
+            if not match:
+                raise RuntimeError(f"cannot parse remote node id: {enroll.stdout}")
+            remote_node_ids.append(match.group(1).strip())
+
+        # Restart CoordinatorMain with the same --ca-dir and verify saved identities connect without re-enrolling.
+        stop_process(coord_v1)
+        coord_v2, coord_v2_log = start_remote_coordinator("remote_coord_2.log")
+        if remote_ca_pin not in coord_v2_log.read_text(encoding="utf-8", errors="replace"):
+            raise RuntimeError("persisted CA pin changed across CoordinatorMain restart")
+        log("persistent Cluster CA pin verified across Coordinator restart")
+
+        for i in range(2):
+            sock_path = temp_root / f"rd{i}.sock"
+            d_log = temp_root / f"remote_daemon_{i}.log"
+            logs.append(d_log)
+            with d_log.open("w", encoding="utf-8") as lh:
+                d_proc = subprocess.Popen(
+                    [
+                        str(DAEMON_EXE), "run",
+                        "--socket-path", str(sock_path),
+                        "--worker-exe", str(MOCK_WORKER),
+                        "--identity-dir", str(remote_id_dirs[i]),
+                        "--coordinator-mtls", f"127.0.0.1:{remote_mtls}",
+                        "--ca-pin", remote_ca_pin,
+                        "--node-name", remote_node_ids[i],
+                        "--data-host", "127.0.0.1",
+                        "--data-port", str(remote_data_ports[i]),
+                    ],
+                    cwd=str(REPO_ROOT),
+                    env=BUILD_ENV,
+                    stdout=lh,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                )
+            procs.append(d_proc)
+
+        def remote_nodes_ready() -> bool:
+            st, payload, _ = http_json("GET", f"{remote_url}/api/v1/nodes")
+            if st != 200 or not isinstance(payload, dict):
+                return False
+            by_id = {n.get("nodeId"): n for n in payload.get("nodes", []) if isinstance(n, dict)}
+            return all(
+                nid in by_id and by_id[nid].get("state") == "READY" and int(by_id[nid].get("lastHeartbeatSeq", 0)) >= 1
+                for nid in remote_node_ids
+            )
+
+        wait_until("remote daemons READY after Coordinator restart", remote_nodes_ready, timeout=20.0, interval=0.25)
+        log("2 pre-enrolled daemons reconnected over mTLS after Coordinator restart without re-enrollment")
+
+        st, _, raw = http_json(
+            "POST", f"{remote_url}/api/v1/sessions",
+            body={
+                "sessionId": "remote-dispatch-session",
+                "modelId": "smoke-model",
+                "nCtx": 512,
+                "totalLayers": 4,
+                "stopConfig": {"maxTokens": 3, "eosTokenIds": [2]},
+            },
+        )
+        if st != 201:
+            raise RuntimeError(f"remote session create failed: HTTP {st} {raw}")
+
+        st, msg_resp, raw = http_json(
+            "POST",
+            f"{remote_url}/api/v1/sessions/remote-dispatch-session/messages",
+            body={"prompt": "Remote dispatch check"},
+            headers={"Idempotency-Key": "remote-turn-1"},
+            timeout=10.0,
+        )
+        if st != 202:
+            raise RuntimeError(f"remote message failed: HTTP {st} {raw}")
+
+        def remote_turn_done():
+            sst, summary, _ = http_json("GET", f"{remote_url}/api/v1/sessions/remote-dispatch-session")
+            if sst != 200 or not isinstance(summary, dict):
+                return None
+            state = summary.get("sessionState") or summary.get("state")
+            if state in ("COMPLETED", "FAILED", "CANCELLED", "EVICTED"):
+                return summary
+            return None
+
+        remote_summary = wait_until("remote dispatch turn completion", remote_turn_done, timeout=25.0, interval=0.2)
+        if (remote_summary.get("sessionState") or remote_summary.get("state")) != "COMPLETED":
+            raise RuntimeError(f"remote dispatch did not complete cleanly: {remote_summary}")
+        if int(remote_summary.get("generatedTokens", 0) or 0) <= 0:
+            raise RuntimeError(f"remote dispatch generated 0 tokens: {remote_summary}")
+        log(
+            f"remote daemon dispatch verified (2 nodes, generatedTokens={remote_summary.get('generatedTokens')})"
+        )
+        stop_process(coord_v2)
+
         handle = coordinator_log
         ok = True
-        log(f"PASS: full-stack mTLS smoke passed ({len(node_ids)} daemons, 2 turns, SSE replay, drain/resume/rotate, mTLS artifact)")
+        log(
+            f"PASS: full-stack mTLS smoke passed ({len(node_ids)} daemons, 2 turns, SSE replay, drain/resume/rotate, mTLS artifact, persistent CA + 2-node remote dispatch)"
+        )
         return 0
     except Exception as exc:  # noqa: BLE001 - report harness failure clearly
         print(f"[smoke][FAIL] {exc}", file=sys.stderr)

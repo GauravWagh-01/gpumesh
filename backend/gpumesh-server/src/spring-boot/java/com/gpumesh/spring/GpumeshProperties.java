@@ -12,6 +12,7 @@ public class GpumeshProperties {
     private String bindHost = "127.0.0.1";
     private int mtlsPort = 9443;
     private int enrollmentPort = 9444;
+    private String caDir;
 
     public GpumeshProperties() {
     }
@@ -46,5 +47,13 @@ public class GpumeshProperties {
 
     public void setEnrollmentPort(int enrollmentPort) {
         this.enrollmentPort = enrollmentPort;
+    }
+
+    public String getCaDir() {
+        return caDir;
+    }
+
+    public void setCaDir(String caDir) {
+        this.caDir = caDir;
     }
 }

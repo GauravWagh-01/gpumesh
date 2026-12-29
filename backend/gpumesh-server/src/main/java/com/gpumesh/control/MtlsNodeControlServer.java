@@ -13,6 +13,7 @@ import com.gpumesh.control.PipelineLifecycleManager.PipelineRecord;
 import com.gpumesh.control.PipelineLifecycleManager.PipelineState;
 import com.gpumesh.control.PipelineLifecycleManager.SecurityMode;
 import com.gpumesh.control.PipelineLifecycleManager.StageSpec;
+import com.gpumesh.control.TokenCommitManager.CommitAction;
 import com.gpumesh.control.TokenCommitManager.CommitResult;
 import com.gpumesh.model.DomainTypes.FinishReason;
 import com.gpumesh.model.DomainTypes.SamplingConfig;
@@ -61,7 +62,9 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -80,6 +83,64 @@ public final class MtlsNodeControlServer implements AutoCloseable {
     public static final int MAX_FRAME_BYTES = 4 * 1024 * 1024;
     public static final int DEFAULT_HEARTBEAT_MS = 2_000;
     public static final int DEFAULT_LEASE_MS = 15_000;
+
+    /** Data-plane peer endpoint advertised by or inferred for a connected node. */
+    public record PeerEndpoint(String host, int port) {
+        public PeerEndpoint {
+            requireNonBlank(host, "host");
+            if (port < 0 || port > 65535) {
+                throw new IllegalArgumentException("port must be in [0, 65535]");
+            }
+        }
+    }
+
+    /** Inbound {@code CommandResult} payload delivered to listeners and awaiters. */
+    public record CommandResultEvent(
+            String nodeId,
+            String commandId,
+            String commandType,
+            String pipelineId,
+            long generation,
+            int stageIndex,
+            String sessionId,
+            AllocatePhase phase,
+            boolean success,
+            String errorMessage
+    ) {
+    }
+
+    /** Listener notified for every inbound {@code CommandResult} frame. */
+    @FunctionalInterface
+    public interface CommandResultListener {
+        void onCommandResult(CommandResultEvent event);
+    }
+
+    /** Inbound {@code TokenEvent} payload forwarded to control-plane consumers. */
+    public record RemoteTokenEvent(
+            String nodeId,
+            String sessionId,
+            String turnId,
+            long generation,
+            long tokenIndex,
+            int tokenId,
+            int sequencePos,
+            boolean isFinal,
+            FinishReason finishReason,
+            String textChunk
+    ) {
+    }
+
+    /** Consumer notified when an inbound {@code TokenEvent} is committed. */
+    @FunctionalInterface
+    public interface TokenEventConsumer {
+        void onTokenEvent(RemoteTokenEvent event);
+    }
+
+    /** Listener notified when a node registers, heartbeats, leaves, or disconnects. */
+    @FunctionalInterface
+    public interface NodeStateListener {
+        void onNodeUpdated(String nodeId);
+    }
 
     private static final String TLS_PROTOCOL = "TLSv1.3";
     private static final String SPIFFE_PREFIX = "spiffe://gpumesh/";
@@ -100,6 +161,11 @@ public final class MtlsNodeControlServer implements AutoCloseable {
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final ConcurrentHashMap<String, NodeConnection> connections = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, PeerEndpoint> nodeDataEndpoints = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, CompletableFuture<CommandResultEvent>> commandWaiters = new ConcurrentHashMap<>();
+    private final CopyOnWriteArrayList<CommandResultListener> commandResultListeners = new CopyOnWriteArrayList<>();
+    private final CopyOnWriteArrayList<NodeStateListener> nodeStateListeners = new CopyOnWriteArrayList<>();
+    private volatile TokenEventConsumer tokenEventConsumer;
     private final Set<String> trackedRevokedNodeIds = ConcurrentHashMap.newKeySet();
     private final Set<String> trackedRevokedSerials = ConcurrentHashMap.newKeySet();
 
@@ -274,8 +340,66 @@ public final class MtlsNodeControlServer implements AutoCloseable {
         if (conn == null) {
             return false;
         }
+        nodeDataEndpoints.remove(nodeId);
+        failPendingWaitersForNode(nodeId, "Node disconnected: " + nodeId);
         conn.close();
+        notifyNodeStateListeners(nodeId);
         return true;
+    }
+
+    /** Returns the tracked data-plane endpoint for {@code nodeId}, if connected and known. */
+    public Optional<PeerEndpoint> getNodeDataEndpoint(String nodeId) {
+        if (nodeId == null || nodeId.isBlank()) {
+            return Optional.empty();
+        }
+        return Optional.ofNullable(nodeDataEndpoints.get(nodeId));
+    }
+
+    public TokenCommitManager tokenCommitManager() {
+        return tokenCommitManager;
+    }
+
+    public void addCommandResultListener(CommandResultListener listener) {
+        commandResultListeners.add(Objects.requireNonNull(listener, "listener must not be null"));
+    }
+
+    public void removeCommandResultListener(CommandResultListener listener) {
+        if (listener != null) {
+            commandResultListeners.remove(listener);
+        }
+    }
+
+    public void setTokenEventConsumer(TokenEventConsumer consumer) {
+        this.tokenEventConsumer = consumer;
+    }
+
+    public void addNodeStateListener(NodeStateListener listener) {
+        nodeStateListeners.add(Objects.requireNonNull(listener, "listener must not be null"));
+    }
+
+    public void removeNodeStateListener(NodeStateListener listener) {
+        if (listener != null) {
+            nodeStateListeners.remove(listener);
+        }
+    }
+
+    /** Registers a future completed when {@code commandId} receives a {@code CommandResult} from {@code nodeId}. */
+    public CompletableFuture<CommandResultEvent> expectCommandResult(String nodeId, String commandId) {
+        requireNonBlank(nodeId, "nodeId");
+        requireNonBlank(commandId, "commandId");
+        String key = waiterKey(nodeId, commandId);
+        CompletableFuture<CommandResultEvent> future = new CompletableFuture<>();
+        CompletableFuture<CommandResultEvent> existing = commandWaiters.putIfAbsent(key, future);
+        if (existing != null) {
+            return existing;
+        }
+        future.whenComplete((_, _) -> commandWaiters.remove(key, future));
+        return future;
+    }
+
+    /** Registers a future completed when {@code commandId} receives a {@code CommandResult} from any node. */
+    public CompletableFuture<CommandResultEvent> expectCommandResult(String commandId) {
+        return expectCommandResult("*", commandId);
     }
 
     /** Pushes a raw JSON frame to a connected node stream. */
@@ -298,6 +422,16 @@ public final class MtlsNodeControlServer implements AutoCloseable {
 
     /** Sends an {@code AssignPipeline} command using a {@link PipelineRecord}. */
     public boolean sendAssignPipeline(String nodeId, String commandId, PipelineRecord pipeline) {
+        return sendAssignPipeline(nodeId, commandId, pipeline, null);
+    }
+
+    /** Sends an {@code AssignPipeline} command using a {@link PipelineRecord} and optional per-node data endpoints. */
+    public boolean sendAssignPipeline(
+            String nodeId,
+            String commandId,
+            PipelineRecord pipeline,
+            Map<String, PeerEndpoint> stageEndpoints
+    ) {
         Objects.requireNonNull(pipeline, "pipeline must not be null");
         return sendAssignPipeline(
                 nodeId,
@@ -307,7 +441,8 @@ public final class MtlsNodeControlServer implements AutoCloseable {
                 pipeline.modelId(),
                 pipeline.modelVersion(),
                 pipeline.stages(),
-                pipeline.securityMode());
+                pipeline.securityMode(),
+                stageEndpoints);
     }
 
     /** Sends an {@code AssignPipeline} command to {@code nodeId} with default {@link SecurityMode#MTLS}. */
@@ -328,7 +463,8 @@ public final class MtlsNodeControlServer implements AutoCloseable {
                 modelId,
                 modelVersion,
                 stages,
-                SecurityMode.MTLS);
+                SecurityMode.MTLS,
+                null);
     }
 
     /** Sends an {@code AssignPipeline} command to {@code nodeId} with explicit {@link SecurityMode}. */
@@ -341,6 +477,30 @@ public final class MtlsNodeControlServer implements AutoCloseable {
             String modelVersion,
             List<StageSpec> stages,
             SecurityMode securityMode
+    ) {
+        return sendAssignPipeline(
+                nodeId,
+                commandId,
+                pipelineId,
+                generation,
+                modelId,
+                modelVersion,
+                stages,
+                securityMode,
+                null);
+    }
+
+    /** Sends an {@code AssignPipeline} command to {@code nodeId} with explicit {@link SecurityMode} and optional stage endpoints. */
+    public boolean sendAssignPipeline(
+            String nodeId,
+            String commandId,
+            String pipelineId,
+            long generation,
+            String modelId,
+            String modelVersion,
+            List<StageSpec> stages,
+            SecurityMode securityMode,
+            Map<String, PeerEndpoint> stageEndpoints
     ) {
         requireNonBlank(commandId, "commandId");
         requireNonBlank(pipelineId, "pipelineId");
@@ -360,8 +520,20 @@ public final class MtlsNodeControlServer implements AutoCloseable {
                     .field("startLayer", stage.startLayer())
                     .field("endLayer", stage.endLayer())
                     .field("backend", stage.backend())
-                    .field("gpuLayers", stage.gpuLayers())
-                    .endObject();
+                    .field("gpuLayers", stage.gpuLayers());
+            PeerEndpoint endpoint = stageEndpoints != null ? stageEndpoints.get(stage.nodeId()) : null;
+            if (endpoint == null) {
+                endpoint = nodeDataEndpoints.get(stage.nodeId());
+            }
+            if (endpoint != null) {
+                if (endpoint.host() != null && !endpoint.host().isBlank()) {
+                    stagesJson.field("dataHost", endpoint.host());
+                }
+                if (endpoint.port() > 0) {
+                    stagesJson.field("dataPort", endpoint.port());
+                }
+            }
+            stagesJson.endObject();
         }
         stagesJson.endArray();
 
@@ -671,8 +843,13 @@ public final class MtlsNodeControlServer implements AutoCloseable {
         this.serverSocket = null;
         for (NodeConnection conn : new ArrayList<>(connections.values())) {
             connections.remove(conn.nodeId, conn);
+            nodeDataEndpoints.remove(conn.nodeId);
             conn.close();
         }
+        for (CompletableFuture<CommandResultEvent> waiter : commandWaiters.values()) {
+            waiter.completeExceptionally(new IllegalStateException("MtlsNodeControlServer closed"));
+        }
+        commandWaiters.clear();
         ExecutorService exec = this.executor;
         this.executor = null;
         if (exec != null) {
@@ -754,7 +931,11 @@ public final class MtlsNodeControlServer implements AutoCloseable {
             }
         } finally {
             if (conn != null) {
-                connections.remove(authenticatedNodeId, conn);
+                if (connections.remove(authenticatedNodeId, conn)) {
+                    nodeDataEndpoints.remove(authenticatedNodeId);
+                    failPendingWaitersForNode(authenticatedNodeId, "Node stream closed: " + authenticatedNodeId);
+                    notifyNodeStateListeners(authenticatedNodeId);
+                }
                 conn.close();
             } else {
                 closeQuietly(socket);
@@ -775,7 +956,7 @@ public final class MtlsNodeControlServer implements AutoCloseable {
                 yield true;
             }
             case "CommandResult" -> {
-                handleCommandResult(root);
+                handleCommandResult(conn, root);
                 yield true;
             }
             case "StageFailure" -> {
@@ -804,6 +985,9 @@ public final class MtlsNodeControlServer implements AutoCloseable {
 
     private void handleRegister(NodeConnection conn, Map<String, Object> root) throws IOException {
         NodeCapabilities caps = parseCapabilities(optionalObject(root, "capabilities"));
+        if (caps == null) {
+            caps = parseTopLevelCapabilities(root);
+        }
         ProtocolVersions versions = parseProtocolVersions(optionalObject(root, "protocolVersions"));
         List<CachedArtifact> artifacts = parseCachedArtifacts(root.get("cachedArtifacts"));
 
@@ -816,6 +1000,24 @@ public final class MtlsNodeControlServer implements AutoCloseable {
                 caps != null ? caps.os() : null,
                 "unknown");
 
+        String remoteHost = conn.socket.getInetAddress() != null
+                ? conn.socket.getInetAddress().getHostAddress()
+                : null;
+        String dataHost = firstNonBlank(
+                optionalString(root, "dataAdvertiseHost"),
+                optionalString(root, "dataHost"),
+                remoteHost);
+        int dataPort = optionalInt(root, "dataPort", 0);
+        if (dataPort < 0 || dataPort > 65535) {
+            throw new IllegalArgumentException("Field 'dataPort' must be in [0, 65535]");
+        }
+        if (dataHost != null && !dataHost.isBlank()) {
+            PeerEndpoint endpoint = new PeerEndpoint(dataHost.trim(), dataPort);
+            conn.dataHost = endpoint.host();
+            conn.dataPort = endpoint.port();
+            nodeDataEndpoints.put(conn.nodeId, endpoint);
+        }
+
         nodeManager.registerNode(conn.nodeId, nodeName, platform, caps, versions, artifacts);
 
         JsonWriter reply = new JsonWriter();
@@ -826,6 +1028,7 @@ public final class MtlsNodeControlServer implements AutoCloseable {
                 .field("leaseMs", DEFAULT_LEASE_MS)
                 .endObject();
         conn.sendFrame(reply.toString());
+        notifyNodeStateListeners(conn.nodeId);
     }
 
     private void handleHeartbeat(NodeConnection conn, Map<String, Object> root) {
@@ -834,12 +1037,10 @@ public final class MtlsNodeControlServer implements AutoCloseable {
         Object rawWorkers = root.containsKey("workers") ? root.get("workers") : root.get("workerStatus");
         List<WorkerStatus> workers = parseWorkerStatuses(rawWorkers);
         nodeManager.recordHeartbeat(conn.nodeId, seq, resources, workers);
+        notifyNodeStateListeners(conn.nodeId);
     }
 
-    private void handleCommandResult(Map<String, Object> root) {
-        if (pipelineLifecycleManager == null) {
-            return;
-        }
+    private void handleCommandResult(NodeConnection conn, Map<String, Object> root) {
         String commandId = optionalString(root, "commandId");
         String commandType = firstNonBlank(
                 optionalString(root, "commandType"),
@@ -858,46 +1059,77 @@ public final class MtlsNodeControlServer implements AutoCloseable {
         boolean isLoadShard = "LOAD_SHARD".equalsIgnoreCase(commandType)
                 || "ASSIGN_PIPELINE".equalsIgnoreCase(commandType)
                 || "ACTIVATE_PIPELINE".equalsIgnoreCase(commandType)
-                || (!isAllocateSession && pipelineId != null && !pipelineId.isBlank());
+                || (commandType == null && !isAllocateSession && pipelineId != null && !pipelineId.isBlank());
+        AllocatePhase allocPhase = (phase != null && !phase.isBlank())
+                ? parseAllocatePhase(phase)
+                : (isAllocateSession ? AllocatePhase.PREPARE : null);
 
-        if (isAllocateSession && sessionId != null && !sessionId.isBlank()) {
-            AllocatePhase allocPhase = parseAllocatePhase(phase);
-            if (!success || allocPhase == AllocatePhase.ABORT) {
-                pipelineLifecycleManager.abortSession(sessionId);
-                return;
-            }
-            if (allocPhase == AllocatePhase.PREPARE) {
-                try {
-                    pipelineLifecycleManager.ackPrepare(sessionId, stageIndex, generation);
-                } catch (NoSuchElementException | IllegalArgumentException | IllegalStateException ignored) {
-                    // Stale or unknown session allocation is ignored on the stream.
-                }
-            } else if (allocPhase == AllocatePhase.COMMIT) {
-                try {
-                    if (root.containsKey("sequenceId") && root.get("sequenceId") != null) {
-                        long sequenceId = requireLong(root, "sequenceId");
-                        pipelineLifecycleManager.commitSession(sessionId, sequenceId);
-                    } else {
-                        pipelineLifecycleManager.commitSession(sessionId);
+        if (pipelineLifecycleManager != null) {
+            if (isAllocateSession && sessionId != null && !sessionId.isBlank()) {
+                if (!success || allocPhase == AllocatePhase.ABORT) {
+                    pipelineLifecycleManager.abortSession(sessionId);
+                } else if (allocPhase == AllocatePhase.PREPARE) {
+                    try {
+                        pipelineLifecycleManager.ackPrepare(sessionId, stageIndex, generation);
+                    } catch (NoSuchElementException | IllegalArgumentException | IllegalStateException ignored) {
+                        // Stale or unknown session allocation is ignored on the stream.
                     }
-                } catch (NoSuchElementException | IllegalArgumentException | IllegalStateException ignored) {
-                    // Stale, expired, or already-committed session is ignored.
+                } else if (allocPhase == AllocatePhase.COMMIT) {
+                    try {
+                        if (root.containsKey("sequenceId") && root.get("sequenceId") != null) {
+                            long sequenceId = requireLong(root, "sequenceId");
+                            pipelineLifecycleManager.commitSession(sessionId, sequenceId);
+                        } else {
+                            pipelineLifecycleManager.commitSession(sessionId);
+                        }
+                    } catch (NoSuchElementException | IllegalArgumentException | IllegalStateException ignored) {
+                        // Stale, expired, or already-committed session is ignored.
+                    }
+                }
+            } else if (isLoadShard && pipelineId != null && !pipelineId.isBlank()) {
+                if (success) {
+                    try {
+                        pipelineLifecycleManager.markStageActivated(pipelineId, stageIndex, generation);
+                    } catch (NoSuchElementException | IllegalArgumentException | IllegalStateException ignored) {
+                        // Ignore unknown/already-failed/out-of-state stage acks.
+                    }
+                } else {
+                    String reason = firstNonBlank(errorMessage,
+                            commandId != null ? "command_failed:" + commandId : "load_shard_failed");
+                    failPipelineIfActiveAtGeneration(pipelineId, generation, reason);
                 }
             }
-            return;
         }
 
-        if (isLoadShard && pipelineId != null && !pipelineId.isBlank()) {
-            if (success) {
-                try {
-                    pipelineLifecycleManager.markStageActivated(pipelineId, stageIndex, generation);
-                } catch (NoSuchElementException | IllegalArgumentException | IllegalStateException ignored) {
-                    // Ignore unknown/already-failed/out-of-state stage acks.
-                }
-            } else {
-                String reason = firstNonBlank(errorMessage,
-                        commandId != null ? "command_failed:" + commandId : "load_shard_failed");
-                failPipelineIfActiveAtGeneration(pipelineId, generation, reason);
+        CommandResultEvent event = new CommandResultEvent(
+                conn.nodeId,
+                commandId,
+                commandType,
+                pipelineId,
+                generation,
+                stageIndex,
+                sessionId,
+                allocPhase,
+                success,
+                errorMessage);
+
+        if (commandId != null && !commandId.isBlank()) {
+            CompletableFuture<CommandResultEvent> specificWaiter =
+                    commandWaiters.remove(waiterKey(conn.nodeId, commandId));
+            if (specificWaiter != null) {
+                specificWaiter.complete(event);
+            }
+            CompletableFuture<CommandResultEvent> wildcardWaiter =
+                    commandWaiters.remove(waiterKey("*", commandId));
+            if (wildcardWaiter != null) {
+                wildcardWaiter.complete(event);
+            }
+        }
+        for (CommandResultListener listener : commandResultListeners) {
+            try {
+                listener.onCommandResult(event);
+            } catch (RuntimeException ignored) {
+                // Listener failures must not break inbound mTLS stream processing.
             }
         }
     }
@@ -977,6 +1209,7 @@ public final class MtlsNodeControlServer implements AutoCloseable {
         FinishReason finishReason = parseFinishReason(optionalString(root, "finishReason"));
 
         long committedThroughIndex = 0L;
+        boolean shouldForward = true;
         if (tokenCommitManager != null) {
             CommitResult res = tokenCommitManager.onTokenEvent(
                     sessionId,
@@ -986,6 +1219,35 @@ public final class MtlsNodeControlServer implements AutoCloseable {
                     tokenId,
                     finishReason);
             committedThroughIndex = res.ackTokenIndex();
+            shouldForward = res.action() == CommitAction.COMMITTED_ACK;
+        }
+
+        TokenEventConsumer consumer = this.tokenEventConsumer;
+        if (shouldForward && consumer != null) {
+            int sequencePos = root.containsKey("sequencePos") && root.get("sequencePos") != null
+                    ? optionalInt(root, "sequencePos", 0)
+                    : (int) Math.max(0L, tokenIndex - 1L);
+            boolean isFinal = root.containsKey("isFinal") && root.get("isFinal") != null
+                    ? optionalBoolean(root, "isFinal", false)
+                    : finishReason != FinishReason.UNSPECIFIED;
+            String textChunk = root.containsKey("textChunk")
+                    ? optionalString(root, "textChunk")
+                    : optionalString(root, "text");
+            try {
+                consumer.onTokenEvent(new RemoteTokenEvent(
+                        conn.nodeId,
+                        sessionId,
+                        turnId,
+                        generation,
+                        tokenIndex,
+                        tokenId,
+                        sequencePos,
+                        isFinal,
+                        finishReason,
+                        textChunk));
+            } catch (RuntimeException ignored) {
+                // Consumer failures must not prevent TokenAck delivery.
+            }
         }
 
         JsonWriter ack = new JsonWriter();
@@ -1006,6 +1268,7 @@ public final class MtlsNodeControlServer implements AutoCloseable {
                 nodeManager.enrollNode(conn.nodeId, view.nodeName(), view.platform());
             }
         }
+        notifyNodeStateListeners(conn.nodeId);
     }
 
     private void handleRenewCertificate(NodeConnection conn, Map<String, Object> root) throws IOException {
@@ -1368,6 +1631,8 @@ public final class MtlsNodeControlServer implements AutoCloseable {
     private static final class NodeConnection {
         final String nodeId;
         volatile String certSerialHex;
+        volatile String dataHost;
+        volatile int dataPort;
         final SSLSocket socket;
         final SSLSession session;
         final OutputStream out;
@@ -1454,6 +1719,35 @@ public final class MtlsNodeControlServer implements AutoCloseable {
             offset += n;
             remaining -= n;
         }
+    }
+
+    private static NodeCapabilities parseTopLevelCapabilities(Map<String, Object> root) {
+        boolean hasAny = root.containsKey("cpuCores")
+                || root.containsKey("ramTotalBytes")
+                || root.containsKey("vramTotalBytes")
+                || root.containsKey("computeBackend")
+                || root.containsKey("maxConcurrentSessions");
+        if (!hasAny) {
+            return null;
+        }
+        long ramTotal = optionalLong(root, "ramTotalBytes", 0L);
+        long vramTotal = optionalLong(root, "vramTotalBytes", 0L);
+        return new NodeCapabilities(
+                optionalString(root, "platform"),
+                null,
+                optionalInt(root, "cpuCores", 0),
+                ramTotal,
+                ramTotal,
+                null,
+                null,
+                optionalString(root, "computeBackend"),
+                vramTotal,
+                vramTotal,
+                0L,
+                0L,
+                0L,
+                List.of(),
+                optionalInt(root, "maxConcurrentSessions", 0));
     }
 
     private static NodeCapabilities parseCapabilities(Map<String, Object> m) {
@@ -1654,6 +1948,32 @@ public final class MtlsNodeControlServer implements AutoCloseable {
             return requireLong(map, secondary);
         }
         return fallback;
+    }
+
+    private static String waiterKey(String nodeId, String commandId) {
+        return nodeId + "\0" + commandId;
+    }
+
+    private void failPendingWaitersForNode(String nodeId, String reason) {
+        String prefix = nodeId + "\0";
+        for (Map.Entry<String, CompletableFuture<CommandResultEvent>> entry : commandWaiters.entrySet()) {
+            if (entry.getKey().startsWith(prefix)) {
+                CompletableFuture<CommandResultEvent> removed = commandWaiters.remove(entry.getKey());
+                if (removed != null) {
+                    removed.completeExceptionally(new IllegalStateException(reason));
+                }
+            }
+        }
+    }
+
+    private void notifyNodeStateListeners(String nodeId) {
+        for (NodeStateListener listener : nodeStateListeners) {
+            try {
+                listener.onNodeUpdated(nodeId);
+            } catch (RuntimeException ignored) {
+                // Listener failures must not break inbound mTLS stream processing.
+            }
+        }
     }
 
     private static void requireNonBlank(String value, String field) {

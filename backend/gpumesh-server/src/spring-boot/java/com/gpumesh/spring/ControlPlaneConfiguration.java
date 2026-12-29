@@ -13,6 +13,7 @@ import com.gpumesh.telemetry.TelemetryHub;
 import com.gpumesh.tokenizer.ByteTokenizerService;
 import com.gpumesh.tokenizer.TokenizerService;
 
+import java.nio.file.Path;
 import java.time.Instant;
 
 import org.springframework.boot.ApplicationRunner;
@@ -82,7 +83,11 @@ public class ControlPlaneConfiguration {
     }
 
     @Bean
-    public ClusterCertificateAuthority clusterCertificateAuthority() {
+    public ClusterCertificateAuthority clusterCertificateAuthority(GpumeshProperties properties) {
+        String caDir = properties.getCaDir();
+        if (caDir != null && !caDir.isBlank()) {
+            return ClusterCertificateAuthority.loadOrCreate(Path.of(caDir.trim()), "gpumesh-ca");
+        }
         return ClusterCertificateAuthority.createSelfSigned("gpumesh-ca");
     }
 
